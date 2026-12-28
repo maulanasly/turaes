@@ -6881,10 +6881,11 @@ async fn redeploy_and_recreate_reuse_managed_install_path() {
                 .status()
         }
     };
-    // The second deploy overwrites the binary the first one installed.
+    // Each slot installs its own binary.
     assert_eq!(deploy(id.clone()).await, StatusCode::OK);
-    assert!(dir.path().join("bin/again").exists());
+    assert!(dir.path().join("bin/again-a").exists());
     assert_eq!(deploy(id.clone()).await, StatusCode::OK);
+    assert!(dir.path().join("bin/again-b").exists());
 
     // Delete drops the installed binary, so the name is free again.
     let resp = router
@@ -6899,7 +6900,9 @@ async fn redeploy_and_recreate_reuse_managed_install_path() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-    assert!(!dir.path().join("bin/again").exists());
+    for name in ["again", "again-a", "again-b"] {
+        assert!(!dir.path().join("bin").join(name).exists(), "{name}");
+    }
     create_app(&router, "again", &bin, 9304).await;
 }
 
@@ -7256,4 +7259,137 @@ async fn resolve_skips_redundant_user_writes() {
         .await
         .unwrap();
     assert_eq!(login, "dev-renamed");
+}
+
+/// Kills every proc-runtime instance of an app (legacy + both slots) on drop,
+/// so a failing assertion never leaks the test's HTTP servers.
+struct ProcAppGuard {
+    state_dir: std::path::PathBuf,
+    name: String,
+}
+
+impl ProcAppGuard {
+    fn new(state: &AppState, name: &str) -> Self {
+        Self {
+            state_dir: std::path::Path::new(&state.cfg.runtime.state_dir).join(name),
+            name: name.to_string(),
+        }
+    }
+}
+
+impl Drop for ProcAppGuard {
+    fn drop(&mut self) {
+        for instance in [
+            self.name.clone(),
+            format!("{}-a", self.name),
+            format!("{}-b", self.name),
+        ] {
+            let pid_file = self.state_dir.join(format!("{instance}.pid"));
+            if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+                let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+            }
+        }
+    }
+}
+
+async fn load_app(state: &AppState, id: &str) -> turaes_core::models::Application {
+    sqlx::query_as("SELECT * FROM applications WHERE id = ?")
+        .bind(id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn slot_deploy_keeps_the_previous_slot_build_installed() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let router = app::build_router(state.clone());
+    let _procs = ProcAppGuard::new(&state, "twobuilds");
+    let source = write_health_server(dir.path());
+    let id = create_app(&router, "twobuilds", &source, 9470).await;
+
+    let build1 = std::fs::read(&source).unwrap();
+    let (_, out) = crate::routes::apps::deploy_app(&state, &load_app(&state, &id).await)
+        .await
+        .unwrap();
+    assert_eq!(out.state, turaes_runtime::RunState::Running);
+
+    // build2 differs only by a trailing comment; enough for a distinct file.
+    let mut build2 = build1.clone();
+    build2.extend_from_slice(b"# build2\n");
+    std::fs::write(&source, &build2).unwrap();
+    crate::routes::apps::deploy_app(&state, &load_app(&state, &id).await)
+        .await
+        .unwrap();
+    assert_eq!(load_app(&state, &id).await.active_port, Some(10470));
+
+    // Slot A (blue) still holds build1: a restart there brings back the
+    // previous build, not the one slot B (green) was just deployed with.
+    let bin = dir.path().join("bin");
+    assert_eq!(std::fs::read(bin.join("twobuilds-a")).unwrap(), build1);
+    assert_eq!(std::fs::read(bin.join("twobuilds-b")).unwrap(), build2);
+    assert!(!bin.join("twobuilds").exists());
+}
+
+#[tokio::test]
+async fn delete_removes_slot_and_legacy_binaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let router = app::build_router(state.clone());
+    let id = create_app(&router, "gone", "/bin/true", 9471).await;
+    // As left by a pre-slot install plus deploys to both slots.
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for name in ["gone", "gone-a", "gone-b"] {
+        std::fs::write(bin.join(name), "x").unwrap();
+    }
+
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/orgs/default/apps/{id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    for name in ["gone", "gone-a", "gone-b"] {
+        assert!(!bin.join(name).exists(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn create_refuses_names_that_overlap_slot_instances() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = test_router(dir.path()).await;
+    let create = |name: &str, port: u16| {
+        post_json(
+            router.clone(),
+            "/api/v1/orgs/default/apps",
+            json!({"name": name, "binary_path": "/bin/true", "port": port}),
+        )
+    };
+
+    // `foo`'s slot A is `foo-a`: the slotted app blocks the suffixed name...
+    assert_eq!(create("foo", 9472).await.status(), StatusCode::CREATED);
+    let resp = create("foo-a", 9473).await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert!(body_json(resp).await["detail"]
+        .as_str()
+        .unwrap()
+        .contains("'foo'"));
+    // ...and an existing suffixed app blocks its stem.
+    assert_eq!(create("bar-b", 9474).await.status(), StatusCode::CREATED);
+    assert_eq!(create("bar", 9475).await.status(), StatusCode::CONFLICT);
+    // Unrelated suffixes stay allowed.
+    assert_eq!(create("foo-c", 9476).await.status(), StatusCode::CREATED);
+
+    // A stray file at a slot install path is as foreign as one at the base.
+    std::fs::create_dir_all(dir.path().join("bin")).unwrap();
+    std::fs::write(dir.path().join("bin/stray-b"), "x").unwrap();
+    assert_eq!(create("stray", 9477).await.status(), StatusCode::CONFLICT);
 }
