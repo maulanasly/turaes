@@ -146,6 +146,7 @@ async fn secrets_set(
     crate::routes::env::validate_key(key)?;
     let app = secrets_app(state, org_id, app_name).await?;
     let value = secrets_value(key, value)?;
+    turaes_core::unitsafe::check_env_value(key, &value)?;
     let sealed = state.secrets.seal(&value)?;
     let existed: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM env_vars WHERE application_id = ? AND key = ?)",

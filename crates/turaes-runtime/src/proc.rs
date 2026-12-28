@@ -44,25 +44,8 @@ impl ProcRuntime {
     }
 }
 
-/// Parse an `EnvironmentFile` body (KEY=VALUE, optional double quotes).
-pub fn parse_env_file(body: &str) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    for line in body.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            let v = v.trim();
-            let v = v
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(v);
-            map.insert(k.trim().to_string(), v.replace("\\\"", "\""));
-        }
-    }
-    map
-}
+/// Shared with the systemd runtime so a value parses the same under both.
+pub use crate::systemd::parse_env_file;
 
 /// Keep the last `n` lines of a log body.
 pub fn tail(body: &str, n: usize) -> String {
@@ -88,10 +71,9 @@ impl Runtime for ProcRuntime {
             if let Some(parent) = Path::new(env_file).parent() {
                 tokio::fs::create_dir_all(parent).await?;
             }
-            let body = env
-                .iter()
-                .map(|(k, v)| format!("{k}={v}\n"))
-                .collect::<String>();
+            // Raw `k=v` lines would let a newline in one value define
+            // another variable; the systemd encoding quotes it instead.
+            let body = crate::systemd::render_env_file(env)?;
             crate::runtime::write_env_file(env_file, &body).await?;
         }
         Ok(())

@@ -68,6 +68,7 @@ pub async fn put(
     Json(body): Json<PutEnv>,
 ) -> Result<Response> {
     validate_key(&key)?;
+    turaes_core::unitsafe::check_env_value("value", &body.value)?;
     let org_id = authz::authorize_org(&state, &user, &org, Role::Developer).await?;
     fetch_org_app(&state.pool, &org_id, &id).await?;
     let sealed = state.secrets.seal(&body.value)?;

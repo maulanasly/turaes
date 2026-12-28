@@ -205,6 +205,7 @@ fn draft_from_create(state: &AppState, org_id: &str, input: &CreateApp) -> Check
         args,
         command,
         publish_dir: input.publish_dir.clone(),
+        workdir: input.workdir.clone(),
         port: input.port.map(|p| p as i64).unwrap_or(0),
         domain: input.domain.clone(),
         server_id: input.server_id.clone().unwrap_or_else(|| "local".into()),
@@ -260,6 +261,7 @@ fn draft_from_update(app: &Application, org_id: &str, input: &UpdateApp) -> Chec
         args,
         command,
         publish_dir: input.publish_dir.clone().apply(app.publish_dir.clone()),
+        workdir: input.workdir.clone().apply(app.workdir.clone()),
         port: input.port.map(|p| p as i64).unwrap_or(app.port),
         domain: input.domain.clone().or(app.domain.clone()),
         server_id: input
@@ -854,6 +856,15 @@ pub async fn create(
     // over-admit past the org budgets.
     let _org_guard = state.org_create_lock(&org_id).await;
     validate_name(&input.name).map_err(|error| at_field(error, "name"))?;
+    app_validation::check_unit_fields(&app_validation::UnitFields {
+        args: input.args.as_deref(),
+        command: input.command.as_deref(),
+        workdir: input.workdir.as_deref(),
+        binary_path: input.binary_path.as_deref(),
+        publish_dir: input.publish_dir.as_deref(),
+        metrics_path: input.metrics_path.as_deref(),
+        health_path: input.health_path.as_deref(),
+    })?;
     let (kind, port, binary_path) = resolve_kind_shape(&input).await?;
     let id = uuid::Uuid::new_v4().to_string();
     let runtime = input
@@ -1941,6 +1952,23 @@ pub async fn update(
     // Same quota race as create: hold across check and UPDATE.
     let _org_guard = state.org_create_lock(&org_id).await;
     let app = fetch_org_app(&state.pool, &org_id, &id).await?;
+    // Only the values this request sets: an unrelated edit must not be
+    // blocked by a stored row (the renderer refuses those at deploy).
+    fn set<T>(value: &PatchValue<T>) -> Option<&T> {
+        match value {
+            PatchValue::Value(v) => Some(v),
+            _ => None,
+        }
+    }
+    app_validation::check_unit_fields(&app_validation::UnitFields {
+        args: input.args.as_deref(),
+        command: set(&input.command).map(Vec::as_slice),
+        workdir: set(&input.workdir).map(String::as_str),
+        binary_path: None,
+        publish_dir: set(&input.publish_dir).map(String::as_str),
+        metrics_path: input.metrics_path.as_deref(),
+        health_path: input.health_path.as_deref(),
+    })?;
 
     let runtime = input.runtime.unwrap_or_else(|| app.runtime.clone());
     if !matches!(runtime.as_str(), "systemd" | "proc") {

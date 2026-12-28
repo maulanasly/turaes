@@ -5979,3 +5979,191 @@ fn doctor_parses_df_available_kib() {
     );
     assert_eq!(crate::parse_df_available_bytes("bad output\n"), None);
 }
+
+/// Send a JSON request and return (status, body).
+async fn send_json(
+    router: &axum::Router,
+    method: &str,
+    uri: &str,
+    payload: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body = if status == StatusCode::NO_CONTENT {
+        serde_json::Value::Null
+    } else {
+        body_json(resp).await
+    };
+    (status, body)
+}
+
+#[tokio::test]
+async fn create_rejects_unit_injection() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = test_router(dir.path()).await;
+    let base = json!({"name": "inj", "binary_path": "/bin/true", "port": 9970});
+    let with = |extra: serde_json::Value| {
+        let mut p = base.clone();
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        p
+    };
+    for (payload, field) in [
+        (
+            with(json!({"args": "x\nExecStartPre=+/bin/sh -c 'id > /root/pwn'"})),
+            "args",
+        ),
+        (with(json!({"args": "--a\nUser=root"})), "args"),
+        (with(json!({"args": "x ; +/bin/sh -c id"})), "args"),
+        (with(json!({"args": "--flag \\"})), "args"),
+        (
+            json!({"name": "inj", "command": ["+/bin/sh", "-c", "id"], "port": 9970}),
+            "command",
+        ),
+        (
+            json!({"name": "inj", "command": ["/bin/echo", "x\nUser=root"], "port": 9970}),
+            "command",
+        ),
+        (with(json!({"workdir": "/srv\r"})), "workdir"),
+        (with(json!({"binary_path": "/bin/true\n"})), "binary_path"),
+        (with(json!({"metrics_path": "/metrics\n"})), "metrics_path"),
+        (with(json!({"health_path": "/health\n"})), "health_path"),
+    ] {
+        let (status, body) = send_json(
+            &router,
+            "POST",
+            "/api/v1/orgs/default/apps",
+            payload.clone(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{payload}: {body}"
+        );
+        assert_eq!(body["field"], field, "{payload}: {body}");
+    }
+
+    // `$` expansion and `%` stay valid input (the unit escapes `%`).
+    let (status, body) = send_json(
+        &router,
+        "POST",
+        "/api/v1/orgs/default/apps",
+        with(json!({"args": "--port ${PORT} --limit 100%"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+#[tokio::test]
+async fn update_rejects_unit_injection() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = test_router(dir.path()).await;
+    let id = create_app(&router, "injupd", "/bin/true", 9971).await;
+    let uri = format!("/api/v1/orgs/default/apps/{id}");
+    for (payload, field) in [
+        (json!({"args": "x\nUser=root"}), "args"),
+        (json!({"command": ["+/bin/sh", "-c", "id"]}), "command"),
+        (json!({"command": ["/bin/true", "a\rb"]}), "command"),
+        (json!({"workdir": "/srv\r"}), "workdir"),
+        (json!({"metrics_path": "/m\n"}), "metrics_path"),
+    ] {
+        let (status, body) = send_json(&router, "PATCH", &uri, payload.clone()).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{payload}: {body}"
+        );
+        assert_eq!(body["field"], field, "{payload}: {body}");
+    }
+    let (status, body) = send_json(&router, "PATCH", &uri, json!({"workdir": "/srv/100%"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn preflight_flags_unit_injection() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = test_router(dir.path()).await;
+    let (status, body) = send_json(
+        &router,
+        "POST",
+        "/api/v1/orgs/default/apps/preflight",
+        json!({
+            "name": "pf",
+            "command": ["+/bin/sh", "x\nUser=root"],
+            "port": 9972,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["checks"]["kind"], "fail");
+    let fields: Vec<&str> = body["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["field"].as_str().unwrap())
+        .collect();
+    assert!(fields.contains(&"command"), "{body}");
+}
+
+#[tokio::test]
+async fn manifest_apply_rejects_unit_injection() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    for yaml in [
+        "name: yinj\nport: 9973\ncommand: [/bin/echo, \"x\\nExecStartPre=+/bin/sh -c id\"]\n",
+        "name: yinj\nport: 9973\ncommand: [\"+/bin/sh\", -c, id]\n",
+        "name: yinj\nport: 9973\nbinary: /bin/true\nworkdir: \"/srv\\nUser=root\"\n",
+    ] {
+        let err = apply_manifest(&state, "default", yaml, dir.path(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{yaml}: {err}"
+        );
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM applications WHERE name = 'yinj'")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn env_values_accept_multiline_but_not_nul() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = test_router(dir.path()).await;
+    let id = create_app(&router, "envinj", "/bin/true", 9974).await;
+    let (status, body) = send_json(
+        &router,
+        "PUT",
+        &format!("/api/v1/orgs/default/apps/{id}/env/PEM"),
+        json!({"value": "-----BEGIN KEY-----\nabc\n-----END KEY-----\n"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = send_json(
+        &router,
+        "PUT",
+        &format!("/api/v1/orgs/default/apps/{id}/env/BAD"),
+        json!({"value": "a\u{0}b"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["field"], "value");
+}
