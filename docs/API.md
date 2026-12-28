@@ -184,13 +184,13 @@ curl -X POST localhost:8787/api/v1/orgs/default/apps \
 |---|---|---|
 | `name` | yes | lowercase slug `a-z0-9-`, ≤ 64 chars; becomes the unit + install name |
 | `binary_path` | service/binary | absolute path to a prebuilt binary on the server (server uses `command[0]` / `publish_dir` when those are set) |
-| `command` | service+command / worker | exec argv array, e.g. `["/opt/venv/bin/python", "worker.py"]` (mutually exclusive with `args`; no shell) |
-| `workdir` | no | `WorkingDirectory` override (defaults to the state dir) |
+| `command` | service+command / worker | exec argv array, e.g. `["/opt/venv/bin/python", "worker.py"]` (mutually exclusive with `args`; no shell); `command[0]` must not start with a systemd prefix (`+ ! - @ : \|`) |
+| `workdir` | no | `WorkingDirectory` override (defaults to the state dir); must not end with `\` |
 | `publish_dir` | static only | source directory synced per deploy |
 | `kind` | no | `service` (default), `static`, or `worker`; immutable after create |
 | `port` | service/static | loopback port the process binds (workers pass `0` or omit) |
 | `description` | no | free text |
-| `args` | no | extra `ExecStart` arguments |
+| `args` | no | extra `ExecStart` arguments in systemd command-line syntax; no lone `;` token (use `\;`), must not end with `\` |
 | `health_path` | no | default `/health` |
 | `metrics_path` | no | default `/metrics` (service only) |
 | `domain` | no | primary hostname routed by the proxy (service/static) |
@@ -203,6 +203,15 @@ curl -X POST localhost:8787/api/v1/orgs/default/apps \
 `command`/`workdir`/`publish_dir` are tri-state (absent keeps, `null` clears,
 a value sets). `kind` is immutable after create. Limits with the `proc`
 runtime are rejected (`422`) rather than silently ignored.
+
+Fields written into the generated systemd unit (`args`, every `command`
+element, `workdir`, `binary_path`, `publish_dir`, `metrics_path`,
+`health_path`) reject control characters (newline, carriage return, tab, NUL)
+with `422` on that field, on create, `PATCH` and preflight. A `%` is written
+to the unit as `%%` (a literal percent, not a systemd specifier);
+`$VAR`/`${VAR}` in arguments is left for systemd to expand. Env var values
+(`PUT .../env/{key}`) may span lines (they are double-quoted in the env file)
+but reject NUL with `422` on `value`.
 
 Primary domains and aliases share one namespace: claiming a domain already
 used as another app's primary or alias yields `409` on the `domain` field,

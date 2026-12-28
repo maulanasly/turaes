@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
+use crate::unitsafe;
 
 /// Application kind: `service` (default, long-lived HTTP process),
 /// `static` (publish a directory, always healthy), or `worker` (supervised
@@ -246,6 +247,7 @@ impl AppManifest {
     /// (port conflicts, quotas) happen at apply time.
     pub fn validate(&self) -> Result<()> {
         validate_slug(&self.name)?;
+        self.validate_unit_fields()?;
 
         let runtime = self.runtime.as_deref().unwrap_or("systemd");
         if !matches!(runtime, "systemd" | "proc") {
@@ -393,6 +395,34 @@ impl AppManifest {
 
         Ok(())
     }
+
+    /// Strings that land in the generated systemd unit or env file, held to
+    /// the same unit-injection rules as the HTTP API.
+    fn validate_unit_fields(&self) -> Result<()> {
+        if let Some(argv) = &self.command {
+            unitsafe::check_command("command", argv)?;
+        }
+        if let Some(workdir) = &self.workdir {
+            unitsafe::check_directive_value("workdir", workdir)?;
+        }
+        for (field, value) in [
+            ("binary", &self.binary),
+            ("publish_dir", &self.publish_dir),
+            ("metrics_path", &self.metrics_path),
+            (
+                "health.path",
+                &self.health.as_ref().and_then(|h| h.path.clone()),
+            ),
+        ] {
+            if let Some(value) = value {
+                unitsafe::reject_control_chars(field, value)?;
+            }
+        }
+        for (key, value) in &self.env {
+            unitsafe::check_env_value(&format!("env.{key}"), value)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -494,6 +524,29 @@ secrets:
             .is_err());
         let m = AppManifest::parse("name: s\nport: 1\nbinary: /b\ncommand: [/b]\n").unwrap();
         assert!(m.validate().is_err());
+    }
+
+    #[test]
+    fn unit_bound_fields_reject_injection() {
+        let cases = [
+            "name: s\nport: 1\ncommand: [/bin/echo, \"x\\nUser=root\"]\n",
+            "name: s\nport: 1\ncommand: [\"+/bin/sh\", -c, id]\n",
+            "name: s\nport: 1\nbinary: /b\nworkdir: \"/srv\\r\"\n",
+            "name: s\nport: 1\nbinary: /b\nworkdir: '/srv\\'\n",
+            "name: s\nport: 1\nbinary: \"/b\\n\"\n",
+            "name: s\nport: 1\nbinary: /b\nmetrics_path: \"/m\\n\"\n",
+            "name: s\nport: 1\nbinary: /b\nhealth:\n  path: \"/h\\n\"\n",
+            "name: s\nport: 1\nbinary: /b\nenv:\n  A: \"x\\0y\"\n",
+        ];
+        for yaml in cases {
+            let m = AppManifest::parse(yaml).unwrap();
+            let err = m.validate().unwrap_err();
+            assert_eq!(err.status().as_u16(), 422, "{yaml}: {err}");
+        }
+        // Multi-line env values are fine: the env file quotes them.
+        let m =
+            AppManifest::parse("name: s\nport: 1\nbinary: /b\nenv:\n  PEM: \"a\\nb\"\n").unwrap();
+        m.validate().unwrap();
     }
 
     #[test]

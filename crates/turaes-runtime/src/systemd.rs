@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use tokio::process::Command;
 
-use turaes_core::{Error, Result};
+use turaes_core::{unitsafe, Error, Result};
 
 use crate::runtime::{AppSpec, RunState, Runtime};
 
@@ -105,46 +105,80 @@ impl SystemdRuntime {
     }
 }
 
-/// Quote one argv element for `ExecStart` (whitespace splits unless quoted).
+/// systemd expands `%` specifiers in `ExecStart=`, paths and most other
+/// directives (an unknown one makes the unit fail to load); `%%` is a literal.
+/// `$` is deliberately left alone: `${PORT}`-style expansion in args is a
+/// supported feature, and it only reads the unit's own environment.
+fn escape_specifiers(value: &str) -> String {
+    value.replace('%', "%%")
+}
+
+/// A plain directive value (paths, names). Values reaching the renderer
+/// unvalidated (old DB rows, other callers) are refused, never emitted.
+fn directive(field: &str, value: &str) -> Result<String> {
+    unitsafe::check_directive_value(field, value)?;
+    Ok(escape_specifiers(value))
+}
+
+/// Quote one argv element for `ExecStart` (whitespace splits unless quoted;
+/// a bare `;` would be a command separator). Callers reject control
+/// characters first: quotes do not stop a raw newline from ending the line.
 fn quote_systemd_arg(arg: &str) -> String {
-    if arg
-        .bytes()
-        .any(|b| b.is_ascii_whitespace() || b == b'"' || b == b'\'' || b == b'\\')
+    let arg = escape_specifiers(arg);
+    if arg.is_empty()
+        || arg
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'\\' | b';'))
     {
         format!("\"{}\"", arg.replace('\\', "\\\\").replace('"', "\\\""))
     } else {
-        arg.to_string()
+        arg
     }
 }
 
 /// The `ExecStart` program line for process apps (service/worker): either the
 /// explicit argv array or the installed binary plus flat args.
-fn exec_line(spec: &AppSpec, args: &str) -> String {
+fn exec_line(spec: &AppSpec) -> Result<String> {
     match &spec.command {
-        Some(argv) => argv
-            .iter()
-            .map(|a| quote_systemd_arg(a))
-            .collect::<Vec<_>>()
-            .join(" "),
-        None => format!("{}{}", spec.installed_path, args),
+        Some(argv) => {
+            if argv.is_empty() {
+                return Err(Error::FieldValidation {
+                    field: "command".into(),
+                    detail: "must contain a non-empty executable and arguments".into(),
+                });
+            }
+            unitsafe::check_command("command", argv)?;
+            Ok(argv
+                .iter()
+                .map(|a| quote_systemd_arg(a))
+                .collect::<Vec<_>>()
+                .join(" "))
+        }
+        None => {
+            unitsafe::check_executable("installed_path", &spec.installed_path)?;
+            let mut line = quote_systemd_arg(&spec.installed_path);
+            if let Some(args) = spec.args.as_deref() {
+                // Flat args are systemd command-line syntax written by the
+                // user (their own quoting), so they are checked, not quoted.
+                unitsafe::check_exec_args("args", args)?;
+                let args = args.trim();
+                if !args.is_empty() {
+                    line.push(' ');
+                    line.push_str(&escape_specifiers(args));
+                }
+            }
+            Ok(line)
+        }
     }
 }
 
 /// Render a hardened systemd unit for an app. Pure so it is trivially testable.
-pub fn render_unit(spec: &AppSpec) -> String {
-    let args = spec
-        .args
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| format!(" {s}"))
-        .unwrap_or_default();
-    let env_file = spec
-        .env_file
-        .as_deref()
-        .map(|p| format!("EnvironmentFile={p}\n"))
-        .unwrap_or_default();
-    let user = spec.user();
+pub fn render_unit(spec: &AppSpec) -> Result<String> {
+    let env_file = match spec.env_file.as_deref() {
+        Some(p) => format!("EnvironmentFile={}\n", directive("env_file", p)?),
+        None => String::new(),
+    };
+    let user = directive("user", &spec.user())?;
     let memory = spec
         .mem_limit_mb
         .map(|m| format!("MemoryMax={m}M\n"))
@@ -153,7 +187,7 @@ pub fn render_unit(spec: &AppSpec) -> String {
         .cpu_quota_pct
         .map(|c| format!("CPUQuota={c}%\n"))
         .unwrap_or_default();
-    format!(
+    Ok(format!(
         "[Unit]\n\
          Description=turaes-managed application ({name})\n\
          After=network.target\n\
@@ -178,22 +212,22 @@ pub fn render_unit(spec: &AppSpec) -> String {
          \n\
          [Install]\n\
          WantedBy=multi-user.target\n",
-        name = spec.name,
+        name = directive("name", &spec.name)?,
         user = user,
-        workdir = spec.working_dir(),
-        state_dir = spec.state_dir,
+        workdir = directive("workdir", &spec.working_dir())?,
+        state_dir = directive("state_dir", &spec.state_dir)?,
         env_file = env_file,
         port = spec.port,
-        exec = exec_line(spec, &args),
+        exec = exec_line(spec)?,
         memory = memory,
         cpu = cpu,
-    )
+    ))
 }
 
 /// Render the unit for a `static` app: the turaes binary itself serves the
 /// synced public directory (`turaes serve-static`). Pure and testable.
-pub fn render_static_unit(spec: &AppSpec, server_bin: &str) -> String {
-    let user = spec.user();
+pub fn render_static_unit(spec: &AppSpec, server_bin: &str) -> Result<String> {
+    let user = directive("user", &spec.user())?;
     let memory = spec
         .mem_limit_mb
         .map(|m| format!("MemoryMax={m}M\n"))
@@ -202,7 +236,10 @@ pub fn render_static_unit(spec: &AppSpec, server_bin: &str) -> String {
         .cpu_quota_pct
         .map(|c| format!("CPUQuota={c}%\n"))
         .unwrap_or_default();
-    format!(
+    unitsafe::check_executable("server_bin", server_bin)?;
+    let public_dir = spec.public_dir();
+    unitsafe::reject_control_chars("publish_dir", &public_dir)?;
+    Ok(format!(
         "[Unit]\n\
          Description=turaes-managed static site ({name})\n\
          After=network.target\n\
@@ -226,35 +263,233 @@ pub fn render_static_unit(spec: &AppSpec, server_bin: &str) -> String {
          \n\
          [Install]\n\
          WantedBy=multi-user.target\n",
-        name = spec.name,
+        name = directive("name", &spec.name)?,
         user = user,
-        workdir = spec.working_dir(),
+        workdir = directive("workdir", &spec.working_dir())?,
         port = spec.port,
-        server_bin = server_bin,
-        public_dir = spec.public_dir(),
-        state_dir = spec.state_dir,
+        server_bin = quote_systemd_arg(server_bin),
+        public_dir = quote_systemd_arg(&public_dir),
+        state_dir = directive("state_dir", &spec.state_dir)?,
         memory = memory,
         cpu = cpu,
-    )
+    ))
+}
+
+fn env_key_is_valid(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .chars()
+            .enumerate()
+            .all(|(i, c)| c.is_ascii_alphabetic() || c == '_' || (i > 0 && c.is_ascii_digit()))
 }
 
 /// Render an `EnvironmentFile` body from key/value pairs.
-pub fn render_env_file(env: &BTreeMap<String, String>) -> String {
+///
+/// Values outside a conservative plain set are double-quoted. Inside double
+/// quotes systemd keeps raw newlines (so PEM keys survive) and unescapes only
+/// `\"`, `\\`, `` \` `` and `\$`; any other backslash stays literal. Escaping
+/// exactly those four makes every value round-trip, including a trailing
+/// backslash that would otherwise escape the closing quote.
+pub fn render_env_file(env: &BTreeMap<String, String>) -> Result<String> {
     let mut out = String::new();
     for (k, v) in env {
-        // systemd EnvironmentFile is plain KEY=VALUE; quote values with spaces.
-        if v.contains(' ') || v.contains('#') {
-            out.push_str(&format!("{k}=\"{}\"\n", v.replace('"', "\\\"")));
-        } else {
+        if !env_key_is_valid(k) {
+            return Err(Error::FieldValidation {
+                field: "key".into(),
+                detail: format!(
+                    "env key '{}' must match [A-Za-z_][A-Za-z0-9_]*",
+                    k.escape_debug()
+                ),
+            });
+        }
+        // The value itself is never put in the message: env vars hold secrets.
+        unitsafe::check_env_value(k, v)?;
+        let plain = !v.is_empty()
+            && v.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./:@,+=%".contains(c));
+        if plain {
             out.push_str(&format!("{k}={v}\n"));
+        } else {
+            let mut quoted = String::with_capacity(v.len() + 2);
+            for c in v.chars() {
+                if matches!(c, '"' | '\\' | '`' | '$') {
+                    quoted.push('\\');
+                }
+                quoted.push(c);
+            }
+            out.push_str(&format!("{k}=\"{quoted}\"\n"));
         }
     }
-    out
+    Ok(out)
+}
+
+/// Parse an `EnvironmentFile` body the way systemd does (`parse_env_file_internal`
+/// in systemd's `env-file.c`): `#`/`;` comments, single quotes taken
+/// literally, double quotes with `\" \\ \` \$` escapes and raw newlines,
+/// backslash escapes and trailing-whitespace trimming in unquoted values.
+/// The `proc` runtime uses it so both runtimes see identical environments.
+pub fn parse_env_file(body: &str) -> BTreeMap<String, String> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum S {
+        PreKey,
+        Key,
+        PreValue,
+        Value,
+        ValueEscape,
+        Single,
+        Double,
+        DoubleEscape,
+        Comment,
+        CommentEscape,
+    }
+    fn finish(
+        map: &mut BTreeMap<String, String>,
+        key: &mut String,
+        value: &mut String,
+        key_ws: Option<usize>,
+        value_ws: Option<usize>,
+    ) {
+        if let Some(i) = key_ws {
+            key.truncate(i);
+        }
+        if let Some(i) = value_ws {
+            value.truncate(i);
+        }
+        map.insert(std::mem::take(key), std::mem::take(value));
+    }
+    let newline = |c: char| c == '\n' || c == '\r';
+    let ws = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r');
+
+    let mut map = BTreeMap::new();
+    let mut state = S::PreKey;
+    let (mut key, mut value) = (String::new(), String::new());
+    let (mut key_ws, mut value_ws): (Option<usize>, Option<usize>) = (None, None);
+    for c in body.chars() {
+        match state {
+            S::PreKey => {
+                if c == '#' || c == ';' {
+                    state = S::Comment;
+                } else if !ws(c) {
+                    state = S::Key;
+                    key_ws = None;
+                    key.push(c);
+                }
+            }
+            S::Key => {
+                if newline(c) {
+                    state = S::PreKey;
+                    key.clear();
+                } else if c == '=' {
+                    state = S::PreValue;
+                    value_ws = None;
+                } else {
+                    if !ws(c) {
+                        key_ws = None;
+                    } else if key_ws.is_none() {
+                        key_ws = Some(key.len());
+                    }
+                    key.push(c);
+                }
+            }
+            S::PreValue => {
+                if newline(c) {
+                    state = S::PreKey;
+                    finish(&mut map, &mut key, &mut value, key_ws, None);
+                } else if c == '\'' {
+                    state = S::Single;
+                } else if c == '"' {
+                    state = S::Double;
+                } else if c == '\\' {
+                    state = S::ValueEscape;
+                } else if !ws(c) {
+                    state = S::Value;
+                    value.push(c);
+                }
+            }
+            S::Value => {
+                if newline(c) {
+                    state = S::PreKey;
+                    finish(&mut map, &mut key, &mut value, key_ws, value_ws);
+                } else if c == '\\' {
+                    state = S::ValueEscape;
+                    value_ws = None;
+                } else {
+                    if !ws(c) {
+                        value_ws = None;
+                    } else if value_ws.is_none() {
+                        value_ws = Some(value.len());
+                    }
+                    value.push(c);
+                }
+            }
+            S::ValueEscape => {
+                state = S::Value;
+                if !newline(c) {
+                    value.push(c);
+                }
+            }
+            S::Single => {
+                if c == '\'' {
+                    state = S::PreValue;
+                } else {
+                    value.push(c);
+                }
+            }
+            S::Double => {
+                if c == '"' {
+                    state = S::PreValue;
+                } else if c == '\\' {
+                    state = S::DoubleEscape;
+                } else {
+                    value.push(c);
+                }
+            }
+            S::DoubleEscape => {
+                state = S::Double;
+                if matches!(c, '"' | '\\' | '`' | '$') {
+                    value.push(c);
+                } else if c != '\n' {
+                    value.push('\\');
+                    value.push(c);
+                }
+            }
+            S::Comment => {
+                if c == '\\' {
+                    state = S::CommentEscape;
+                } else if newline(c) {
+                    state = S::PreKey;
+                }
+            }
+            S::CommentEscape => {
+                state = if newline(c) { S::PreKey } else { S::Comment };
+            }
+        }
+    }
+    match state {
+        S::Value => finish(&mut map, &mut key, &mut value, key_ws, value_ws),
+        S::PreValue | S::ValueEscape | S::Single | S::Double | S::DoubleEscape => {
+            finish(&mut map, &mut key, &mut value, key_ws, None)
+        }
+        _ => {}
+    }
+    map
 }
 
 #[async_trait]
 impl Runtime for SystemdRuntime {
     async fn apply(&self, spec: &AppSpec, env: &BTreeMap<String, String>) -> Result<()> {
+        // Render first: a spec that would produce an unsafe unit or env file
+        // fails before any binary, user or file is touched.
+        let unit_body = if spec.kind == "static" {
+            let server_bin = std::env::current_exe()
+                .map(|p| p.to_string_lossy().into_owned())
+                .map_err(|e| Error::Internal(format!("cannot locate turaes binary: {e}")))?;
+            render_static_unit(spec, &server_bin)?
+        } else {
+            render_unit(spec)?
+        };
+        let env_body = render_env_file(env)?;
+
         // 1. Materialize the artifact: sync the publish dir for `static` apps,
         // install the binary otherwise (skipped for `command` apps, which
         // execute their argv in place). Installs are atomic (safe while the
@@ -276,21 +511,13 @@ impl Runtime for SystemdRuntime {
             if let Some(parent) = Path::new(env_file).parent() {
                 tokio::fs::create_dir_all(parent).await?;
             }
-            crate::runtime::write_env_file(env_file, &render_env_file(env)).await?;
+            crate::runtime::write_env_file(env_file, &env_body).await?;
         }
         self.chown_state(spec).await;
 
         // 3. Unit file.
-        let body = if spec.kind == "static" {
-            let server_bin = std::env::current_exe()
-                .map(|p| p.to_string_lossy().into_owned())
-                .map_err(|e| Error::Internal(format!("cannot locate turaes binary: {e}")))?;
-            render_static_unit(spec, &server_bin)
-        } else {
-            render_unit(spec)
-        };
         tokio::fs::create_dir_all(&self.unit_dir).await?;
-        tokio::fs::write(self.unit_path(spec), body).await?;
+        tokio::fs::write(self.unit_path(spec), unit_body).await?;
         self.systemctl(&["daemon-reload"]).await?;
         self.systemctl(&["enable", &spec.unit_name()]).await?;
         Ok(())
@@ -377,7 +604,7 @@ mod tests {
 
     #[test]
     fn unit_contains_hardening_and_execstart() {
-        let unit = render_unit(&spec());
+        let unit = render_unit(&spec()).unwrap();
         assert!(unit.contains("ExecStart=/usr/local/bin/beruang-gateway"));
         assert!(unit.contains("User=beruang"));
         assert!(unit.contains("EnvironmentFile=/etc/beruang.env"));
@@ -392,12 +619,12 @@ mod tests {
         let mut s = spec();
         s.mem_limit_mb = Some(512);
         s.cpu_quota_pct = Some(150);
-        let unit = render_unit(&s);
+        let unit = render_unit(&s).unwrap();
         assert!(unit.contains("MemoryMax=512M"));
         assert!(unit.contains("CPUQuota=150%"));
         assert!(unit.contains("TasksMax=512"));
 
-        let bare = render_unit(&spec());
+        let bare = render_unit(&spec()).unwrap();
         assert!(!bare.contains("MemoryMax="));
         assert!(!bare.contains("CPUQuota="));
         assert!(bare.contains("TasksMax=512"));
@@ -413,12 +640,12 @@ mod tests {
             "--bind".into(),
             "127.0.0.1:8000".into(),
         ]);
-        let unit = render_unit(&s);
+        let unit = render_unit(&s).unwrap();
         assert!(unit.contains("ExecStart=/opt/venv/bin/python -m gunicorn --bind 127.0.0.1:8000"));
 
         let mut s = spec();
         s.command = Some(vec!["/bin/echo".into(), "hello world".into()]);
-        let unit = render_unit(&s);
+        let unit = render_unit(&s).unwrap();
         assert!(unit.contains("ExecStart=/bin/echo \"hello world\""));
     }
 
@@ -426,7 +653,7 @@ mod tests {
     fn unit_renders_static_server() {
         let mut s = spec();
         s.kind = "static".into();
-        let unit = render_static_unit(&s, "/usr/local/bin/turaes");
+        let unit = render_static_unit(&s, "/usr/local/bin/turaes").unwrap();
         assert!(unit.contains(
             "ExecStart=/usr/local/bin/turaes serve-static --dir /var/lib/beruang/beruang/public --port 8000"
         ));
@@ -438,7 +665,7 @@ mod tests {
     fn unit_honors_workdir_override() {
         let mut s = spec();
         s.workdir = Some("/srv/beruang".into());
-        let unit = render_unit(&s);
+        let unit = render_unit(&s).unwrap();
         assert!(unit.contains("WorkingDirectory=/srv/beruang"));
     }
 
@@ -446,7 +673,7 @@ mod tests {
     fn unit_appends_args() {
         let mut s = spec();
         s.args = Some("--verbose --port 8000".into());
-        let unit = render_unit(&s);
+        let unit = render_unit(&s).unwrap();
         assert!(unit.contains("ExecStart=/usr/local/bin/beruang-gateway --verbose --port 8000"));
     }
 
@@ -455,8 +682,201 @@ mod tests {
         let mut env = BTreeMap::new();
         env.insert("PLAIN".to_string(), "value".to_string());
         env.insert("SPACED".to_string(), "a b".to_string());
-        let body = render_env_file(&env);
+        let body = render_env_file(&env).unwrap();
         assert!(body.contains("PLAIN=value"));
         assert!(body.contains("SPACED=\"a b\""));
+    }
+
+    fn field_of(err: Error) -> String {
+        match err {
+            Error::FieldValidation { field, .. } => field,
+            other => panic!("expected a field validation error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn newline_in_args_is_refused_at_render() {
+        let mut s = spec();
+        s.args = Some("x\nExecStartPre=+/bin/sh -c 'id > /root/pwn'".into());
+        assert_eq!(field_of(render_unit(&s).unwrap_err()), "args");
+        s.args = Some("x\rUser=root".into());
+        assert_eq!(field_of(render_unit(&s).unwrap_err()), "args");
+    }
+
+    #[test]
+    fn newline_in_command_is_refused_at_render() {
+        let mut s = spec();
+        s.command = Some(vec!["/bin/echo".into(), "hi\nUser=root".into()]);
+        assert_eq!(field_of(render_unit(&s).unwrap_err()), "command");
+        s.command = Some(vec!["/bin/echo\n".into()]);
+        assert_eq!(field_of(render_unit(&s).unwrap_err()), "command");
+    }
+
+    #[test]
+    fn newline_in_workdir_is_refused_at_render() {
+        let mut s = spec();
+        s.workdir = Some("/srv/x\nUser=root".into());
+        assert_eq!(field_of(render_unit(&s).unwrap_err()), "workdir");
+        let mut st = s.clone();
+        st.kind = "static".into();
+        assert_eq!(
+            field_of(render_static_unit(&st, "/usr/local/bin/turaes").unwrap_err()),
+            "workdir"
+        );
+    }
+
+    #[test]
+    fn trailing_backslash_cannot_continue_into_next_directive() {
+        let mut s = spec();
+        s.args = Some("--flag \\".into());
+        assert_eq!(field_of(render_unit(&s).unwrap_err()), "args");
+        let mut s = spec();
+        s.workdir = Some("/srv/x\\".into());
+        assert_eq!(field_of(render_unit(&s).unwrap_err()), "workdir");
+    }
+
+    #[test]
+    fn lone_semicolon_in_args_is_refused() {
+        let mut s = spec();
+        s.args = Some("--a ; +/bin/sh -c id".into());
+        assert_eq!(field_of(render_unit(&s).unwrap_err()), "args");
+    }
+
+    #[test]
+    fn privileged_executable_prefix_is_refused() {
+        for exe in [
+            "+/bin/sh",
+            "!/bin/sh",
+            "!!/bin/sh",
+            "-/bin/sh",
+            "@/bin/sh",
+            ":/bin/sh",
+        ] {
+            let mut s = spec();
+            s.command = Some(vec![exe.into(), "-c".into(), "id".into()]);
+            assert_eq!(field_of(render_unit(&s).unwrap_err()), "command", "{exe}");
+        }
+        let mut s = spec();
+        s.command = Some(vec![]);
+        assert!(render_unit(&s).is_err());
+    }
+
+    #[test]
+    fn percent_is_escaped_as_literal() {
+        let mut s = spec();
+        s.args = Some("--threshold 100%".into());
+        let unit = render_unit(&s).unwrap();
+        assert!(unit.contains("ExecStart=/usr/local/bin/beruang-gateway --threshold 100%%\n"));
+
+        let mut s = spec();
+        s.command = Some(vec!["/bin/echo".into(), "%n".into(), "50% off".into()]);
+        s.workdir = Some("/srv/100%".into());
+        let unit = render_unit(&s).unwrap();
+        assert!(unit.contains("ExecStart=/bin/echo %%n \"50%% off\"\n"));
+        assert!(unit.contains("WorkingDirectory=/srv/100%%\n"));
+        // Limits keep their own literal `%` suffix.
+        let mut s = spec();
+        s.cpu_quota_pct = Some(50);
+        assert!(render_unit(&s).unwrap().contains("CPUQuota=50%\n"));
+    }
+
+    #[test]
+    fn env_expansion_is_preserved() {
+        let mut s = spec();
+        s.args = Some("--port ${PORT} --host $HOST".into());
+        let unit = render_unit(&s).unwrap();
+        assert!(
+            unit.contains("ExecStart=/usr/local/bin/beruang-gateway --port ${PORT} --host $HOST\n")
+        );
+
+        let mut s = spec();
+        s.command = Some(vec!["/bin/app".into(), "--port=${PORT}".into()]);
+        assert!(render_unit(&s)
+            .unwrap()
+            .contains("ExecStart=/bin/app --port=${PORT}\n"));
+    }
+
+    #[test]
+    fn argv_quoting_handles_quotes_backslashes_and_separators() {
+        let mut s = spec();
+        s.command = Some(vec![
+            "/bin/echo".into(),
+            "say \"hi\"".into(),
+            "C:\\dir".into(),
+            "it's".into(),
+            ";".into(),
+            "".into(),
+        ]);
+        let unit = render_unit(&s).unwrap();
+        assert!(
+            unit.contains(
+                "ExecStart=/bin/echo \"say \\\"hi\\\"\" \"C:\\\\dir\" \"it's\" \";\" \"\"\n"
+            ),
+            "{unit}"
+        );
+    }
+
+    #[test]
+    fn env_file_round_trips_awkward_values() {
+        let mut env = BTreeMap::new();
+        let values = [
+            ("SPACES", "a b  c "),
+            ("QUOTES", "say \"hi\" and 'bye'"),
+            ("BACKSLASH", "C:\\path\\n"),
+            ("TRAILING", "ends with \\"),
+            ("DOLLAR", "$HOME and ${PORT} and `id`"),
+            ("HASH", "#not-a-comment"),
+            ("PEM", "-----BEGIN KEY-----\nabc\ndef\n-----END KEY-----\n"),
+            ("CRLF", "line1\r\nline2"),
+            ("TAB", "a\tb"),
+            ("EMPTY", ""),
+            ("LEADING", "  padded"),
+            ("PLAIN", "postgres://u@h:5432/db?x=1"),
+            ("PCT", "100%"),
+        ];
+        for (k, v) in values {
+            env.insert(k.to_string(), v.to_string());
+        }
+        let body = render_env_file(&env).unwrap();
+        // Multi-line values stay inside one quoted assignment.
+        assert!(body.contains("PEM=\"-----BEGIN KEY-----\nabc\n"));
+        assert!(body.contains("TRAILING=\"ends with \\\\\"\n"));
+        assert!(body.contains("DOLLAR=\"\\$HOME and \\${PORT} and \\`id\\`\"\n"));
+        assert!(body.contains("PCT=100%\n"));
+        assert!(body.contains("EMPTY=\"\"\n"));
+        assert_eq!(parse_env_file(&body), env);
+    }
+
+    #[test]
+    fn env_file_newline_cannot_define_another_variable() {
+        let mut env = BTreeMap::new();
+        env.insert("A".to_string(), "x\nLD_PRELOAD=/tmp/evil.so".to_string());
+        let parsed = parse_env_file(&render_env_file(&env).unwrap());
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed["A"], "x\nLD_PRELOAD=/tmp/evil.so");
+    }
+
+    #[test]
+    fn env_file_refuses_nul_and_bad_keys() {
+        let mut env = BTreeMap::new();
+        env.insert("A".to_string(), "a\0b".to_string());
+        assert!(render_env_file(&env).is_err());
+        let mut env = BTreeMap::new();
+        env.insert("A\nB".to_string(), "x".to_string());
+        assert!(render_env_file(&env).is_err());
+    }
+
+    #[test]
+    fn env_parser_follows_systemd_rules() {
+        let body = "# c\n; c\nA=1\nB = spaced value   \nC='single $x \\n'\nD=\"dq \\q \\$ \\\\\"\nE=un\\ esc\nF=\"multi\nline\"\nG=\n";
+        let env = parse_env_file(body);
+        assert_eq!(env["A"], "1");
+        assert_eq!(env["B"], "spaced value");
+        assert_eq!(env["C"], "single $x \\n");
+        assert_eq!(env["D"], "dq \\q $ \\");
+        assert_eq!(env["E"], "un esc");
+        assert_eq!(env["F"], "multi\nline");
+        assert_eq!(env["G"], "");
+        assert_eq!(env.len(), 7);
     }
 }

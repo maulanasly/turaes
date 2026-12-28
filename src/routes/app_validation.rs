@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 use turaes_core::db::Pool;
-use turaes_core::{Error, FieldIssue, Result};
+use turaes_core::{unitsafe, Error, FieldIssue, Result};
 
 use crate::routes::{apps, domains, quotas};
 use crate::state::AppState;
@@ -36,6 +36,8 @@ pub struct CheckedDraft {
     pub command: Option<Vec<String>>,
     /// Effective static source directory.
     pub publish_dir: Option<String>,
+    /// Effective working directory override.
+    pub workdir: Option<String>,
     /// Effective loopback port (`0` means none).
     pub port: i64,
     /// Effective primary domain (`None` means no route).
@@ -110,6 +112,60 @@ pub fn error_to_issue(error: Error, fallback_field: &str) -> FieldIssue {
             code: other.code().into(),
             detail: other.to_string(),
         },
+    }
+}
+
+/// User-supplied strings that reach the generated systemd unit (or sit next
+/// to it as paths and probe routes). `None` means "not provided".
+pub(crate) struct UnitFields<'a> {
+    pub args: Option<&'a str>,
+    pub command: Option<&'a [String]>,
+    pub workdir: Option<&'a str>,
+    pub binary_path: Option<&'a str>,
+    pub publish_dir: Option<&'a str>,
+    pub metrics_path: Option<&'a str>,
+    pub health_path: Option<&'a str>,
+}
+
+/// Unit-injection guards for every provided field, in field order. Create,
+/// update and preflight share this list so they always agree; the renderer
+/// repeats the checks for rows that predate them.
+pub(crate) fn unit_field_errors(fields: &UnitFields<'_>) -> Vec<Error> {
+    let mut errors = Vec::new();
+    let mut push = |result: Result<()>| {
+        if let Err(e) = result {
+            errors.push(e);
+        }
+    };
+    if let Some(args) = fields.args {
+        push(unitsafe::check_exec_args("args", args));
+    }
+    if let Some(argv) = fields.command {
+        push(unitsafe::check_command("command", argv));
+    }
+    if let Some(workdir) = fields.workdir {
+        push(unitsafe::check_directive_value("workdir", workdir));
+    }
+    if let Some(binary_path) = fields.binary_path {
+        push(unitsafe::reject_control_chars("binary_path", binary_path));
+    }
+    if let Some(publish_dir) = fields.publish_dir {
+        push(unitsafe::reject_control_chars("publish_dir", publish_dir));
+    }
+    if let Some(metrics_path) = fields.metrics_path {
+        push(unitsafe::reject_control_chars("metrics_path", metrics_path));
+    }
+    if let Some(health_path) = fields.health_path {
+        push(unitsafe::reject_control_chars("health_path", health_path));
+    }
+    errors
+}
+
+/// First unit-field problem as an error, for the fail-fast handlers.
+pub(crate) fn check_unit_fields(fields: &UnitFields<'_>) -> Result<()> {
+    match unit_field_errors(fields).into_iter().next() {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
 }
 
@@ -252,7 +308,26 @@ pub async fn validate_draft(
             ),
         );
     }
-    if let Some(argv) = &draft.command {
+    let unit_errors = unit_field_errors(&UnitFields {
+        args: draft.args.as_deref(),
+        command: draft.command.as_deref(),
+        workdir: draft.workdir.as_deref(),
+        // For argv apps binary_path is command[0], already checked above.
+        binary_path: draft
+            .binary_path
+            .as_deref()
+            .filter(|_| draft.command.is_none()),
+        publish_dir: draft.publish_dir.as_deref(),
+        metrics_path: draft.metrics_path.as_deref(),
+        health_path: None,
+    });
+    let unsafe_command = unit_errors
+        .iter()
+        .any(|e| matches!(e, Error::FieldValidation { field, .. } if field == "command"));
+    for e in unit_errors {
+        check(&mut failed, &mut errors, "kind", error_to_issue(e, "kind"));
+    }
+    if let Some(argv) = draft.command.as_ref().filter(|_| !unsafe_command) {
         if argv.is_empty() || argv.iter().any(|a| a.trim().is_empty()) {
             check(
                 &mut failed,
