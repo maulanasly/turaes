@@ -762,10 +762,14 @@ async fn serve(cfg: Arc<Config>) {
         .await
         .unwrap_or_else(|e| fatal(format!("failed to bind {addr}: {e}")));
     tracing::info!(%addr, "turaes listening");
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .unwrap_or_else(|e| fatal(e));
+    // Peer addresses feed the per-client sign-in rate limit.
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .unwrap_or_else(|e| fatal(e));
 }
 
 /// Resolve on SIGTERM/SIGINT so the API drains in-flight requests on restart.

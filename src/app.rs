@@ -15,6 +15,12 @@ use crate::state::AppState;
 
 /// Build the full Axum router.
 pub fn build_router(state: AppState) -> Router {
+    build_router_with_limits(state, security::RateLimiter::defaults())
+}
+
+/// Build the router with explicit rate-limit floors (tests tune these).
+pub fn build_router_with_limits(state: AppState, limiter: security::RateLimiter) -> Router {
+    let limiter = Arc::new(limiter);
     // Tenant-scoped surface, nested under `/api/v1/orgs/{org}`. The `{org}`
     // capture accepts an organization id or slug; every handler enforces a
     // role floor for it (see `authz::authorize_org`).
@@ -115,6 +121,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/servers/{id}/stats", get(routes::servers::stats))
         .route("/servers/{id}/validate", post(routes::servers::validate))
         .route("/servers/{id}/bootstrap", post(routes::servers::bootstrap))
+        // Write limiting sits inside auth (layers added later run earlier):
+        // it is keyed by the resolved principal, and requests that fail auth
+        // never reach it, so anonymous traffic cannot drain anyone's bucket.
+        .layer(axum::middleware::from_fn_with_state(
+            limiter.clone(),
+            security::limit_writes,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_auth,
@@ -131,13 +144,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/agent/artifacts/{hash}", get(routes::agent::download))
         .with_state(state.clone());
 
-    // Perimeter, innermost first: CSRF binding, then global rate limits, then
-    // the request timeout. (Layers added later run earlier, so tracing stays
+    // Perimeter, innermost first: CSRF binding, then the sign-in rate limit,
+    // then the request timeout. (Layers added later run earlier, so tracing stays
     // outermost.) Security headers ride on every response, including the
     // dashboard and health checks. HSTS is only emitted for https origins,
     // and without includeSubDomains so sibling hosts are never affected.
     // No CSP: the zero-build UI boots from an inline script by design.
-    let limiter = Arc::new(security::RateLimiter::defaults());
     let mut router = Router::new()
         .nest("/api/v1", api)
         .merge(public)
@@ -145,7 +157,7 @@ pub fn build_router(state: AppState) -> Router {
         .layer(axum::middleware::from_fn(security::csrf))
         .layer(axum::middleware::from_fn_with_state(
             limiter,
-            security::limit,
+            security::limit_auth,
         ))
         .layer(axum::middleware::from_fn(security::timeout))
         .layer(SetResponseHeaderLayer::overriding(
