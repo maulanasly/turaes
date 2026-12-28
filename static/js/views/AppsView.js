@@ -60,7 +60,7 @@ function FieldError({ errors, name }) {
     : null;
 }
 
-function NewAppForm({ servers, onCreated, initial }) {
+function NewAppForm({ servers, onCreated, initial, isOperator }) {
   const [draft, setDraft] = useState(() => {
     const base = emptyDraft(servers[0] ? servers[0].id : "local");
     if (initial) applyTemplate(base, initial);
@@ -330,7 +330,7 @@ function NewAppForm({ servers, onCreated, initial }) {
               aria-describedby=${fieldErrors.runtime ? "field-error-runtime" : null}
               onChange=${(e) => set({ runtime: e.target.value })}>
               <option value="systemd">systemd (default)</option>
-              <option value="proc">turaes (proc)</option>
+              ${isOperator && html`<option value="proc">turaes (proc)</option>`}
             </select>
             <${FieldError} errors=${fieldErrors} name="runtime" />
           </label>
@@ -386,7 +386,7 @@ function NewAppForm({ servers, onCreated, initial }) {
     </form>`;
 }
 
-export function AppsView({ user, servers }) {
+export function AppsView({ user, servers, isOperator }) {
   const [apps, setApps] = useState(null);
   const [error, setError] = useState(null);
   const [showAdd, setShowAdd] = useState(false);
@@ -518,7 +518,7 @@ export function AppsView({ user, servers }) {
           </button>`}
         </div>
       </div>
-      ${showAdd && user && html`<div class="form-wrap"><${NewAppForm} servers=${servers} initial=${templateDefaults} onCreated=${created} /></div>`}
+      ${showAdd && user && html`<div class="form-wrap"><${NewAppForm} servers=${servers} initial=${templateDefaults} onCreated=${created} isOperator=${isOperator} /></div>`}
       ${error
         ? html`<p class="muted">Could not load applications: ${error}</p>
           <div><button class="btn" onClick=${retry}>Retry</button></div>`

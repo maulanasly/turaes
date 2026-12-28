@@ -323,7 +323,7 @@ function Domains({ appId }) {
     </div>`;
 }
 
-function EditForm({ app, servers, onSaved }) {
+function EditForm({ app, servers, onSaved, isOperator }) {
   const [busy, setBusy] = useState(false);
   const [fieldErrors, setFieldErrors] = useState({});
   const [formError, setFormError] = useState(null);
@@ -438,7 +438,7 @@ function EditForm({ app, servers, onSaved }) {
           <select name="runtime" aria-invalid=${fieldErrors.runtime ? "true" : null}
             aria-describedby=${fieldErrors.runtime ? "field-error-runtime" : null}>
             <option value="systemd" selected=${app.runtime === "systemd"}>systemd</option>
-            <option value="proc" selected=${app.runtime === "proc"}>turaes (proc)</option>
+            ${(isOperator || app.runtime === "proc") && html`<option value="proc" selected=${app.runtime === "proc"}>turaes (proc)</option>`}
           </select>
           <${FieldError} errors=${fieldErrors} name="runtime" />
         </label>
@@ -504,7 +504,7 @@ function EditForm({ app, servers, onSaved }) {
     </form>`;
 }
 
-function Settings({ app, servers, user, onSaved }) {
+function Settings({ app, servers, user, onSaved, isOperator }) {
   const del = async () => {
     if (!(await confirmAction({
       title: `Delete ${app.name}?`,
@@ -521,7 +521,7 @@ function Settings({ app, servers, user, onSaved }) {
     }
   };
   return html`
-    ${user ? html`<${EditForm} app=${app} servers=${servers} onSaved=${onSaved} />` : null}
+    ${user ? html`<${EditForm} app=${app} servers=${servers} onSaved=${onSaved} isOperator=${isOperator} />` : null}
     <div class="table-wrap"><table>
       <tbody>
         <tr><th>Name</th><td class="mono">${app.name}</td></tr>
@@ -535,7 +535,7 @@ function Settings({ app, servers, user, onSaved }) {
     </div>`}`;
 }
 
-export function AppDetailView({ id, tab, range: routeRange, user, servers }) {
+export function AppDetailView({ id, tab, range: routeRange, user, servers, isOperator }) {
   const [app, setApp] = useState(null);
   const [notFound, setNotFound] = useState(false);
   const [error, setError] = useState(null);
@@ -889,7 +889,7 @@ export function AppDetailView({ id, tab, range: routeRange, user, servers }) {
         ${tab === "activity" && html`<${Activity} entries=${activity} />`}
         ${tab === "environment" && html`<${Environment} env=${env} appId=${id} reload=${loadEnv} />`}
         ${tab === "logs" && html`<${LogViewer} appId=${id} />`}
-        ${tab === "settings" && html`<${Settings} app=${app} servers=${servers} user=${user} onSaved=${loadApp} />`}
+        ${tab === "settings" && html`<${Settings} app=${app} servers=${servers} user=${user} onSaved=${loadApp} isOperator=${isOperator} />`}
       </div>
     </section>`;
 }

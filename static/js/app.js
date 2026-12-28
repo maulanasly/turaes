@@ -68,6 +68,8 @@ function Shell() {
   // (via `key`) instead of a full page reload.
   const [org, setOrgState] = useState(() => getOrg() || "default");
   const [orgs, setOrgs] = useState([]);
+  // Platform operator (admin of `default`), as decided server-side.
+  const [isOperator, setIsOperator] = useState(false);
   const [fleetKnown, setFleetKnown] = useState(false);
   const [fleetFailed, setFleetFailed] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -140,6 +142,7 @@ function Shell() {
         const me = await api("/api/v1/me");
         const list = me.orgs || [];
         setOrgs(list);
+        setIsOperator(me.is_operator === true);
         let stored = null;
         try { stored = localStorage.getItem("turaes-org"); } catch (e) {}
         const pick = list.find((o) => o.slug === stored)
@@ -230,7 +233,6 @@ function Shell() {
   const warns = alerts.filter((a) => a.severity !== "critical");
   // Servers is operator-gated and Tokens is org-admin-gated server-side; the
   // nav mirrors that so restricted users never hit a dead end.
-  const isOperator = orgs.some((o) => o.role === "admin" || o.role === "owner");
   const orgRole = (orgs.find((o) => o.slug === org) || {}).role;
   const canManageTokens = orgRole === "admin" || orgRole === "owner";
 
@@ -333,8 +335,8 @@ function Shell() {
       ${warns.length > 0 && html`<${AlertSection} cls="notice-warning"
         title=${`Warnings (${warns.length})`} items=${warns} />`}
       <${ErrorBoundary} key=${route.view + "/" + (route.id || "")}>
-      ${route.view === "apps" && html`<${AppsView} key=${org} user=${user} servers=${servers} />`}
-      ${route.view === "app" && html`<${AppDetailView} key=${org} id=${route.id} tab=${route.tab} range=${route.range} user=${user} servers=${servers} />`}
+      ${route.view === "apps" && html`<${AppsView} key=${org} user=${user} servers=${servers} isOperator=${isOperator} />`}
+      ${route.view === "app" && html`<${AppDetailView} key=${org} id=${route.id} tab=${route.tab} range=${route.range} user=${user} servers=${servers} isOperator=${isOperator} />`}
       ${route.view === "catalog" && html`<${CatalogView} key=${org} user=${user} servers=${servers} />`}
       ${route.view === "servers" && html`<${ServersView} key=${org} user=${user} onChanged=${loadServers} />`}
       ${route.view === "server" && html`<${ServerDetailView} key=${org} id=${route.id} />`}
