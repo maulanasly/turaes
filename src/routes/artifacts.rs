@@ -31,7 +31,8 @@ pub async fn download(
         "SELECT count(*) FROM deployments d JOIN applications a ON a.id = d.application_id \
          WHERE d.artifact_hash = ? AND a.org_id IN ({placeholders})"
     );
-    let mut q = sqlx::query_scalar::<_, i64>(&sql).bind(&hash);
+    // Only `?` placeholders are interpolated; every value is bound.
+    let mut q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql)).bind(&hash);
     for org in &orgs {
         q = q.bind(org);
     }

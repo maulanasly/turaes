@@ -499,7 +499,11 @@ async fn cleanup(state: &AppState) -> turaes_core::Result<()> {
         ("server_metrics", "recorded_at"),
     ] {
         let sql = format!("DELETE FROM {table} WHERE {ts} < datetime('now', ?)");
-        sqlx::query(&sql).bind(&cutoff).execute(&state.pool).await?;
+        // Table and column names come from the fixed list above.
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(&cutoff)
+            .execute(&state.pool)
+            .await?;
     }
     Ok(())
 }

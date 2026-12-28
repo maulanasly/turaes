@@ -43,8 +43,13 @@ mkdir -p "${CONFIG_DIR}" "${STATE_DIR}" "${APP_BIN_DIR}"
 if [[ ! -f "${ENV_FILE}" ]]; then
   log "seeding ${ENV_FILE}"
   secret="$(openssl rand -hex 32)"
-  sed "s|^TURAES_JWT_SECRET=.*|TURAES_JWT_SECRET=${secret}|" \
-    "${SCRIPT_DIR}/turaes.env.example" > "${ENV_FILE}"
+  # umask in a subshell: the file is created 0600, so the secret is never
+  # briefly world-readable between the write and a later chmod.
+  (
+    umask 077
+    sed "s|^TURAES_JWT_SECRET=.*|TURAES_JWT_SECRET=${secret}|" \
+      "${SCRIPT_DIR}/turaes.env.example" > "${ENV_FILE}"
+  )
   chmod 0600 "${ENV_FILE}"
   log "edit ${ENV_FILE} to set GitHub OAuth credentials before signing in"
 else

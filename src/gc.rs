@@ -88,9 +88,10 @@ async fn expire_orphans(
     dry_run: bool,
 ) -> Result<(usize, u64)> {
     let cutoff = format!("-{ORPHAN_DAYS} days");
-    let rows: Vec<(String, String)> = sqlx::query_as(&format!(
+    // `cutoff` is built from a compile-time constant, never from input.
+    let rows: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT id, hash FROM artifacts WHERE created_at < datetime('now', '{cutoff}')"
-    ))
+    )))
     .fetch_all(&state.pool)
     .await?;
     let dir = PathBuf::from(&state.cfg.runtime.artifact_dir).join("sha256");

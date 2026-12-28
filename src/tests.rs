@@ -6958,3 +6958,169 @@ async fn create_name_guard_reserved_then_state_dir() {
     .await;
     assert_eq!(resp.status(), StatusCode::CREATED);
 }
+
+/// A router with auth enforced and tight write/sign-in floors.
+async fn limited_router(
+    dir: &std::path::Path,
+    limiter: crate::security::RateLimiter,
+) -> (AppState, axum::Router) {
+    let mut state = test_state(dir).await;
+    state.auth_disabled = false;
+    let router = app::build_router_with_limits(state.clone(), limiter);
+    (state, router)
+}
+
+fn session_post(state: &AppState, github_id: i64, login: &str) -> Request<Body> {
+    let token = state.issuer.mint(github_id, login, None).unwrap();
+    Request::builder()
+        .method("POST")
+        .uri("/api/v1/orgs")
+        .header("cookie", format!("turaes_session={token}"))
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .unwrap()
+}
+
+fn anonymous_post() -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/api/v1/orgs/default/apps")
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn anonymous_writes_do_not_drain_authenticated_buckets() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, router) =
+        limited_router(dir.path(), crate::security::RateLimiter::new(60, 600, 2)).await;
+
+    // Far more anonymous mutations than the per-principal floor: all are
+    // rejected by auth, none by the limiter.
+    for _ in 0..20 {
+        let resp = router.clone().oneshot(anonymous_post()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // The operator still has their full allowance.
+    for _ in 0..2 {
+        let resp = router
+            .clone()
+            .oneshot(session_post(&state, 1001, "alice"))
+            .await
+            .unwrap();
+        assert_ne!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_ne!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+    let resp = router
+        .clone()
+        .oneshot(session_post(&state, 1001, "alice"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(resp.headers().contains_key("retry-after"));
+    let body = body_json(resp).await;
+    assert!(body["detail"].as_str().unwrap().contains("rate limit"));
+
+    // A different principal has an independent bucket.
+    let resp = router
+        .clone()
+        .oneshot(session_post(&state, 1002, "bob"))
+        .await
+        .unwrap();
+    assert_ne!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn session_probe_and_logout_are_not_rate_limited() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, router) =
+        limited_router(dir.path(), crate::security::RateLimiter::new(1, 1, 600)).await;
+    for _ in 0..10 {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/auth/me")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/auth/logout")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+}
+
+#[tokio::test]
+async fn sign_in_limit_is_per_remote_peer() {
+    use axum::extract::ConnectInfo;
+    let dir = tempfile::tempdir().unwrap();
+    let (_, router) =
+        limited_router(dir.path(), crate::security::RateLimiter::new(1, 600, 600)).await;
+    let login_from = |peer: &str| {
+        let mut req = Request::builder()
+            .uri("/auth/login")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(peer.parse::<std::net::SocketAddr>().unwrap()));
+        req
+    };
+
+    let first = router.clone().oneshot(login_from("203.0.113.7:5000")).await;
+    assert_ne!(first.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+    let again = router.clone().oneshot(login_from("203.0.113.7:5001")).await;
+    assert_eq!(again.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+    // A second remote client is unaffected.
+    let other = router
+        .clone()
+        .oneshot(login_from("198.51.100.4:5000"))
+        .await;
+    assert_ne!(other.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+    // Loopback peers (everything behind the proxy) share one bucket.
+    let local = router.clone().oneshot(login_from("127.0.0.1:6000")).await;
+    assert_ne!(local.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+    let local = router.clone().oneshot(login_from("127.0.0.1:6001")).await;
+    assert_eq!(local.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn preview_pages_are_not_embedded() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = test_router(dir.path()).await;
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/preview/registry.html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    // The real dashboard is still embedded.
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .uri("/index.html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}

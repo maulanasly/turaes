@@ -10,7 +10,7 @@ Rust (Axum + SQLite) + embedded zero-build UI. The proxy is
 
 ## Environment
 
-- **Rust**: 1.85+ (workspace `rust-version`)
+- **Rust**: 1.94+ (workspace `rust-version`; sqlx 0.9 floor)
 - **SQLite**: bundled via `sqlx`
 - **Proxy**: Pingora (optional `pingora` feature; Linux for the data plane)
 - **GitHub**: `gh` CLI authenticated as `maulanasly`
