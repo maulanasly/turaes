@@ -104,11 +104,14 @@ pub async fn list(
 }
 
 /// `POST /api/v1/orgs` — create an organization; the caller becomes `owner`.
+/// Operator-only: owning an org grants admin floors there (apps, runtimes),
+/// so self-service creation would let any viewer mint those rights.
 pub async fn create(
     State(state): State<AppState>,
     Extension(user): Extension<CurrentUser>,
     Json(input): Json<CreateOrg>,
 ) -> Result<(StatusCode, Json<serde_json::Value>)> {
+    crate::authz::require_operator(&user)?;
     let slug = validate_slug(&input.slug)?;
     let name = input
         .name

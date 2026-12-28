@@ -42,6 +42,17 @@ pub struct QuotaUsage {
     pub domains: i64,
 }
 
+/// Resolve an org id or slug without a membership check: operators manage
+/// every tenant's quota, including orgs they never joined.
+async fn resolve_any_org(state: &AppState, org_ref: &str) -> Result<String> {
+    sqlx::query_scalar("SELECT id FROM organizations WHERE id = ? OR slug = ?")
+        .bind(org_ref)
+        .bind(org_ref)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("organization {org_ref}")))
+}
+
 fn validate_body(input: &QuotaBody) -> Result<()> {
     for (name, v) in [
         ("max_apps", input.max_apps),
@@ -186,14 +197,16 @@ pub async fn get(
     Ok(Json(serde_json::json!({ "quota": quota, "usage": used })))
 }
 
-/// `PUT /api/v1/orgs/{org}/quota` — replace ceilings (owner only).
+/// `PUT /api/v1/orgs/{org}/quota` — replace ceilings (platform operator
+/// only). Quotas bound a tenant, so the tenant's own owner cannot set them.
 pub async fn put(
     State(state): State<AppState>,
     Extension(user): Extension<CurrentUser>,
     Path(org): Path<String>,
     Json(input): Json<QuotaBody>,
 ) -> Result<Json<serde_json::Value>> {
-    let org_id = authz::authorize_org(&state, &user, &org, Role::Owner).await?;
+    authz::require_operator(&user)?;
+    let org_id = resolve_any_org(&state, &org).await?;
     validate_body(&input)?;
     let mut quota = quota_row(&state.pool, &org_id).await?;
     let old = quota.clone();
