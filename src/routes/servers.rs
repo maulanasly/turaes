@@ -88,6 +88,14 @@ pub async fn create(
     if input.name.trim().is_empty() || input.address.trim().is_empty() {
         return Err(Error::BadRequest("name and address are required".into()));
     }
+    // These values later reach ssh/scp argv and a remote shell script.
+    crate::bootstrap::validate_server_input(
+        &input.name,
+        &input.address,
+        input.ssh_host.as_deref(),
+        input.ssh_user.as_deref(),
+        input.ssh_port,
+    )?;
     let id = uuid::Uuid::new_v4().to_string();
     let ssh_key_enc = match input.ssh_key.as_deref() {
         Some(k) if !k.is_empty() => Some(state.secrets.seal(k)?),

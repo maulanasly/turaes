@@ -276,6 +276,13 @@ async fn server_add(
             "server --name and --address are required".into(),
         ));
     }
+    crate::bootstrap::validate_server_input(
+        name,
+        address,
+        ssh_host.as_deref(),
+        ssh_user.as_deref(),
+        ssh_port,
+    )?;
     let ssh_key_enc = match ssh_key_file {
         Some(path) => {
             let key = tokio::fs::read_to_string(&path)

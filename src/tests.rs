@@ -7599,3 +7599,49 @@ async fn agent_fetch_stores_verified_artifact() {
     assert_eq!(std::fs::read(path).unwrap(), b"genuine binary");
     assert!(store.has(&hash));
 }
+
+#[tokio::test]
+async fn create_server_rejects_injection_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = test_router(dir.path()).await;
+
+    let bad = [
+        json!({"name": "w\nTURAES_ENV", "address": "10.0.0.12"}),
+        json!({"name": "Worker", "address": "10.0.0.12"}),
+        json!({"name": "w1", "address": "-oProxyCommand=sh"}),
+        json!({"name": "w1", "address": "10.0.0.12", "ssh_host": "-oProxyCommand=sh"}),
+        json!({"name": "w1", "address": "10.0.0.12", "ssh_user": "-oProxyCommand=sh"}),
+        json!({"name": "w1", "address": "10.0.0.12", "ssh_user": "root@evil"}),
+        json!({"name": "w1", "address": "10.0.0.12", "ssh_port": 0}),
+    ];
+    for payload in bad {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/servers")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{payload}");
+        assert!(body_json(resp).await["detail"].is_string());
+    }
+
+    let ok = json!({"name": "w1", "address": "10.0.0.12", "ssh_host": "node1.internal", "ssh_user": "deploy", "ssh_port": 2222});
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/servers")
+                .header("content-type", "application/json")
+                .body(Body::from(ok.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+}
