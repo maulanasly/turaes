@@ -92,6 +92,14 @@ async fn test_router(dir: &std::path::Path) -> axum::Router {
     app::build_router(test_state(dir).await)
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 async fn body_json(resp: axum::response::Response) -> serde_json::Value {
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     serde_json::from_slice(&bytes).unwrap()
@@ -2365,8 +2373,8 @@ fn age_file(path: &std::path::Path, hours_ago: u64) {
 async fn artifact_gc_keeps_referenced_blobs() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(dir.path()).await;
-    let live_hex = "a".repeat(64);
-    let orphan_hex = "b".repeat(64);
+    let live_hex = sha256_hex(b"live");
+    let orphan_hex = sha256_hex(b"orphan");
     state
         .artifacts
         .store_bytes(&format!("sha256:{live_hex}"), b"live")
@@ -7547,4 +7555,47 @@ async fn delete_spares_the_binary_of_an_overlapping_legacy_app() {
     assert!(resp.status().is_success(), "{}", resp.status());
     assert!(!bin.join("pair.a").exists());
     assert!(bin.join("pair-a").exists());
+}
+
+/// Serve `body` for every request on an ephemeral loopback port.
+async fn serve_static_body(body: &'static [u8]) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = axum::Router::new().fallback(move || async move { body });
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn agent_fetch_rejects_tampered_artifact() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = turaes_core::artifact::ArtifactStore::new(dir.path());
+    let claimed = format!("sha256:{}", sha256_hex(b"genuine binary"));
+    let base = serve_static_body(b"tampered binary").await;
+
+    let err = crate::agent::fetch_artifact(&store, &reqwest::Client::new(), &base, "tok", &claimed)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("mismatch"), "{err}");
+    assert!(!store.has(&claimed));
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path().join("sha256"))
+        .map(|rd| rd.filter_map(|e| e.ok()).collect())
+        .unwrap_or_default();
+    assert!(leftovers.is_empty(), "store must stay empty: {leftovers:?}");
+}
+
+#[tokio::test]
+async fn agent_fetch_stores_verified_artifact() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = turaes_core::artifact::ArtifactStore::new(dir.path());
+    let hash = format!("sha256:{}", sha256_hex(b"genuine binary"));
+    let base = serve_static_body(b"genuine binary").await;
+
+    let path = crate::agent::fetch_artifact(&store, &reqwest::Client::new(), &base, "tok", &hash)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"genuine binary");
+    assert!(store.has(&hash));
 }

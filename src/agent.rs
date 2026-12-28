@@ -249,6 +249,38 @@ async fn read_proc(cfg: &Config, name: &str) -> Option<stats::ResourceStats> {
     Some(stats::proc_to_stats(parsed, 100, 4096))
 }
 
+/// Download `hash` from the control plane into the local store.
+///
+/// The body is streamed to disk and only kept if it hashes to `hash`: the
+/// agent installs and runs whatever lands in the store, so a tampered or
+/// truncated transfer must never be stored under the hash it claims.
+pub async fn fetch_artifact(
+    store: &ArtifactStore,
+    http: &reqwest::Client,
+    http_base: &str,
+    agent_token: &str,
+    hash: &str,
+) -> Result<std::path::PathBuf> {
+    let url = format!("{http_base}/agent/artifacts/{hash}");
+    let mut resp = http
+        .get(&url)
+        .bearer_auth(agent_token)
+        .send()
+        .await
+        .map_err(|e| turaes_core::Error::Internal(format!("artifact fetch failed: {e}")))?
+        .error_for_status()
+        .map_err(|e| turaes_core::Error::Internal(format!("artifact fetch {url}: {e}")))?;
+    let mut pending = store.begin_verified(hash).await?;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| turaes_core::Error::Internal(format!("artifact body: {e}")))?
+    {
+        pending.write(&chunk).await?;
+    }
+    pending.commit().await
+}
+
 /// Ensure the artifact is present, then install + restart the app.
 async fn reconcile(
     cfg: &Config,
@@ -260,19 +292,7 @@ async fn reconcile(
 ) -> Result<String> {
     let hash = &app.artifact_hash;
     if !store.has(hash) {
-        let url = format!("{http_base}/agent/artifacts/{hash}");
-        let bytes = http
-            .get(&url)
-            .bearer_auth(agent_token)
-            .send()
-            .await
-            .map_err(|e| turaes_core::Error::Internal(format!("artifact fetch failed: {e}")))?
-            .error_for_status()
-            .map_err(|e| turaes_core::Error::Internal(format!("artifact fetch {url}: {e}")))?
-            .bytes()
-            .await
-            .map_err(|e| turaes_core::Error::Internal(format!("artifact body: {e}")))?;
-        store.store_bytes(hash, &bytes).await?;
+        fetch_artifact(store, http, http_base, agent_token, hash).await?;
         tracing::info!(app = %app.name, hash = %hash, "artifact fetched");
     }
 
