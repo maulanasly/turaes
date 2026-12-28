@@ -505,6 +505,8 @@ pub async fn apply_manifest(
         .await;
     }
 
+    crate::routes::app_validation::ensure_name_installable(state, &manifest.name, &server_id, true)
+        .await?;
     // New apps cannot gate first: `secrets set` needs the app to exist. Gate
     // against the empty store for dry-run previews (a miss still aborts).
     if dry_run {

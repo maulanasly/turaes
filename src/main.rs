@@ -272,6 +272,32 @@ fn check_private_file(name: &'static str, path: &str) -> Check {
     }
 }
 
+/// Directories on the default root `PATH`. Apps installed into one of these
+/// shadow system tools for every root shell and script on the host.
+const PATH_DIRS: &[&str] = &[
+    "/usr/local/sbin",
+    "/usr/local/bin",
+    "/usr/sbin",
+    "/usr/bin",
+    "/sbin",
+    "/bin",
+];
+
+fn check_bin_dir_off_path(bin_dir: &str) -> Check {
+    let normalized = bin_dir.trim_end_matches('/');
+    if PATH_DIRS.contains(&normalized) {
+        check_fail(
+            "bin.off_path",
+            format!(
+                "runtime.bin_dir={bin_dir} is on PATH; app binaries can shadow system tools. \
+                 Set TURAES_BIN_DIR=/var/lib/turaes/bin and redeploy apps"
+            ),
+        )
+    } else {
+        check_ok("bin.off_path", format!("{bin_dir} is not a PATH directory"))
+    }
+}
+
 const MIN_FREE_BYTES: u64 = 512 * 1024 * 1024;
 const CERT_WARNING_SECONDS: u64 = 30 * 24 * 60 * 60;
 
@@ -283,7 +309,10 @@ fn parse_df_available_bytes(output: &str) -> Option<u64> {
 }
 
 fn check_disk_space(path: &str) -> Check {
-    let output = match StdCommand::new("df").args(["-Pk", path]).output() {
+    let output = match StdCommand::new(turaes_runtime::tools::DF)
+        .args(["-Pk", path])
+        .output()
+    {
         Ok(output) if output.status.success() => output,
         Ok(output) => {
             return check_fail(
@@ -315,7 +344,7 @@ fn check_cert_expiry(path: &std::path::Path) -> Check {
         return check_fail("tls.expiry", format!("{} is missing", path.display()));
     }
     let check = |seconds: u64| {
-        StdCommand::new("openssl")
+        StdCommand::new(turaes_runtime::tools::OPENSSL)
             .args([
                 "x509",
                 "-in",
@@ -352,7 +381,7 @@ async fn check_systemd_timer(timer: &'static str) -> Check {
     {
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            tokio::process::Command::new("systemctl")
+            tokio::process::Command::new(turaes_runtime::tools::SYSTEMCTL)
                 .args(["is-active", "--quiet", timer])
                 .output(),
         )
@@ -441,6 +470,7 @@ async fn doctor(cfg: &Config, json: bool) -> turaes_core::Result<()> {
     ] {
         checks.push(check_writable_dir(name, dir));
     }
+    checks.push(check_bin_dir_off_path(&cfg.runtime.bin_dir));
     // Secrets at rest must stay owner-only: the live database (sealed blobs,
     // token hashes) and every rendered app env file (decrypted secrets).
     checks.push(check_private_file(

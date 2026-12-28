@@ -187,7 +187,12 @@ fn quota_field(error: Error) -> Error {
 }
 
 /// Build the effective draft for a create request.
-fn draft_from_create(state: &AppState, org_id: &str, input: &CreateApp) -> CheckedDraft {
+fn draft_from_create(
+    state: &AppState,
+    org_id: &str,
+    input: &CreateApp,
+    operator: bool,
+) -> CheckedDraft {
     let command = input.command.clone();
     let args = if command.is_some() {
         None
@@ -217,6 +222,7 @@ fn draft_from_create(state: &AppState, org_id: &str, input: &CreateApp) -> Check
         cpu_quota_pct: input.cpu_quota_pct,
         metrics_path: input.metrics_path.clone(),
         except_app_id: String::new(),
+        operator,
         is_create: true,
         check_domain_budget: input
             .domain
@@ -273,6 +279,8 @@ fn draft_from_update(app: &Application, org_id: &str, input: &UpdateApp) -> Chec
         cpu_quota_pct: input.cpu_quota_pct.clone().apply(app.cpu_quota_pct),
         metrics_path: input.metrics_path.clone().or(app.metrics_path.clone()),
         except_app_id: app.id.clone(),
+        // Create-only checks read this; updates never consult it.
+        operator: false,
         is_create: false,
         check_domain_budget: norm_input_domain.is_some() && norm_input_domain != app.domain,
         org_id: org_id.to_string(),
@@ -406,6 +414,20 @@ pub fn active_spec(cfg: &Config, app: &Application) -> AppSpec {
         // port. Placement changes reset active_port, so this only meets
         // legacy rows — act on the unslotted unit instead of the wrong slot.
         _ => spec_for(cfg, app),
+    }
+}
+
+/// Drop a deleted local app's installed binary. Both slots share it, so this
+/// runs once on delete, never per-slot removal. Leaving it behind would make
+/// the create-time install-path guard treat the name as foreign forever.
+pub async fn remove_installed_binary(cfg: &Config, app: &Application) {
+    if app.server_id != "local" {
+        return;
+    }
+    let spec = spec_for(cfg, app);
+    // Never delete the operator's source binary if it was pointed at bin_dir.
+    if spec.installed_path != spec.binary_path {
+        let _ = tokio::fs::remove_file(&spec.installed_path).await;
     }
 }
 
@@ -832,6 +854,7 @@ pub async fn preflight(
                 mem_limit_mb: input.mem_limit_mb,
                 cpu_quota_pct: input.cpu_quota_pct,
             },
+            user.is_operator(),
         ),
     };
     let (mut errors, warnings, checks) = app_validation::validate_draft(&state, &draft).await;
@@ -892,10 +915,11 @@ pub async fn create(
             &input.name,
             field,
             &binary_path,
-            true,
         )?;
     }
     let server_id = input.server_id.clone().unwrap_or_else(|| "local".into());
+    app_validation::ensure_name_installable(&state, &input.name, &server_id, user.is_operator())
+        .await?;
     let server_exists: i64 = sqlx::query_scalar("SELECT count(*) FROM servers WHERE id = ?")
         .bind(&server_id)
         .fetch_one(&state.pool)
@@ -1057,6 +1081,7 @@ pub async fn delete(
         let spec = spec_for_slot(&state.cfg, &app, Some(slot), port as u16);
         let _ = runtime.remove(&spec).await;
     }
+    remove_installed_binary(&state.cfg, &app).await;
     sqlx::query("DELETE FROM applications WHERE id = ?")
         .bind(&id)
         .execute(&state.pool)
@@ -2167,7 +2192,6 @@ pub async fn update(
                 &app.name,
                 "publish_dir",
                 dir,
-                false,
             )?;
         }
     } else if command.is_none() && app.command.is_some() {
@@ -2177,7 +2201,6 @@ pub async fn update(
             &app.name,
             "binary_path",
             &binary_path,
-            false,
         )?;
     }
     // Snapshot the previous placement before the UPDATE below moves app fields.

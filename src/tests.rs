@@ -6779,3 +6779,182 @@ async fn proc_app_env_and_code_swaps_are_operator_only() {
     .await;
     assert_eq!(resp.status(), StatusCode::CREATED);
 }
+
+#[tokio::test]
+async fn create_rejects_reserved_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = test_router(dir.path()).await;
+    for name in ["turaes", "turaes-agent", "root", "systemctl"] {
+        let resp = post_json(
+            router.clone(),
+            "/api/v1/orgs/default/apps",
+            json!({"name": name, "binary_path": "/bin/true", "port": 9300}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{name}");
+        let body = body_json(resp).await;
+        assert!(
+            body["detail"].as_str().unwrap().contains("reserved"),
+            "{name}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn create_refuses_unmanaged_file_at_install_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = test_router(dir.path()).await;
+    std::fs::create_dir_all(dir.path().join("bin")).unwrap();
+    std::fs::write(dir.path().join("bin/stray"), "#!/bin/sh\n").unwrap();
+
+    let resp = post_json(
+        router.clone(),
+        "/api/v1/orgs/default/apps",
+        json!({"name": "stray", "binary_path": "/bin/true", "port": 9301}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let body = body_json(resp).await;
+    assert!(
+        body["detail"]
+            .as_str()
+            .unwrap()
+            .contains("not managed by turaes"),
+        "{body}"
+    );
+    // The stray file is left untouched.
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("bin/stray")).unwrap(),
+        "#!/bin/sh\n"
+    );
+}
+
+#[tokio::test]
+async fn apply_refuses_unmanaged_file_at_install_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    std::fs::create_dir_all(dir.path().join("bin")).unwrap();
+    std::fs::write(dir.path().join("bin/strayapply"), "x").unwrap();
+    let yaml = "name: strayapply\nbinary: /bin/true\nport: 9302\n";
+    let err = apply_manifest(&state, "default", yaml, dir.path(), false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, turaes_core::Error::FieldConflict { .. }),
+        "{err}"
+    );
+    let reserved = apply_manifest(
+        &state,
+        "default",
+        "name: turaes\nbinary: /bin/true\nport: 9303\n",
+        dir.path(),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(reserved, turaes_core::Error::FieldValidation { .. }),
+        "{reserved}"
+    );
+}
+
+#[tokio::test]
+async fn redeploy_and_recreate_reuse_managed_install_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = test_router(dir.path()).await;
+    let bin = write_health_server(dir.path());
+    let id = create_app(&router, "again", &bin, 9304).await;
+
+    let deploy = |id: String| {
+        let router = router.clone();
+        async move {
+            router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/orgs/default/apps/{id}/deploy"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    // The second deploy overwrites the binary the first one installed.
+    assert_eq!(deploy(id.clone()).await, StatusCode::OK);
+    assert!(dir.path().join("bin/again").exists());
+    assert_eq!(deploy(id.clone()).await, StatusCode::OK);
+
+    // Delete drops the installed binary, so the name is free again.
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/orgs/default/apps/{id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(!dir.path().join("bin/again").exists());
+    create_app(&router, "again", &bin, 9304).await;
+}
+
+#[test]
+fn doctor_flags_bin_dir_on_path() {
+    for dir in ["/usr/local/bin", "/usr/bin/", "/bin"] {
+        assert!(!crate::check_bin_dir_off_path(dir).ok, "{dir}");
+    }
+    assert!(crate::check_bin_dir_off_path("/var/lib/turaes/bin").ok);
+}
+
+#[tokio::test]
+async fn create_name_guard_reserved_then_state_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let tenant = seeded_token(&state, 880090, "tenant", "acme", "admin", "admin").await;
+    let state_dir = state.cfg.runtime.state_dir.clone();
+    std::fs::create_dir_all(format!("{state_dir}/legacydata")).unwrap();
+    let command_app = |name: &str, port: u16| json!({"name": name, "command": ["/bin/sh", "-c", "true"], "port": port, "runtime": "systemd"});
+
+    // Reserved wins over everything else, for tenants too.
+    let resp = send_as(
+        &state,
+        Some(&tenant),
+        "POST",
+        "/api/v1/orgs/acme/apps",
+        Some(command_app("turaes", 9881)),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // An existing state dir is off limits to tenants even for command apps
+    // (no deploy source involved): the first deploy would chown it.
+    let resp = send_as(
+        &state,
+        Some(&tenant),
+        "POST",
+        "/api/v1/orgs/acme/apps",
+        Some(command_app("legacydata", 9882)),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(body_json(resp).await["detail"]
+        .as_str()
+        .unwrap()
+        .contains("already exists on this host"));
+
+    // Operators may adopt it.
+    let resp = send_as(
+        &state,
+        None,
+        "POST",
+        "/api/v1/orgs/default/apps",
+        Some(command_app("legacydata", 9883)),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+}

@@ -9,6 +9,7 @@
   loop:
     - "{{ turaes_config_dir }}"
     - "{{ turaes_state_dir }}"
+    - "{{ turaes_app_bin_dir }}"
     - "{{ turaes_acme_webroot }}"
 
 - name: Check for an existing env file
@@ -38,6 +39,18 @@
     mode: "0600"
   when: not turaes_env_stat.stat.exists
   notify: Restart turaes
+
+# Older env files pinned app binaries to /usr/local/bin, where an app named
+# after a system tool (or `turaes`) shadows it for root. Only that exact legacy
+# value is rewritten; a deliberate custom dir is left alone.
+- name: Move app binaries off PATH on existing env files
+  ansible.builtin.lineinfile:
+    path: "{{ turaes_env_file }}"
+    regexp: "^TURAES_BIN_DIR=/usr/local/bin/?$"
+    line: "TURAES_BIN_DIR={{ turaes_app_bin_dir }}"
+    mode: "0600"
+  notify: Restart turaes
+  when: turaes_env_stat.stat.exists
 
 - name: Backfill the cert contact on existing env files
   ansible.builtin.lineinfile:

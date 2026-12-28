@@ -145,7 +145,10 @@ impl Runtime for ProcRuntime {
 
     async fn stop(&self, spec: &AppSpec) -> Result<()> {
         if let Some(pid) = self.read_pid(spec).await {
-            let _ = Command::new("kill").arg(pid.to_string()).status().await;
+            let _ = Command::new(crate::tools::KILL)
+                .arg(pid.to_string())
+                .status()
+                .await;
             let _ = tokio::fs::remove_file(self.pid_path(spec)).await;
         }
         Ok(())
@@ -167,7 +170,7 @@ impl Runtime for ProcRuntime {
         let Some(pid) = self.read_pid(spec).await else {
             return Ok(RunState::Stopped);
         };
-        let alive = Command::new("kill")
+        let alive = Command::new(crate::tools::KILL)
             .args(["-0", &pid.to_string()])
             .status()
             .await

@@ -91,8 +91,9 @@ join_token = ""
 driver = "systemd"
 # systemd unit directory.
 unit_dir = "/etc/systemd/system"
-# Where installed app binaries live.
-bin_dir = "/usr/local/bin"
+# Where installed app binaries live. Never a PATH directory: an app named
+# after a system tool would shadow it for root (`turaes doctor` flags this).
+bin_dir = "/var/lib/turaes/bin"
 # Per-app state root.
 state_dir = "/var/lib"
 # Per-app environment files.

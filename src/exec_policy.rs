@@ -30,17 +30,15 @@ pub fn require_runtime_allowed(user: &CurrentUser, runtime: &str) -> Result<()> 
 /// org, and registry deploys resolve hashes themselves without reading
 /// `binary_path`, so nothing legitimate points a tenant app into it.
 ///
-/// `creating` adds a collision guard. `{state_dir}/{app}` is only ours if
-/// turaes creates it; the default `state_dir` is `/var/lib`, so an app named
-/// after an existing directory (`turaes`, `postgresql`) would otherwise turn
-/// that host directory into a readable source.
+/// On create, `ensure_name_installable` (routes::app_validation) also runs
+/// [`require_state_dir_unclaimed`], so an accepted source can never point
+/// into a host directory turaes did not create.
 pub fn require_source_allowed(
     cfg: &RuntimeConfig,
     user: &CurrentUser,
     app_name: &str,
     field: &str,
     path: &str,
-    creating: bool,
 ) -> Result<()> {
     if user.is_operator() {
         return Ok(());
@@ -52,7 +50,20 @@ pub fn require_source_allowed(
             cfg.state_dir
         )));
     }
-    if creating && Path::new(&cfg.state_dir).join(app_name).exists() {
+    Ok(())
+}
+
+/// Create-time collision guard for non-operators. `{state_dir}/{app}` is only
+/// ours if turaes creates it; the default `state_dir` is `/var/lib`, so an app
+/// named after an existing directory (`postgresql`) would otherwise turn that
+/// host directory into a readable deploy source and, on first deploy, hand it
+/// to the app's service user. Operators may adopt an existing directory.
+pub fn require_state_dir_unclaimed(
+    cfg: &RuntimeConfig,
+    operator: bool,
+    app_name: &str,
+) -> Result<()> {
+    if !operator && Path::new(&cfg.state_dir).join(app_name).exists() {
         return Err(Error::Forbidden(format!(
             "{}/{app_name} already exists on this host and is not managed by turaes; \
              pick another app name or ask a platform operator",
@@ -242,16 +253,15 @@ mod tests {
             orgs: vec![],
         };
         let src = format!("{}/postgresql/base/1", cfg.state_dir);
-        assert!(
-            require_source_allowed(&cfg, &viewer, "postgresql", "binary_path", &src, true).is_ok()
-        );
+        assert!(require_state_dir_unclaimed(&cfg, viewer.is_operator(), "postgresql").is_ok());
         std::fs::create_dir_all(Path::new(&cfg.state_dir).join("postgresql")).unwrap();
-        assert!(
-            require_source_allowed(&cfg, &viewer, "postgresql", "binary_path", &src, true).is_err()
-        );
-        // Once the app exists its state dir is turaes-made: edits pass.
-        assert!(
-            require_source_allowed(&cfg, &viewer, "postgresql", "binary_path", &src, false).is_ok()
-        );
+        assert!(matches!(
+            require_state_dir_unclaimed(&cfg, viewer.is_operator(), "postgresql"),
+            Err(Error::Forbidden(_))
+        ));
+        // Operators may adopt an existing directory.
+        assert!(require_state_dir_unclaimed(&cfg, true, "postgresql").is_ok());
+        // Source checks no longer care about existence: edits pass.
+        assert!(require_source_allowed(&cfg, &viewer, "postgresql", "binary_path", &src).is_ok());
     }
 }

@@ -149,7 +149,7 @@ Group={app}
 WorkingDirectory=/var/lib/{app}
 EnvironmentFile=/etc/{app}.env
 Environment=PORT={port}
-ExecStart=/usr/local/bin/{app} {args}
+ExecStart=/var/lib/turaes/bin/{app} {args}
 Restart=always
 RestartSec=5
 NoNewPrivileges=true
@@ -160,6 +160,17 @@ MemoryMax={mem_limit_mb}M    # only when the app sets a limit
 CPUQuota={cpu_quota_pct}%    # only when the app sets a limit
 TasksMax=512
 ```
+
+Installed binaries live in `runtime.bin_dir` (default `/var/lib/turaes/bin`),
+deliberately off `PATH`, and every system tool turaes runs as root is invoked
+by absolute path (`turaes_runtime::tools`). The service account is created
+with `--home-dir {state_dir}/{app}` and the GECOS marker `turaes app {app}`;
+an existing account is reused only when it carries that marker (or the
+legacy empty-GECOS + matching-home shape), never uid 0, so an app named
+`root` or `postgres` cannot inherit that identity. Every create path runs one
+name check (`ensure_name_installable`): a short reserved list (422), an
+occupied, unmanaged `{bin_dir}/{name}` (409), and, for non-operators, an
+existing `{state_dir}/{name}` (403).
 
 Per-org quotas (`org_quotas`: apps, summed memory/CPU limits, hostnames) are
 enforced at the API on create/update/domain-claim; limits render into the unit

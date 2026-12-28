@@ -432,6 +432,7 @@ async fn add(
     args: Option<&str>,
 ) -> Result<()> {
     apps::validate_name(name)?;
+    crate::routes::app_validation::ensure_name_installable(state, name, "local", true).await?;
     if !matches!(runtime, "systemd" | "proc") {
         return Err(Error::BadRequest(
             "runtime must be 'systemd' or 'proc'".into(),
@@ -685,6 +686,7 @@ async fn remove(state: &AppState, org_id: &str, name: &str) -> Result<()> {
         let spec = apps::spec_for_slot(&state.cfg, &app, Some(slot), port as u16);
         let _ = runtime.remove(&spec).await;
     }
+    apps::remove_installed_binary(&state.cfg, &app).await;
     sqlx::query("DELETE FROM applications WHERE id = ?")
         .bind(&app.id)
         .execute(&state.pool)

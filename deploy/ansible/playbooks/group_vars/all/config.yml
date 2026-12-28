@@ -20,9 +20,13 @@ turaes_release_url: >-
 turaes_release_sha256: "6a6ef788d20fdb8b56b6b618744fcbbbe21c0c9795afaa72efeb1dfc2f301c26"
 
 # --- binary layout (matches deploy/turaes.service + runtime defaults) -----
+# The turaes binary itself (and turaes.previous).
 turaes_bin_dir: /usr/local/bin
 turaes_config_dir: /etc/turaes
 turaes_state_dir: /var/lib/turaes
+# Installed app binaries (TURAES_BIN_DIR). Must stay off PATH and inside the
+# unit's ReadWritePaths; never point it at turaes_bin_dir.
+turaes_app_bin_dir: "{{ turaes_state_dir }}/bin"
 turaes_env_file: "{{ turaes_config_dir }}/turaes.env"
 
 # --- proxy / TLS ----------------------------------------------------------
