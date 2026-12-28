@@ -877,6 +877,24 @@ pub async fn create(
             detail: "choose systemd or turaes (proc)".into(),
         });
     }
+    crate::exec_policy::require_runtime_allowed(&user, &runtime)?;
+    // Command apps exec argv[0] in place as the app user and never copy it;
+    // binaries and static trees are read by the control plane on deploy.
+    if input.command.is_none() {
+        let field = if kind == "static" {
+            "publish_dir"
+        } else {
+            "binary_path"
+        };
+        crate::exec_policy::require_source_allowed(
+            &state.cfg.runtime,
+            &user,
+            &input.name,
+            field,
+            &binary_path,
+            true,
+        )?;
+    }
     let server_id = input.server_id.clone().unwrap_or_else(|| "local".into());
     let server_exists: i64 = sqlx::query_scalar("SELECT count(*) FROM servers WHERE id = ?")
         .bind(&server_id)
@@ -1074,6 +1092,8 @@ pub async fn deploy(
             (dep_id, out, None)
         }
         Some((version, channel)) => {
+            // A pushed release is new code; on a proc app it would run as root.
+            crate::exec_policy::require_runtime_allowed(&user, &app.runtime)?;
             if app.kind != "service" || app.command.is_some() {
                 return Err(Error::BadRequest(format!(
                     "versioned deploys hold service binaries in v1; '{}' is {}",
@@ -1183,6 +1203,11 @@ pub async fn deploy_app(state: &AppState, app: &Application) -> Result<(String, 
         )));
     }
 
+    crate::exec_policy::ensure_source_still_managed(
+        &state.cfg.runtime,
+        &app.name,
+        &app.binary_path,
+    )?;
     let hash = state
         .artifacts
         .put_file(std::path::Path::new(&app.binary_path))
@@ -1390,6 +1415,7 @@ pub async fn deploy_static(state: &AppState, app: &Application) -> Result<(Strin
         .publish_dir
         .as_deref()
         .ok_or_else(|| Error::BadRequest("static app is missing publish_dir".into()))?;
+    crate::exec_policy::ensure_source_still_managed(&state.cfg.runtime, &app.name, publish_dir)?;
     let hash = dir_content_hash(publish_dir).await?;
     let env = load_env(state, &app.id).await?;
     let runtime = runtime_for(&state.cfg, &app.runtime);
@@ -1674,6 +1700,9 @@ pub async fn rollback(
 ) -> Result<Json<serde_json::Value>> {
     let org_id = authz::authorize_org(&state, &user, &org, Role::Developer).await?;
     let app = fetch_org_app(&state.pool, &org_id, &id).await?;
+    // Earlier builds may predate the app becoming proc (or be any hash the
+    // org holds), so swapping code under a root process is operator-only.
+    crate::exec_policy::require_runtime_allowed(&user, &app.runtime)?;
     ensure_local(&app)?;
     // Static trees live in the slot directories, not the artifact store.
     if app.kind == "static" {
@@ -1977,6 +2006,9 @@ pub async fn update(
             detail: "choose systemd or turaes (proc)".into(),
         });
     }
+    // Checked on the effective runtime, not just a changed one: editing the
+    // command, args or workdir of an existing proc app is root execution too.
+    crate::exec_policy::require_runtime_allowed(&user, &runtime)?;
     let server_id = input.server_id.unwrap_or_else(|| app.server_id.clone());
     let exists: i64 = sqlx::query_scalar("SELECT count(*) FROM servers WHERE id = ?")
         .bind(&server_id)
@@ -2124,6 +2156,30 @@ pub async fn update(
         Some(argv) => argv[0].clone(),
         None => app.binary_path.clone(),
     };
+    // Only new sources are checked, so non-operators can still edit apps an
+    // operator pointed at a host path. Clearing a command counts as new: the
+    // old argv[0] becomes a binary the control plane copies on deploy.
+    if app.kind == "static" {
+        if let (true, Some(dir)) = (publish_dir_was_set, publish_dir.as_deref()) {
+            crate::exec_policy::require_source_allowed(
+                &state.cfg.runtime,
+                &user,
+                &app.name,
+                "publish_dir",
+                dir,
+                false,
+            )?;
+        }
+    } else if command.is_none() && app.command.is_some() {
+        crate::exec_policy::require_source_allowed(
+            &state.cfg.runtime,
+            &user,
+            &app.name,
+            "binary_path",
+            &binary_path,
+            false,
+        )?;
+    }
     // Snapshot the previous placement before the UPDATE below moves app fields.
     let prev_placement = (app.port, app.server_id.clone(), app.runtime.clone());
     let mut updated = sqlx::query_as::<_, Application>(

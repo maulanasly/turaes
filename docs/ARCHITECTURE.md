@@ -183,8 +183,17 @@ users ──< memberships(role) >── organizations ──< applications ─�
 ```
 
 - Roles, highest first: `owner` (org settings + members) › `admin` (apps,
-  servers, tokens) › `developer` (deploy, lifecycle, env, domains) › `viewer`
+  tokens) › `developer` (deploy, lifecycle, env, domains) › `viewer`
   (read-only).
+- **Platform operator** = `admin` or `owner` in the `default` org
+  (`CurrentUser::is_operator`). Only operators manage servers, create orgs,
+  set quotas, see/resolve platform alerts, use the unconfined `proc` runtime
+  (and change env or code of a `proc` app), and point
+  `binary_path`/`publish_dir` outside the app's own state directory
+  (`src/exec_policy.rs`). Roles in other orgs never confer it: since orgs are
+  operator-created, any wider rule would let a tenant grant itself root.
+  `turaes apply` is a local CLI with direct DB access and is trusted as an
+  operator by construction.
 - `api_tokens` are hashed (SHA-256), scoped (`read`/`deploy`/`admin`) and
   org-bound, for CI/programmatic access without SSH.
 - `audit_log` records every mutating action with actor, org and target.

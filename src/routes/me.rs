@@ -22,6 +22,8 @@ pub struct MeResponse {
     pub name: Option<String>,
     /// Organizations the user belongs to, with roles.
     pub orgs: Vec<OrgMembership>,
+    /// Platform operator (`admin`+ in `default`); gates fleet-wide UI.
+    pub is_operator: bool,
 }
 
 /// Return the resolved principal attached by [`crate::auth::require_auth`].
@@ -32,5 +34,6 @@ pub async fn me(Extension(user): Extension<CurrentUser>) -> Result<Json<MeRespon
         login: user.login.clone(),
         name: user.name.clone(),
         orgs: user.orgs.clone(),
+        is_operator: user.is_operator(),
     }))
 }

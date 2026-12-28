@@ -66,14 +66,33 @@ The session is an HttpOnly, SameSite=Lax JWT cookie.
   "github_id": 5284227,
   "login": "maulanasly",
   "name": "Maulana",
-  "orgs": [{ "org_id": "default", "slug": "default", "name": "Default", "role": "owner" }]
+  "orgs": [{ "org_id": "default", "slug": "default", "name": "Default", "role": "owner" }],
+  "is_operator": true
 }
 ```
 
 Roles, weakest first: `viewer` (read) › `developer` (deploy, lifecycle, env,
-domains) › `admin` (apps, servers, tokens) › `owner` (members, org). The first
+domains) › `admin` (apps, tokens) › `owner` (members, org). The first
 user to sign in becomes `owner` of the `default` organization; later users
 start as `viewer`.
+
+A **platform operator** is a user whose role in the `default` organization is
+`admin` or `owner` (`is_operator` above). Roles in any other organization never
+make someone an operator, even in an org they created. Operator-only surfaces
+answer `403` to everyone else:
+
+- servers (list, register, delete, validate, bootstrap)
+- creating organizations
+- setting quotas (`PUT /quota`)
+- platform alerts (those with no org): listing and resolving
+- the `proc` runtime on app create/update, including when it is the configured
+  default driver; it runs unconfined as the control-plane user
+- `binary_path` / `publish_dir` outside the app's own state directory (see
+  [Applications](#applications))
+- on `proc` apps: env var changes, pinned deploys and rollbacks
+
+An API token only carries its own org, so an `admin`-scope token minted in
+`default` by a default admin is an operator; no other token is.
 
 ## API tokens
 
@@ -104,7 +123,7 @@ curl localhost:8787/api/v1/orgs/default/apps \
 
 ## Organizations
 
-Any signed-in user may create an organization and becomes its `owner`.
+Platform operators create organizations and become their `owner`.
 Managing members requires `owner`; the member roster is visible to `viewer`
 and up. The last owner can neither be demoted nor removed. Invites accept a
 GitHub login (resolved via the public GitHub users API) or a raw numeric
@@ -113,7 +132,7 @@ GitHub id.
 | Method | Path | Role | Description |
 |---|---|---|---|
 | `GET` | `/api/v1/orgs` | any | The caller's organizations, with roles |
-| `POST` | `/api/v1/orgs` | any | Create an organization (`201`; caller becomes `owner`) |
+| `POST` | `/api/v1/orgs` | operator | Create an organization (`201`; caller becomes `owner`) |
 | `GET` | `/api/v1/orgs/{org}/members` | viewer | Roster with roles |
 | `POST` | `/api/v1/orgs/{org}/members` | owner | Invite (`{login}` or `{github_id}`, optional `{role}`) |
 | `PATCH` | `/api/v1/orgs/{org}/members/{user_id}` | owner | Change a member's role |
@@ -194,7 +213,7 @@ curl -X POST localhost:8787/api/v1/orgs/default/apps \
 | `health_path` | no | default `/health` |
 | `metrics_path` | no | default `/metrics` (service only) |
 | `domain` | no | primary hostname routed by the proxy (service/static) |
-| `runtime` | no | `systemd` (default) or `proc` |
+| `runtime` | no | `systemd` (default) or `proc` (operators only; omitted means the configured driver) |
 | `auto_restart` | no | default `true` |
 | `mem_limit_mb` | no | memory ceiling 16–65536 (`systemd` only; takes effect on next deploy/restart) |
 | `cpu_quota_pct` | no | CPU ceiling 1–6400 (% of one core; `systemd` only) |
@@ -213,6 +232,26 @@ to the unit as `%%` (a literal percent, not a systemd specifier);
 (`PUT .../env/{key}`) may span lines (they are double-quoted in the env file)
 but reject NUL with `422` on `value`.
 
+Deploy reads `binary_path` (and syncs `publish_dir`) as the control-plane
+user, so non-operators may only point them inside the app's own state
+directory (`{runtime.state_dir}/{name}`). Paths are normalized, so `..` cannot
+escape, and symlinks that resolve outside are refused both on save and again
+at deploy. The shared artifact store is never a tenant source (registry
+deploys resolve their hash directly and never read `binary_path`). On create,
+the state directory must not already exist: the default `state_dir` is
+`/var/lib`, so an app named after a host directory (`postgresql`, `turaes`)
+would otherwise expose it. Anything else is `403`. Operators may use any host
+path. The check applies on create, when `PATCH` sets `publish_dir`, and when
+`PATCH` clears `command` (the old `command[0]` becomes the copied binary).
+`command[0]` itself is not restricted: command apps exec in place as the
+app's own systemd user and are never copied.
+
+An app whose effective runtime is `proc` runs as the control-plane user, so
+everything that changes what it executes is operator-only: any `PATCH`, env
+var `PUT`/`DELETE` (`LD_PRELOAD`, `PATH`), pinned (`version`/`channel`)
+deploys and rollbacks. Plain redeploy, start, stop and restart stay at
+`developer`.
+
 Primary domains and aliases share one namespace: claiming a domain already
 used as another app's primary or alias yields `409` on the `domain` field,
 as does aliasing an app's own primary. Hostnames are normalized to lowercase
@@ -229,7 +268,7 @@ unlimited apps count toward `max_apps` but not the memory/CPU budgets.
 | Method | Path | Role | Description |
 |---|---|---|---|
 | `GET` | `/api/v1/orgs/{org}/quota` | viewer | Ceilings plus current usage |
-| `PUT` | `/api/v1/orgs/{org}/quota` | owner | Replace ceilings (omitted fields keep) |
+| `PUT` | `/api/v1/orgs/{org}/quota` | operator | Replace ceilings (omitted fields keep); works on any org, member or not |
 
 Exceeding a budget on create/update/domain-claim yields `409`.
 
@@ -242,8 +281,8 @@ dashboard banner. Deduplication is by key — one firing row per key, ever.
 
 | Method | Path | Role | Description |
 |---|---|---|---|
-| `GET` | `/api/v1/orgs/{org}/alerts?status=firing&limit=50` | viewer | Newest-first timeline (platform alerts included for admins) |
-| `POST` | `/api/v1/orgs/{org}/alerts/{id}/resolve` | developer | Manually resolve (platform alerts need admin) |
+| `GET` | `/api/v1/orgs/{org}/alerts?status=firing&limit=50` | viewer | Newest-first timeline (platform alerts included for operators only) |
+| `POST` | `/api/v1/orgs/{org}/alerts/{id}/resolve` | developer | Manually resolve (platform alerts: operators only, `404` for others) |
 
 Set `TURAES_ALERT_WEBHOOK_URL` to a generic JSON receiver (Discord/Slack
 incoming webhooks both accept the `text`/`content` payload).
@@ -358,7 +397,8 @@ curl -X POST 'https://turaes.rayakala.ink/api/v1/orgs/default/registry/artifacts
 ## Servers
 
 Nodes are platform-global infrastructure, so these routes stay outside the org
-nest and require an operator (`admin` or above in any organization).
+nest and require a platform operator (`admin` or above in the `default`
+organization; see [Identity](#identity)).
 
 | Method | Path | Description |
 |---|---|---|

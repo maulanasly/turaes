@@ -178,7 +178,7 @@ export function OrgView({ user, onOrgChange }) {
         </div>
         <div><button class="btn" type="submit" disabled=${busy === "invite"}>${busy === "invite" ? "Adding…" : "Add member"}</button></div>
       </form>`}
-      ${user && html`<form class="form" style="margin-top:14px" onSubmit=${createOrg}>
+      ${user && me?.is_operator && html`<form class="form" style="margin-top:14px" onSubmit=${createOrg}>
         <h3>New organization</h3>
         <div class="row">
           <label>Slug <input name="slug" placeholder="acme" required maxlength="32" /></label>

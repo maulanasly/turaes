@@ -12,6 +12,7 @@ mod bootstrap;
 mod cli;
 mod commands;
 mod edge;
+mod exec_policy;
 mod gc;
 mod grpc;
 mod monitor;

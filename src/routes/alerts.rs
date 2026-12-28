@@ -1,7 +1,7 @@
 //! Alert timeline reads and manual resolution.
 //!
 //! App alerts are org-scoped (viewer reads). Platform-global alerts (NULL org)
-//! additionally surface to org admins, who operate the platform for the org.
+//! additionally surface to platform operators (admins of `default`) only.
 
 use axum::extract::{Path, Query, State};
 use axum::{Extension, Json};
@@ -38,9 +38,9 @@ pub async fn list(
         ));
     }
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
-    // Platform alerts (NULL org) are operator business: include them for
-    // admins and above.
-    let include_platform = user.require(&org_id, Role::Admin).is_ok();
+    // Platform alerts (NULL org) describe the whole fleet, so only platform
+    // operators see them; an org admin is not one.
+    let include_platform = user.is_operator();
     let alerts: Vec<Alert> = if include_platform {
         sqlx::query_as(
             "SELECT * FROM alerts WHERE (org_id = ? OR org_id IS NULL) AND status = ? \
@@ -72,17 +72,15 @@ pub async fn resolve(
     Path((org, id)): Path<(String, String)>,
 ) -> Result<Json<serde_json::Value>> {
     let org_id = authz::authorize_org(&state, &user, &org, Role::Developer).await?;
-    // Platform-global alerts are operator business: resolving them needs an
-    // admin floor, and other orgs' alerts stay invisible (404).
+    // Platform-global alerts are operator-only; for everyone else they are as
+    // invisible as other orgs' alerts (404), matching what `list` shows.
     let alert: Option<(Option<String>, String)> =
         sqlx::query_as("SELECT org_id, status FROM alerts WHERE id = ?")
             .bind(&id)
             .fetch_optional(&state.pool)
             .await?;
     match alert {
-        Some((None, status)) if status == "firing" => {
-            user.require(&org_id, Role::Admin)?;
-        }
+        Some((None, status)) if status == "firing" && user.is_operator() => {}
         Some((Some(alert_org), status)) if status == "firing" && alert_org == org_id => {}
         _ => return Err(Error::NotFound(format!("alert {id}"))),
     }

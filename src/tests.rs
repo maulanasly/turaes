@@ -6167,3 +6167,615 @@ async fn env_values_accept_multiline_but_not_nul() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["field"], "value");
 }
+
+// ---- Platform operator boundary -------------------------------------------
+//
+// Operator = admin or above in `default`. Owning any other org (even one the
+// caller created) must never reach fleet, quota, platform-alert or
+// root-execution surfaces.
+
+/// Seed `login` with `role` in `org` (created if missing) and return an API
+/// token for that org with `scopes`. The dev owner is bootstrapped first so
+/// the subject never becomes the default-org owner by accident.
+async fn seeded_token(
+    state: &AppState,
+    github_id: i64,
+    login: &str,
+    org: &str,
+    role: &str,
+    scopes: &str,
+) -> String {
+    crate::authz::resolve(state, 0, "dev", Some("Dev mode"))
+        .await
+        .unwrap();
+    let user = crate::authz::resolve(state, github_id, login, None)
+        .await
+        .unwrap();
+    sqlx::query("INSERT OR IGNORE INTO organizations (id, slug, name) VALUES (?, ?, ?)")
+        .bind(org)
+        .bind(org)
+        .bind(org)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO memberships (id, org_id, user_id, role) VALUES (?, ?, ?, ?) \
+         ON CONFLICT(org_id, user_id) DO UPDATE SET role = excluded.role",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(org)
+    .bind(&user.id)
+    .bind(role)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let plaintext = format!("turaes_test_{login}_{org}");
+    sqlx::query(
+        "INSERT INTO api_tokens (id, org_id, user_id, name, token_hash, scopes) \
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(org)
+    .bind(&user.id)
+    .bind(format!("{login}-{org}"))
+    .bind(turaes_core::crypto::token_hash(&plaintext))
+    .bind(scopes)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    plaintext
+}
+
+/// Resolve a session-style principal (all memberships) for direct handler
+/// calls, e.g. to act as an org `owner`, which tokens can never reach.
+async fn principal(state: &AppState, github_id: i64, login: &str) -> crate::authz::CurrentUser {
+    crate::authz::resolve(state, github_id, login, None)
+        .await
+        .unwrap()
+}
+
+async fn send_as(
+    state: &AppState,
+    token: Option<&str>,
+    method: &str,
+    uri: &str,
+    payload: Option<serde_json::Value>,
+) -> axum::response::Response {
+    let mut req = Request::builder().method(method).uri(uri);
+    if let Some(token) = token {
+        req = req.header("authorization", format!("Bearer {token}"));
+    }
+    let body = match payload {
+        Some(p) => {
+            req = req.header("content-type", "application/json");
+            Body::from(p.to_string())
+        }
+        None => Body::empty(),
+    };
+    app::build_router(state.clone())
+        .oneshot(req.body(body).unwrap())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn only_operators_create_orgs() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let viewer = seeded_token(&state, 880001, "viewer", "default", "viewer", "read").await;
+    let resp = send_as(
+        &state,
+        Some(&viewer),
+        "POST",
+        "/api/v1/orgs",
+        Some(json!({"slug": "mine"})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(body_json(resp).await["detail"].is_string());
+
+    // The admin of a non-default org cannot mint further orgs either.
+    let tenant = seeded_token(&state, 880002, "tenant", "acme", "admin", "admin").await;
+    let resp = send_as(
+        &state,
+        Some(&tenant),
+        "POST",
+        "/api/v1/orgs",
+        Some(json!({"slug": "mine2"})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // The default owner (dev) is an operator.
+    let resp = send_as(
+        &state,
+        None,
+        "POST",
+        "/api/v1/orgs",
+        Some(json!({"slug": "mine"})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn non_default_org_admin_is_not_an_operator() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let tenant = seeded_token(&state, 880010, "tenant", "acme", "owner", "admin").await;
+    // Sanity: the org-scoped role itself works.
+    let resp = send_as(&state, Some(&tenant), "GET", "/api/v1/orgs/acme/apps", None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let checks: [(&str, &str, Option<serde_json::Value>); 5] = [
+        ("GET", "/api/v1/servers", None),
+        (
+            "POST",
+            "/api/v1/servers",
+            Some(json!({"name": "evil", "address": "203.0.113.9"})),
+        ),
+        ("POST", "/api/v1/servers/local/validate", Some(json!({}))),
+        ("POST", "/api/v1/servers/local/bootstrap", Some(json!({}))),
+        ("DELETE", "/api/v1/servers/local", None),
+    ];
+    for (method, uri, payload) in checks {
+        let resp = send_as(&state, Some(&tenant), method, uri, payload).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {uri}");
+    }
+    let me = body_json(send_as(&state, Some(&tenant), "GET", "/api/v1/me", None).await).await;
+    assert_eq!(me["is_operator"], false);
+
+    // An admin-scope token on `default` held by a default admin is one.
+    let ops = seeded_token(&state, 880011, "ops", "default", "admin", "admin").await;
+    let resp = send_as(&state, Some(&ops), "GET", "/api/v1/servers", None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let me = body_json(send_as(&state, Some(&ops), "GET", "/api/v1/me", None).await).await;
+    assert_eq!(me["is_operator"], true);
+}
+
+#[tokio::test]
+async fn proc_runtime_is_operator_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let tenant = seeded_token(&state, 880020, "tenant", "acme", "admin", "admin").await;
+    let inside = format!("{}/papp/bin/papp", state.cfg.runtime.state_dir);
+
+    // Explicit proc, and proc via the configured default driver (tests run
+    // with driver = "proc").
+    for payload in [
+        json!({"name": "papp", "binary_path": inside, "port": 9701, "runtime": "proc"}),
+        json!({"name": "papp", "binary_path": inside, "port": 9701}),
+    ] {
+        let resp = send_as(
+            &state,
+            Some(&tenant),
+            "POST",
+            "/api/v1/orgs/acme/apps",
+            Some(payload),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let detail = body_json(resp).await["detail"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(detail.contains("proc runtime"), "{detail}");
+    }
+
+    // systemd is fine; switching it to proc afterwards is not.
+    let resp = send_as(
+        &state,
+        Some(&tenant),
+        "POST",
+        "/api/v1/orgs/acme/apps",
+        Some(json!({"name": "papp", "binary_path": inside, "port": 9701, "runtime": "systemd"})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let id = body_json(resp).await["application"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let resp = send_as(
+        &state,
+        Some(&tenant),
+        "PATCH",
+        &format!("/api/v1/orgs/acme/apps/{id}"),
+        Some(json!({"runtime": "proc"})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // An operator-made proc app stays operator-only to edit: its command
+    // would run as the control-plane user.
+    sqlx::query("UPDATE applications SET runtime = 'proc' WHERE id = ?")
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let resp = send_as(
+        &state,
+        Some(&tenant),
+        "PATCH",
+        &format!("/api/v1/orgs/acme/apps/{id}"),
+        Some(json!({"command": ["/bin/sh", "-c", "id"]})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Operators may choose proc on create and update.
+    let resp = send_as(
+        &state,
+        None,
+        "POST",
+        "/api/v1/orgs/default/apps",
+        Some(
+            json!({"name": "opproc", "binary_path": "/bin/true", "port": 9711, "runtime": "proc"}),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let resp = send_as(
+        &state,
+        None,
+        "POST",
+        "/api/v1/orgs/default/apps",
+        Some(json!({"name": "opsys", "binary_path": "/bin/true", "port": 9721, "runtime": "systemd"})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let op_id = body_json(resp).await["application"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let resp = send_as(
+        &state,
+        None,
+        "PATCH",
+        &format!("/api/v1/orgs/default/apps/{op_id}"),
+        Some(json!({"runtime": "proc"})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn non_operator_sources_stay_in_managed_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let tenant = seeded_token(&state, 880030, "tenant", "acme", "admin", "admin").await;
+    let state_dir = state.cfg.runtime.state_dir.clone();
+    let create = |name: &str, binary: String, port: u16| json!({"name": name, "binary_path": binary, "port": port, "runtime": "systemd"});
+
+    let denied = [
+        create("leak", "/etc/shadow".into(), 9801),
+        create(
+            "leak",
+            format!("{state_dir}/leak/../../../../etc/shadow"),
+            9801,
+        ),
+        // Another app's state dir is not this app's.
+        create("leak", format!("{state_dir}/victim/bin"), 9801),
+        create("leak", "relative/bin".into(), 9801),
+    ];
+    for payload in denied {
+        let resp = send_as(
+            &state,
+            Some(&tenant),
+            "POST",
+            "/api/v1/orgs/acme/apps",
+            Some(payload.clone()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{payload}");
+    }
+    let resp = send_as(
+        &state,
+        Some(&tenant),
+        "POST",
+        "/api/v1/orgs/acme/apps",
+        Some(json!({"name": "site", "kind": "static", "publish_dir": "/etc", "port": 9811, "runtime": "systemd"})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    for (name, binary, port) in [
+        ("ok1", format!("{state_dir}/ok1/bin/ok1"), 9821),
+        ("ok2", format!("{state_dir}/ok2/./bin/../ok2"), 9831),
+    ] {
+        let resp = send_as(
+            &state,
+            Some(&tenant),
+            "POST",
+            "/api/v1/orgs/acme/apps",
+            Some(create(name, binary, port)),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED, "{name}");
+    }
+
+    // The shared artifact store is no tenant source: another org's blob and
+    // the caller's own org's blob are both refused (registry deploys resolve
+    // hashes themselves and never read binary_path).
+    let blob = |name: &str, bytes: &[u8]| {
+        let src = dir.path().join(name);
+        std::fs::write(&src, bytes).unwrap();
+        src
+    };
+    let foreign = state
+        .artifacts
+        .put_file(&blob("foreign", b"other tenant's binary"))
+        .await
+        .unwrap();
+    let own = state
+        .artifacts
+        .put_file(&blob("own", b"acme binary"))
+        .await
+        .unwrap();
+    for (org, hash) in [("other", &foreign), ("acme", &own)] {
+        sqlx::query("INSERT OR IGNORE INTO organizations (id, slug, name) VALUES (?, ?, ?)")
+            .bind(org)
+            .bind(org)
+            .bind(org)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO artifacts (id, org_id, hash) VALUES (?, ?, ?)")
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(org)
+            .bind(hash)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+    }
+    for hash in [&foreign, &own] {
+        let path = state.artifacts.path_for(hash).unwrap();
+        let resp = send_as(
+            &state,
+            Some(&tenant),
+            "POST",
+            "/api/v1/orgs/acme/apps",
+            Some(create("blob", path.to_string_lossy().into_owned(), 9841)),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{hash}");
+    }
+
+    // A name that collides with an existing host directory under state_dir
+    // (the default is /var/lib) is not the app's to read from.
+    std::fs::create_dir_all(format!("{state_dir}/postgresql")).unwrap();
+    std::fs::write(format!("{state_dir}/postgresql/secret"), b"x").unwrap();
+    let resp = send_as(
+        &state,
+        Some(&tenant),
+        "POST",
+        "/api/v1/orgs/acme/apps",
+        Some(create(
+            "postgresql",
+            format!("{state_dir}/postgresql/secret"),
+            9871,
+        )),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Clearing a command turns argv[0] into a copied binary: re-checked.
+    let resp = send_as(
+        &state,
+        Some(&tenant),
+        "POST",
+        "/api/v1/orgs/acme/apps",
+        Some(json!({"name": "cmd", "command": ["/bin/sh", "-c", "true"], "port": 9851, "runtime": "systemd"})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let id = body_json(resp).await["application"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let resp = send_as(
+        &state,
+        Some(&tenant),
+        "PATCH",
+        &format!("/api/v1/orgs/acme/apps/{id}"),
+        Some(json!({"command": null})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Operators keep arbitrary host paths.
+    let resp = send_as(
+        &state,
+        None,
+        "POST",
+        "/api/v1/orgs/default/apps",
+        Some(create("hostbin", "/usr/bin/true".into(), 9861)),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn quota_put_is_operator_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    seeded_token(&state, 880040, "tenant", "acme", "owner", "admin").await;
+    let owner = principal(&state, 880040, "tenant").await;
+    assert_eq!(owner.role_in("acme"), Some(crate::authz::Role::Owner));
+
+    let body: crate::routes::quotas::QuotaBody =
+        serde_json::from_value(json!({"max_apps": 9999})).unwrap();
+    let err = crate::routes::quotas::put(
+        axum::extract::State(state.clone()),
+        axum::Extension(owner),
+        axum::extract::Path("acme".to_string()),
+        axum::Json(body),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, turaes_core::Error::Forbidden(_)), "{err}");
+
+    // Reads stay with org members; operators set any org's ceilings.
+    let resp = send_as(
+        &state,
+        None,
+        "PUT",
+        "/api/v1/orgs/acme/quota",
+        Some(json!({"max_apps": 3})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let tenant = seeded_token(&state, 880041, "reader", "acme", "viewer", "read").await;
+    let body = body_json(
+        send_as(
+            &state,
+            Some(&tenant),
+            "GET",
+            "/api/v1/orgs/acme/quota",
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(body["quota"]["max_apps"], 3);
+}
+
+#[tokio::test]
+async fn platform_alerts_are_operator_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let tenant = seeded_token(&state, 880050, "tenant", "acme", "admin", "admin").await;
+    sqlx::query(
+        "INSERT INTO alerts (id, org_id, kind, key, subject) \
+         VALUES ('plat1', NULL, 'backup_stale', 'backup', 'backups are stale')",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    let body = body_json(
+        send_as(
+            &state,
+            Some(&tenant),
+            "GET",
+            "/api/v1/orgs/acme/alerts",
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert!(body["alerts"].as_array().unwrap().is_empty(), "{body}");
+    let resp = send_as(
+        &state,
+        Some(&tenant),
+        "POST",
+        "/api/v1/orgs/acme/alerts/plat1/resolve",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // Operators see and resolve it.
+    let body =
+        body_json(send_as(&state, None, "GET", "/api/v1/orgs/default/alerts", None).await).await;
+    assert!(body["alerts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["id"] == "plat1"));
+    let resp = send_as(
+        &state,
+        None,
+        "POST",
+        "/api/v1/orgs/default/alerts/plat1/resolve",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn proc_app_env_and_code_swaps_are_operator_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let developer = seeded_token(&state, 880060, "devel", "default", "developer", "deploy").await;
+    // Tests default to driver = "proc", so this operator-made app is proc.
+    let resp = send_as(
+        &state,
+        None,
+        "POST",
+        "/api/v1/orgs/default/apps",
+        Some(json!({"name": "rootapp", "binary_path": "/bin/true", "port": 9901})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let app = body_json(resp).await["application"].clone();
+    assert_eq!(app["runtime"], "proc");
+    let id = app["id"].as_str().unwrap().to_string();
+    let env = format!("/api/v1/orgs/default/apps/{id}/env/LD_PRELOAD");
+
+    let resp = send_as(
+        &state,
+        Some(&developer),
+        "PUT",
+        &env,
+        Some(json!({"value": "/tmp/x.so"})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let resp = send_as(&state, Some(&developer), "DELETE", &env, None).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    // Pinned registry deploys and rollbacks swap the code a root process runs.
+    let resp = send_as(
+        &state,
+        Some(&developer),
+        "POST",
+        &format!("/api/v1/orgs/default/apps/{id}/deploy"),
+        Some(json!({"version": "1.0.0"})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let resp = send_as(
+        &state,
+        Some(&developer),
+        "POST",
+        &format!("/api/v1/orgs/default/apps/{id}/rollback"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Operators may; developers keep env on confined (systemd) apps.
+    let resp = send_as(
+        &state,
+        None,
+        "PUT",
+        &env,
+        Some(json!({"value": "/tmp/x.so"})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let resp = send_as(&state, None, "DELETE", &env, None).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let resp = send_as(
+        &state,
+        None,
+        "POST",
+        "/api/v1/orgs/default/apps",
+        Some(json!({"name": "confined", "binary_path": "/bin/true", "port": 9911, "runtime": "systemd"})),
+    )
+    .await;
+    let cid = body_json(resp).await["application"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let resp = send_as(
+        &state,
+        Some(&developer),
+        "PUT",
+        &format!("/api/v1/orgs/default/apps/{cid}/env/PATH"),
+        Some(json!({"value": "/usr/bin"})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+}

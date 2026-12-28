@@ -1,10 +1,13 @@
 //! Role-based tenancy: resolving the signed-in principal to a persisted user
-//! plus organization memberships, and enforcing per-org role floors. floors.
+//! plus organization memberships, and enforcing per-org role floors.
 //!
 //! Roles, weakest first: `viewer` (read) › `developer` (deploy, lifecycle,
-//! env, domains) › `admin` (apps, servers, tokens) › `owner` (members, org).
+//! env, domains) › `admin` (apps, tokens) › `owner` (members, org).
 //! Bootstrap: the first user ever to sign in becomes `owner` of the `default`
 //! organization; later users start as `viewer` until an owner raises them.
+//!
+//! Platform operator: `admin` or above in `default` (see
+//! [`CurrentUser::is_operator`]). Roles in any other org stay org-scoped.
 
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +20,9 @@ use crate::state::AppState;
 // concurrent first logins cannot both become owner.
 static BOOTSTRAP_MEMBERSHIP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Id of the bootstrap organization; its admins are the platform operators.
+pub const DEFAULT_ORG: &str = "default";
+
 /// Organization role. Declaration order is the privilege order (`Viewer` is
 /// weakest), so `role >= floor` checks work via the derived `Ord`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -26,7 +32,7 @@ pub enum Role {
     Viewer,
     /// Deploy, lifecycle, env vars, domains.
     Developer,
-    /// Apps, servers, API tokens.
+    /// Apps, API tokens. In `default`, also platform operator.
     Admin,
     /// Members and org settings.
     Owner,
@@ -101,6 +107,17 @@ impl CurrentUser {
     #[allow(dead_code)]
     pub fn org_ids(&self) -> Vec<String> {
         self.orgs.iter().map(|o| o.org_id.clone()).collect()
+    }
+
+    /// Platform operator: `admin` or above in the `default` organization.
+    ///
+    /// Only `default` counts because any operator can create further orgs and
+    /// becomes their owner; if a role in those orgs conferred operator, the
+    /// boundary would be self-granting. API tokens carry only their own org,
+    /// so an admin-scope token on `default` is an operator and no other is.
+    pub fn is_operator(&self) -> bool {
+        self.role_in(DEFAULT_ORG)
+            .is_some_and(|role| role >= Role::Admin)
     }
 
     /// Enforce a minimum role in `org_id`. Non-members get `Forbidden` (never
@@ -304,10 +321,11 @@ pub async fn authorize_org(
     }
 }
 
-/// Fleet management (servers) is platform-global: it needs an operator, i.e.
-/// `admin` or above in any organization. Node-level RBAC is a later step.
+/// Platform-global actions (servers, org creation, quotas, platform alerts,
+/// the unconfined `proc` runtime, arbitrary binary paths) need an operator.
+/// See [`CurrentUser::is_operator`].
 pub fn require_operator(user: &CurrentUser) -> Result<()> {
-    if user.orgs.iter().any(|o| o.role >= Role::Admin) {
+    if user.is_operator() {
         Ok(())
     } else {
         Err(Error::Forbidden("operator role required".into()))
@@ -373,5 +391,37 @@ mod tests {
         assert_eq!(user.require("o", Role::Developer).unwrap(), Role::Developer);
         assert!(user.require("o", Role::Admin).is_err());
         assert!(user.require("other", Role::Viewer).is_err());
+    }
+
+    fn user_with(orgs: &[(&str, Role)]) -> CurrentUser {
+        CurrentUser {
+            id: "u".into(),
+            github_id: 1,
+            login: "a".into(),
+            name: None,
+            orgs: orgs
+                .iter()
+                .map(|(id, role)| OrgMembership {
+                    org_id: (*id).into(),
+                    slug: (*id).into(),
+                    name: (*id).into(),
+                    role: *role,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn operator_is_scoped_to_the_default_org() {
+        assert!(user_with(&[(DEFAULT_ORG, Role::Owner)]).is_operator());
+        assert!(user_with(&[(DEFAULT_ORG, Role::Admin)]).is_operator());
+        assert!(!user_with(&[(DEFAULT_ORG, Role::Developer)]).is_operator());
+        assert!(!user_with(&[(DEFAULT_ORG, Role::Viewer)]).is_operator());
+        // Owning a self-created org must never confer platform rights.
+        let escalator = user_with(&[(DEFAULT_ORG, Role::Viewer), ("mine", Role::Owner)]);
+        assert!(!escalator.is_operator());
+        assert!(require_operator(&escalator).is_err());
+        assert!(!user_with(&[("mine", Role::Owner)]).is_operator());
+        assert!(!user_with(&[]).is_operator());
     }
 }
