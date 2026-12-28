@@ -48,7 +48,7 @@ pub async fn snapshot_to(pool: &Pool, dest: &Path) -> Result<()> {
     // The destination is operator configuration, not user input; quote it for
     // SQL by doubling single quotes (bound parameters are not accepted here).
     let quoted = dest.to_string_lossy().replace('\'', "''");
-    sqlx::query(&format!("VACUUM INTO '{quoted}'"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("VACUUM INTO '{quoted}'")))
         .execute(pool)
         .await?;
     #[cfg(unix)]
