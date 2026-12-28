@@ -60,8 +60,9 @@ gh workflow run configure.yml      # writes env from secrets + restarts turaes
 
 (The workflow also accepts the legacy aliases `SECRET` and
 `ALLOWED_GITHUB_IDS`; prefer the `TURAES_*` names for new setups, or run
-`sudo bash deploy/set-github-oauth.sh --client-id … --client-secret … --allowed-ids …`
-directly on the box.)
+`printf '%s' "$SECRET" | sudo bash deploy/set-github-oauth.sh --client-id … --client-secret-stdin --allowed-ids …`
+directly on the box. The secret is read from stdin or `TURAES_GITHUB_CLIENT_SECRET`;
+passing it as `--client-secret <value>` is refused because argv is visible in `ps`.)
 
 The OAuth App's **Authorization callback URL must be exactly**
 `https://turaes.rayakala.ink/auth/callback`. Allowed ids are numeric GitHub
