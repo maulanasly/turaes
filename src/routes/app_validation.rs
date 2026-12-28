@@ -58,6 +58,9 @@ pub struct CheckedDraft {
     /// uniqueness, binary/port presence, and args+command exclusion (an
     /// update supersedes args instead of rejecting them).
     pub is_create: bool,
+    /// Whether the caller is a platform operator. Create-only: operators may
+    /// adopt an existing `{state_dir}/{name}`; tenants may not.
+    pub operator: bool,
     /// Whether a changed domain should consume budget (create with a domain,
     /// or update to a different domain).
     pub check_domain_budget: bool,
@@ -221,6 +224,103 @@ pub(crate) async fn ensure_domain_available(
     Ok(())
 }
 
+/// Names a new app may never take. The app name becomes the installed binary
+/// name, the systemd unit, the service account and `{state_dir}/{name}`, so a
+/// name that matches turaes itself or a core account/tool is a takeover
+/// vector. This list is defense in depth only: absolute tool paths, an
+/// off-`PATH` bin dir and the service-account ownership check are the real
+/// boundary, so it stays short instead of trying to enumerate a distro.
+pub(crate) const RESERVED_NAMES: &[&str] = &[
+    "turaes",
+    "root",
+    "daemon",
+    "bin",
+    "sys",
+    "nobody",
+    "sudo",
+    "su",
+    "sshd",
+    "ssh",
+    "login",
+    "systemd",
+    "systemctl",
+    "journalctl",
+    "useradd",
+    "getent",
+    "chown",
+    "kill",
+    "dpkg",
+    "apt",
+];
+
+/// Reject reserved names (422).
+pub(crate) fn ensure_name_not_reserved(name: &str) -> Result<()> {
+    if RESERVED_NAMES.contains(&name) || name.starts_with("turaes-") {
+        return Err(Error::FieldValidation {
+            field: "name".into(),
+            detail: format!("'{name}' is reserved; choose another name"),
+        });
+    }
+    Ok(())
+}
+
+/// Refuse a new local app whose install path is already occupied by a file
+/// turaes does not manage (409). Installing would silently overwrite it.
+/// Remote placements install on the node, which the control plane cannot
+/// inspect here; the agent's service-account check still applies there.
+pub(crate) async fn ensure_install_path_free(
+    state: &AppState,
+    name: &str,
+    server_id: &str,
+) -> Result<()> {
+    if server_id != "local" {
+        return Ok(());
+    }
+    let managed: Option<String> =
+        sqlx::query_scalar("SELECT id FROM applications WHERE name = ? LIMIT 1")
+            .bind(name)
+            .fetch_optional(&state.pool)
+            .await?;
+    if managed.is_some() {
+        // The UNIQUE name constraint reports this clash with a clearer message.
+        return Ok(());
+    }
+    let path = std::path::Path::new(&state.cfg.runtime.bin_dir).join(name);
+    // symlink_metadata: a dangling symlink still occupies the path.
+    if std::fs::symlink_metadata(&path).is_ok() {
+        return Err(Error::FieldConflict {
+            field: "name".into(),
+            detail: format!(
+                "'{}' already exists and is not managed by turaes; choose another name",
+                path.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// The single create-time name check. Every create path (API create and
+/// preflight, manifest apply, CLI `app add`) runs it before inserting:
+///
+/// - reserved name: 422, for everyone;
+/// - unmanaged file at `{bin_dir}/{name}`: 409, for everyone;
+/// - existing `{state_dir}/{name}`: 403 for non-operators
+///   ([`crate::exec_policy::require_state_dir_unclaimed`]).
+///
+/// Manifest apply and the CLI run on the host as root, so they pass
+/// `operator = true`. Deploy keeps its own guard: a new service user is never
+/// handed a populated state dir (`turaes_runtime::identity`).
+pub(crate) async fn ensure_name_installable(
+    state: &AppState,
+    name: &str,
+    server_id: &str,
+    operator: bool,
+) -> Result<()> {
+    ensure_name_not_reserved(name)?;
+    ensure_install_path_free(state, name, server_id).await?;
+    crate::exec_policy::require_state_dir_unclaimed(&state.cfg.runtime, operator, name)
+}
+
 /// Run every draft check independently and collect all problems.
 /// Returns `(errors, warnings, checks)`.
 pub async fn validate_draft(
@@ -244,6 +344,12 @@ pub async fn validate_draft(
     match apps::validate_name(&draft.name) {
         Ok(()) => {
             if draft.is_create {
+                if let Err(e) =
+                    ensure_name_installable(state, &draft.name, &draft.server_id, draft.operator)
+                        .await
+                {
+                    check(&mut failed, &mut errors, "name", error_to_issue(e, "name"));
+                }
                 let clash: Option<String> = sqlx::query_scalar(
                     "SELECT id FROM applications WHERE name = ? AND id != ? LIMIT 1",
                 )

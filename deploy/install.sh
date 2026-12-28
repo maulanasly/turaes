@@ -37,7 +37,8 @@ fi
 
 log "installing ${BIN} -> ${BIN_DEST}"
 install -D -m 0755 "${BIN}" "${BIN_DEST}"
-mkdir -p "${CONFIG_DIR}" "${STATE_DIR}"
+APP_BIN_DIR="${STATE_DIR}/bin"
+mkdir -p "${CONFIG_DIR}" "${STATE_DIR}" "${APP_BIN_DIR}"
 
 if [[ ! -f "${ENV_FILE}" ]]; then
   log "seeding ${ENV_FILE}"
@@ -48,6 +49,12 @@ if [[ ! -f "${ENV_FILE}" ]]; then
   log "edit ${ENV_FILE} to set GitHub OAuth credentials before signing in"
 else
   log "keeping existing ${ENV_FILE}"
+  # App binaries used to land in /usr/local/bin (on PATH, and no longer
+  # writable under the unit sandbox). Rewrite only that exact legacy value.
+  if grep -Eq '^TURAES_BIN_DIR=/usr/local/bin/?$' "${ENV_FILE}"; then
+    sed -i -E "s|^TURAES_BIN_DIR=/usr/local/bin/?$|TURAES_BIN_DIR=${APP_BIN_DIR}|" "${ENV_FILE}"
+    log "moved TURAES_BIN_DIR to ${APP_BIN_DIR}; redeploy apps to install them there"
+  fi
 fi
 
 install -m 0644 "${SCRIPT_DIR}/turaes.service" "${UNIT_DEST}"

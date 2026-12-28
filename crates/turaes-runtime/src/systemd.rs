@@ -10,6 +10,7 @@ use tokio::process::Command;
 
 use turaes_core::{unitsafe, Error, Result};
 
+use crate::identity::{dir_has_entries, owner_marker, user_ownership, Ownership, PasswdEntry};
 use crate::runtime::{AppSpec, RunState, Runtime};
 
 /// systemd-backed runtime.
@@ -35,26 +36,61 @@ impl SystemdRuntime {
         self.unit_dir.join(spec.unit_name())
     }
 
-    /// Create the service user/group if it does not already exist.
+    /// Create the service user, or verify that an existing account is one
+    /// turaes created for this app. Reusing an arbitrary account (`root`,
+    /// `postgres`, `www-data`) would run the app as that identity and hand it
+    /// the state dir via `chown -R`.
     async fn ensure_user(&self, spec: &AppSpec) -> Result<()> {
         let user = spec.user();
-        let exists = Command::new("id")
-            .arg("-u")
+        let lookup = Command::new(crate::tools::GETENT)
+            .arg("passwd")
             .arg(&user)
             .output()
             .await
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if exists {
-            return Ok(());
+            .map_err(|e| Error::Internal(format!("failed to run getent: {e}")))?;
+        // getent exits 2 when the key is absent; any other failure is a lookup
+        // error, and treating it as "absent" would race useradd into a clash.
+        match lookup.status.code() {
+            Some(0) => {
+                let line = String::from_utf8_lossy(&lookup.stdout);
+                let entry =
+                    PasswdEntry::parse(line.lines().next().unwrap_or("")).ok_or_else(|| {
+                        Error::Internal(format!("unparseable passwd entry for '{user}'"))
+                    })?;
+                return match user_ownership(&entry, spec) {
+                    Ownership::Managed => Ok(()),
+                    Ownership::Foreign => Err(Error::Conflict(format!(
+                        "service user '{user}' already exists and is not managed by turaes"
+                    ))),
+                };
+            }
+            Some(2) => {}
+            _ => {
+                return Err(Error::Internal(format!(
+                    "failed to look up service user '{user}': {}",
+                    String::from_utf8_lossy(&lookup.stderr).trim()
+                )))
+            }
         }
-        let output = Command::new("useradd")
+        // A brand-new user is about to receive `chown -R` over the state dir.
+        // A populated dir with no matching account belongs to someone else
+        // (`/var/lib/dpkg`, `/var/lib/systemd`), so refuse instead of
+        // handing it over.
+        if dir_has_entries(Path::new(&spec.state_dir)) {
+            return Err(Error::Conflict(format!(
+                "state directory '{}' already exists and is not managed by turaes",
+                spec.state_dir
+            )));
+        }
+        let output = Command::new(crate::tools::USERADD)
             .arg("--system")
             .arg("--no-create-home")
             .arg("--home-dir")
             .arg(&spec.state_dir)
             .arg("--shell")
             .arg("/usr/sbin/nologin")
+            .arg("--comment")
+            .arg(owner_marker(spec))
             .arg(&user)
             .output()
             .await
@@ -68,27 +104,39 @@ impl SystemdRuntime {
         Ok(())
     }
 
-    /// Give the service user ownership of its state directory.
-    async fn chown_state(&self, spec: &AppSpec) {
+    /// Give the service user ownership of its state directory and env file.
+    /// A failed chown leaves the app unable to write its state, so the deploy
+    /// fails here rather than at first write.
+    async fn chown_state(&self, spec: &AppSpec) -> Result<()> {
         let user = spec.user();
         let owner = format!("{user}:{user}");
-        let _ = Command::new("chown")
-            .arg("-R")
-            .arg(&owner)
-            .arg(&spec.state_dir)
-            .output()
-            .await;
+        let mut targets = vec![(true, spec.state_dir.as_str())];
         if let Some(env_file) = &spec.env_file {
-            let _ = Command::new("chown")
-                .arg(&owner)
-                .arg(env_file)
-                .output()
-                .await;
+            targets.push((false, env_file.as_str()));
         }
+        for (recursive, path) in targets {
+            let mut cmd = Command::new(crate::tools::CHOWN);
+            if recursive {
+                cmd.arg("-R");
+            }
+            let output = cmd
+                .arg(&owner)
+                .arg(path)
+                .output()
+                .await
+                .map_err(|e| Error::Internal(format!("failed to run chown: {e}")))?;
+            if !output.status.success() {
+                return Err(Error::Internal(format!(
+                    "chown {owner} {path} failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+        }
+        Ok(())
     }
 
     async fn systemctl(&self, args: &[&str]) -> Result<()> {
-        let output = Command::new("systemctl")
+        let output = Command::new(crate::tools::SYSTEMCTL)
             .args(args)
             .output()
             .await
@@ -490,6 +538,10 @@ impl Runtime for SystemdRuntime {
         };
         let env_body = render_env_file(env)?;
 
+        // 0. Settle the service identity next, still before any write: a
+        // refused account must not leave a fresh binary or state dir behind.
+        self.ensure_user(spec).await?;
+
         // 1. Materialize the artifact: sync the publish dir for `static` apps,
         // install the binary otherwise (skipped for `command` apps, which
         // execute their argv in place). Installs are atomic (safe while the
@@ -504,8 +556,7 @@ impl Runtime for SystemdRuntime {
             crate::runtime::install_binary(&spec.binary_path, &spec.installed_path).await?;
         }
 
-        // 2. Service user, state dir + env file.
-        self.ensure_user(spec).await?;
+        // 2. State dir + env file.
         tokio::fs::create_dir_all(&spec.state_dir).await?;
         if let Some(env_file) = &spec.env_file {
             if let Some(parent) = Path::new(env_file).parent() {
@@ -513,7 +564,7 @@ impl Runtime for SystemdRuntime {
             }
             crate::runtime::write_env_file(env_file, &env_body).await?;
         }
-        self.chown_state(spec).await;
+        self.chown_state(spec).await?;
 
         // 3. Unit file.
         tokio::fs::create_dir_all(&self.unit_dir).await?;
@@ -545,7 +596,7 @@ impl Runtime for SystemdRuntime {
     }
 
     async fn status(&self, spec: &AppSpec) -> Result<RunState> {
-        let output = Command::new("systemctl")
+        let output = Command::new(crate::tools::SYSTEMCTL)
             .args(["is-active", &spec.unit_name()])
             .output()
             .await
@@ -561,7 +612,7 @@ impl Runtime for SystemdRuntime {
     }
 
     async fn logs(&self, spec: &AppSpec, lines: usize) -> Result<String> {
-        let output = Command::new("journalctl")
+        let output = Command::new(crate::tools::JOURNALCTL)
             .args([
                 "-u",
                 &spec.unit_name(),

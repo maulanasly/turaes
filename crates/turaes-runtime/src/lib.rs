@@ -5,6 +5,7 @@
 //! supervisor, with the choice abstracted behind [`runtime::Runtime`].
 
 pub mod deploy;
+pub mod identity;
 pub mod proc;
 pub mod runtime;
 pub mod systemd;

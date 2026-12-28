@@ -175,12 +175,22 @@ with nginx during migration.
 ```bash
 TURAES_RUNTIME_DRIVER=systemd      # or proc
 TURAES_UNIT_DIR=/etc/systemd/system
-TURAES_BIN_DIR=/usr/local/bin
+TURAES_BIN_DIR=/var/lib/turaes/bin  # app binaries; never a PATH dir
 TURAES_STATE_DIR=/var/lib
 TURAES_ENV_DIR=/etc
 ```
 
 Use `proc` to run turaes as a non-root user (no systemd unit generation).
+
+App binaries install to `{TURAES_BIN_DIR}/{app}`. Keep that directory off
+`PATH`: the control plane runs as root, so an app named after a system tool
+(or `turaes` itself) installed into `/usr/local/bin` would shadow it.
+`turaes doctor` fails `bin.off_path` when it is. Each app runs as a system
+account named after it, created with `--home-dir {STATE_DIR}/{app}` and the
+comment `turaes app {app}`; a deploy refuses to reuse any other existing
+account (`service user '<name>' already exists and is not managed by
+turaes`). To adopt an account you created by hand, set its comment:
+`sudo usermod -c "turaes app <app>" <user>`.
 
 ## 4. TLS with certbot
 
@@ -395,9 +405,10 @@ the proxy's dashboard route. Every response carries `nosniff` / `DENY` /
 same-origin-referrer headers (+HSTS on https origins); cookie-authed mutations
 require a JSON content type (CSRF); `/auth/*` is capped at 60 req/min and
 mutating `/api/*` at 600 req/min globally (`429` + `Retry-After`); handlers
-time out at 120s. The systemd unit confines the filesystem to
-`/var/lib/turaes`, `/etc` and `/usr/local/bin` with device/namespace lockdown
-— extend `ReadWritePaths` if the `[runtime]` dirs move.
+time out at 120s. The systemd unit confines writes to `/var/lib` (state,
+artifacts, app binaries) and `/etc` (units, env files, and the passwd/shadow
+files `useradd` rewrites) with device/namespace lockdown; `/usr/local/bin` is
+read-only to it. Extend `ReadWritePaths` if the `[runtime]` dirs move.
 
 ### Upgrade
 
@@ -405,6 +416,13 @@ time out at 120s. The systemd unit confines the filesystem to
 sudo install -m 0755 target/release/turaes /usr/local/bin/turaes
 sudo systemctl restart turaes      # migrations run on boot
 ```
+
+Hosts whose env file still sets `TURAES_BIN_DIR=/usr/local/bin` must move it
+(`install.sh` and the Ansible role rewrite that exact value): the unit no
+longer lets turaes write `/usr/local/bin`, so deploys there fail with EROFS.
+Set `TURAES_BIN_DIR=/var/lib/turaes/bin`, restart turaes, then redeploy each
+app so its unit points at the new path. The old copies in `/usr/local/bin`
+are not removed automatically; delete them once every app is redeployed.
 
 ### Rollback an app
 
