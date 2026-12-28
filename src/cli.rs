@@ -105,7 +105,7 @@ pub enum Command {
     },
     /// Run as a node agent: register with the control plane and heartbeat.
     Agent {
-        /// Control-plane gRPC endpoint, e.g. http://10.0.0.2:9443.
+        /// Control-plane gRPC endpoint, e.g. http://10.0.0.2:9443 or https://… with TLS.
         #[arg(long, env = "TURAES_CONTROL_URL")]
         control: String,
         /// Control-plane HTTP base for artifacts, e.g. http://10.0.0.2:8787.
@@ -123,11 +123,23 @@ pub enum Command {
         /// Heartbeat interval in seconds.
         #[arg(long, env = "TURAES_AGENT_INTERVAL", default_value_t = 15)]
         interval: u64,
+        /// Where the agent keeps its issued token (0600). Re-registering a
+        /// bound server name requires it.
+        #[arg(
+            long,
+            env = "TURAES_AGENT_TOKEN_FILE",
+            default_value = "/var/lib/turaes/agent.token"
+        )]
+        token_file: String,
+        /// PEM CA bundle to trust for an https:// control plane with a
+        /// private or self-signed certificate.
+        #[arg(long, env = "TURAES_CONTROL_CA")]
+        control_ca: Option<String>,
     },
     /// Run as a standalone Pingora edge that pulls routes from the control plane.
     /// Requires a build with `--features proxy`.
     Edge {
-        /// Control-plane gRPC endpoint, e.g. http://10.0.0.2:9443.
+        /// Control-plane gRPC endpoint, e.g. http://10.0.0.2:9443 or https://… with TLS.
         #[arg(long, env = "TURAES_CONTROL_URL")]
         control: String,
         /// Edge token (must match TURAES_EDGE_TOKEN on the control plane; the
@@ -137,6 +149,10 @@ pub enum Command {
         /// Route refresh interval in seconds.
         #[arg(long, default_value_t = 10)]
         interval: u64,
+        /// PEM CA bundle to trust for an https:// control plane with a
+        /// private or self-signed certificate.
+        #[arg(long, env = "TURAES_CONTROL_CA")]
+        control_ca: Option<String>,
     },
 }
 

@@ -210,9 +210,31 @@ token, disables the edge RPCs. Set the same `TURAES_EDGE_TOKEN` in the edge's
 
 The join token only admits *new* nodes. A server name that already has an
 agent re-registers only with that agent's current token, which the agent keeps
-in `{TURAES_STATE_DIR}/agent.token`. `turaes server bootstrap` resets the
-binding for you; after reinstalling a node by hand run
-`turaes server reset-agent <name>` first.
+in `/var/lib/turaes/agent.token` (`TURAES_AGENT_TOKEN_FILE`).
+`turaes server bootstrap` resets the binding for you; after reinstalling a
+node by hand run `turaes server reset-agent <name>` first.
+
+#### Transport security
+
+gRPC binds `0.0.0.0` by default so existing fleets keep working, but it then
+carries the join/edge tokens, decrypted app env and every TLS private key in
+plaintext. Either bind it to the private (VPC) interface only
+(`TURAES_GRPC_HOST=10.0.0.2`, with the security group scoped to the VPC), or
+serve it over TLS:
+
+```bash
+TURAES_GRPC_TLS_CERT=/etc/turaes/grpc/fullchain.pem
+TURAES_GRPC_TLS_KEY=/etc/turaes/grpc/privkey.pem
+```
+
+With TLS on, agents and edges dial `https://<control>:9443`
+(`TURAES_CONTROL_URL`) and `turaes server bootstrap` writes `https://` into
+`agent.env`. A certificate from a public CA works as-is; for a private or
+self-signed CA set `TURAES_CONTROL_CA=/etc/turaes/control-ca.pem` on the
+agent/edge (bootstrap does not distribute the CA yet, so add it to
+`agent.env` after bootstrapping). turaes logs a `SECURITY` warning at startup
+and `turaes doctor` reports `check.grpc.tls` with a warning whenever gRPC is
+plaintext on a non-loopback address.
 
 ## 4. TLS with certbot
 

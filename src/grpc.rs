@@ -595,15 +595,66 @@ pub async fn heartbeat(
 
 /// Run the gRPC control server until the process exits.
 pub async fn serve(state: AppState) -> turaes_core::Result<()> {
-    let addr = format!("{}:{}", state.cfg.grpc.host, state.cfg.grpc.port);
+    let grpc = &state.cfg.grpc;
+    let addr = format!("{}:{}", grpc.host, grpc.port);
     let socket = addr
         .parse()
         .map_err(|e| turaes_core::Error::Config(format!("invalid gRPC address {addr}: {e}")))?;
-    let service = ControlService::new(state);
-    tracing::info!(%addr, "gRPC control listening");
-    tonic::transport::Server::builder()
-        .add_service(ControlServer::new(service))
-        .serve(socket)
-        .await
-        .map_err(|e| turaes_core::Error::Internal(format!("gRPC server: {e}")))
+    let tls = grpc.tls_enabled();
+    // Load TLS material before binding: a bad cert must stop the listener,
+    // never fall back to plaintext.
+    let tls_cfg = if tls {
+        Some(crate::grpc_tls::server_config(
+            &grpc.tls_cert,
+            &grpc.tls_key,
+        )?)
+    } else {
+        if let Some(warning) = grpc.plaintext_exposure() {
+            tracing::warn!("SECURITY: {warning}");
+        }
+        None
+    };
+    let router = tonic::transport::Server::builder()
+        .add_service(ControlServer::new(ControlService::new(state)));
+    tracing::info!(%addr, tls, "gRPC control listening");
+    let result = match tls_cfg {
+        Some(cfg) => {
+            let listener = tokio::net::TcpListener::bind(socket)
+                .await
+                .map_err(|e| turaes_core::Error::Config(format!("gRPC bind {addr}: {e}")))?;
+            router
+                .serve_with_incoming(crate::grpc_tls::incoming(listener, cfg))
+                .await
+        }
+        None => router.serve(socket).await,
+    };
+    result.map_err(|e| turaes_core::Error::Internal(format!("gRPC server: {e}")))
+}
+
+/// Dial the control plane. `https://` endpoints use TLS, trusting the public
+/// web PKI plus `ca_path` (a PEM bundle, for a private or self-signed CA).
+pub async fn connect(
+    url: &str,
+    ca_path: Option<&str>,
+) -> turaes_core::Result<pb::control_client::ControlClient<tonic::transport::Channel>> {
+    use tonic::transport::Endpoint;
+
+    let fail = |e: &dyn std::fmt::Display| {
+        turaes_core::Error::Internal(format!("failed to connect to {url}: {e}"))
+    };
+    let endpoint = Endpoint::from_shared(url.to_string()).map_err(|e| fail(&e))?;
+    let ca_path = ca_path.filter(|p| !p.is_empty());
+    let channel = if url.starts_with("https://") {
+        let cfg = crate::grpc_tls::client_config(ca_path)?;
+        endpoint
+            .connect_with_connector(crate::grpc_tls::connector(cfg))
+            .await
+            .map_err(|e| fail(&e))?
+    } else {
+        if ca_path.is_some() {
+            tracing::warn!(%url, "TURAES_CONTROL_CA is set but the control URL is not https://; ignoring it");
+        }
+        endpoint.connect().await.map_err(|e| fail(&e))?
+    };
+    Ok(pb::control_client::ControlClient::new(channel))
 }

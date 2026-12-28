@@ -79,8 +79,15 @@ retain = 14
 [grpc]
 # Control-plane gRPC for agents/edge. Keep disabled until workers exist.
 enabled = false
+# 0.0.0.0 keeps existing fleets working; prefer a private (VPC) address, or
+# enable TLS below. Plaintext on a non-loopback host is logged and flagged by
+# `turaes doctor`.
 host = "0.0.0.0"
 port = 9443
+# PEM cert chain + key to serve gRPC over TLS (set both; empty = plaintext).
+# Agents/edges then dial https:// (TURAES_CONTROL_CA for a private CA).
+tls_cert = ""
+tls_key = ""
 
 [agent]
 # Shared join token an agent presents to Register. Set via env in production.

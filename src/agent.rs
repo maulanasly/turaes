@@ -41,17 +41,17 @@ pub struct AgentArgs {
     pub address: String,
     /// Heartbeat/poll interval, seconds.
     pub interval: u64,
+    /// Path of the persisted agent token.
+    pub token_file: String,
+    /// Extra CA (PEM path) trusted for https:// control-plane endpoints.
+    pub control_ca: Option<String>,
 }
 
 /// Register, then reconcile desired state forever.
 pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
-    let mut client = pb::control_client::ControlClient::connect(args.control.clone())
-        .await
-        .map_err(|e| {
-            turaes_core::Error::Internal(format!("failed to connect to {}: {e}", args.control))
-        })?;
+    let mut client = crate::grpc::connect(&args.control, args.control_ca.as_deref()).await?;
 
-    let token_path = Path::new(&cfg.runtime.state_dir).join("agent.token");
+    let token_path = Path::new(&args.token_file);
     let previous = tokio::fs::read_to_string(&token_path)
         .await
         .map(|t| t.trim().to_string())
@@ -70,7 +70,7 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
     let agent_token = registered.agent_token;
     // The control plane only lets a bound name re-register with its current
     // token, so losing this file means an operator has to reset the binding.
-    if let Err(e) = save_agent_token(&token_path, &agent_token).await {
+    if let Err(e) = save_agent_token(token_path, &agent_token).await {
         tracing::warn!(path = %token_path.display(), error = %e, "failed to persist agent token; a restart will need `turaes server reset-agent`");
     }
     println!(
@@ -79,7 +79,7 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
     );
 
     let store = ArtifactStore::new(&cfg.runtime.artifact_dir);
-    let http = reqwest::Client::new();
+    let http = http_client(args.control_ca.as_deref()).await?;
     let http_base = args.http.trim_end_matches('/').to_string();
     let interval = Duration::from_secs(args.interval.max(5));
 
@@ -178,6 +178,25 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
 
         tokio::time::sleep(interval).await;
     }
+}
+
+/// HTTP client for artifact downloads, trusting the same extra CA as gRPC so
+/// an https:// control plane with a private CA works for both channels.
+async fn http_client(ca_path: Option<&str>) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder();
+    if let Some(path) = ca_path.filter(|p| !p.is_empty()) {
+        let pem = tokio::fs::read(path)
+            .await
+            .map_err(|e| turaes_core::Error::Config(format!("cannot read CA {path}: {e}")))?;
+        for cert in reqwest::Certificate::from_pem_bundle(&pem)
+            .map_err(|e| turaes_core::Error::Config(format!("invalid CA {path}: {e}")))?
+        {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    builder
+        .build()
+        .map_err(|e| turaes_core::Error::Internal(format!("http client: {e}")))
 }
 
 /// Atomically replace the stored agent token, owner-only from creation.

@@ -7854,3 +7854,134 @@ async fn edge_rpcs_disabled_without_edge_token() {
     .unwrap_err();
     assert_eq!(err.code(), tonic::Code::PermissionDenied);
 }
+
+/// Write a throwaway CA and a localhost leaf signed by it into `dir`, using
+/// the openssl CLI (generated per run so no private key is ever committed).
+/// Returns `None` when openssl is unavailable.
+fn make_test_tls(dir: &std::path::Path) -> Option<(String, String, String)> {
+    let run = |args: &[&str]| {
+        std::process::Command::new("openssl")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    };
+    std::fs::write(
+        dir.join("ext.cnf"),
+        "subjectAltName=DNS:localhost,IP:127.0.0.1\n\
+         basicConstraints=critical,CA:FALSE\n\
+         keyUsage=critical,digitalSignature\n\
+         extendedKeyUsage=serverAuth\n",
+    )
+    .ok()?;
+    let ok = run(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-nodes",
+        "-keyout",
+        "ca.key",
+        "-out",
+        "ca.pem",
+        "-days",
+        "2",
+        "-subj",
+        "/CN=turaes test CA",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "keyUsage=critical,keyCertSign,cRLSign",
+    ]) && run(&[
+        "req",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-nodes",
+        "-keyout",
+        "server.key",
+        "-out",
+        "server.csr",
+        "-subj",
+        "/CN=localhost",
+    ]) && run(&[
+        "x509",
+        "-req",
+        "-in",
+        "server.csr",
+        "-CA",
+        "ca.pem",
+        "-CAkey",
+        "ca.key",
+        "-CAcreateserial",
+        "-out",
+        "server.pem",
+        "-days",
+        "2",
+        "-extfile",
+        "ext.cnf",
+    ]);
+    if !ok {
+        return None;
+    }
+    let p = |f: &str| dir.join(f).to_string_lossy().into_owned();
+    Some((p("ca.pem"), p("server.pem"), p("server.key")))
+}
+
+#[tokio::test]
+async fn grpc_serves_tls_and_clients_verify_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let tls_dir = dir.path().join("tls");
+    std::fs::create_dir_all(&tls_dir).unwrap();
+    let Some((ca, cert, key)) = make_test_tls(&tls_dir) else {
+        eprintln!("skipping: openssl not available");
+        return;
+    };
+
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let mut state = test_state(dir.path()).await;
+    let mut cfg = (*state.cfg).clone();
+    cfg.grpc.enabled = true;
+    cfg.grpc.port = port;
+    cfg.grpc.tls_cert = cert;
+    cfg.grpc.tls_key = key;
+    state.cfg = Arc::new(cfg);
+    tokio::spawn(crate::grpc::serve(state));
+
+    let url = format!("https://localhost:{port}");
+    let mut client = None;
+    for _ in 0..50 {
+        if let Ok(c) = crate::grpc::connect(&url, Some(&ca)).await {
+            client = Some(c);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let mut client = client.expect("TLS connect with the test CA");
+    let reg = client
+        .register(reg_req("tls-node", ""))
+        .await
+        .expect("register over TLS")
+        .into_inner();
+    assert!(!reg.agent_token.is_empty());
+
+    // Without the private CA the server certificate is not trusted.
+    let untrusted = match crate::grpc::connect(&url, None).await {
+        Err(_) => true,
+        Ok(mut c) => c.register(reg_req("tls-other", "")).await.is_err(),
+    };
+    assert!(untrusted);
+    // A plaintext client cannot talk to the TLS listener.
+    let plaintext = match crate::grpc::connect(&format!("http://127.0.0.1:{port}"), None).await {
+        Err(_) => true,
+        Ok(mut c) => c.register(reg_req("tls-plain", "")).await.is_err(),
+    };
+    assert!(plaintext);
+}

@@ -338,7 +338,16 @@ pub async fn run_bootstrap(state: &AppState, id: &str) -> Result<String> {
         key_pem,
         name: server.name.clone(),
         address: server.address.clone(),
-        control_url: format!("http://{}:{}", control, state.cfg.grpc.port),
+        control_url: format!(
+            "{}://{}:{}",
+            if state.cfg.grpc.tls_enabled() {
+                "https"
+            } else {
+                "http"
+            },
+            control,
+            state.cfg.grpc.port
+        ),
         http_url: format!("http://{}:{}", control, state.cfg.server.port),
         token: state.cfg.agent.join_token.clone(),
     };
