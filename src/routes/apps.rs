@@ -1122,6 +1122,9 @@ pub async fn delete(
         Some(&serde_json::json!({"name": app.name}).to_string()),
     )
     .await?;
+    // Never tear units down under an in-flight deploy, which would then
+    // reinstall a slot for a deleted app.
+    let _deploy_guard = state.deploy_lock(&app.id).await;
     let runtime = runtime_for(&state.cfg, &app.runtime);
     let offset = state.cfg.runtime.slot_offset as i64;
     let _ = runtime.remove(&spec_for(&state.cfg, &app)).await;
@@ -1335,6 +1338,17 @@ pub async fn deploy_app_hash(
     ))
 }
 
+/// Re-read an app row by id. Deploy paths call this under the per-app deploy
+/// lock: a row read before the lock predates any deploy that held it, and its
+/// stale `active_port` would pick the live slot as the "inactive" one.
+async fn reload_app(state: &AppState, app_id: &str) -> Result<Application> {
+    sqlx::query_as::<_, Application>("SELECT * FROM applications WHERE id = ?")
+        .bind(app_id)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| Error::NotFound("application not found".into()))
+}
+
 /// Pick the inactive blue/green slot for the next deploy.
 /// Returns (target slot, target port, previous spec, previous is legacy).
 async fn pick_inactive_slot(
@@ -1465,18 +1479,49 @@ async fn cutover(
     // cancelling it) must never strand both slots running.
     if let Some(prev) = previous {
         let runtime = runtime_for(&state.cfg, &app.runtime);
-        let drain_secs = state.cfg.runtime.drain_secs;
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(drain_secs)).await;
-            if prev_legacy {
-                // Legacy unslotted unit is superseded by the slots.
-                let _ = runtime.remove(&prev).await;
-            } else {
-                let _ = runtime.stop(&prev).await;
-            }
-        });
+        tokio::spawn(drain_previous(
+            state.clone(),
+            app.id.clone(),
+            runtime,
+            prev,
+            prev_legacy,
+        ));
     }
     Ok(())
+}
+
+/// Stop the slot a deploy replaced, once `drain_secs` have passed.
+///
+/// The sleep runs outside the deploy lock so a deploy queued behind it is
+/// never held up by the window. The stop runs inside it, after re-reading the
+/// app: a later deploy may have cut traffic back over to this very slot, and
+/// stopping it then would take the live slot down.
+async fn drain_previous(
+    state: AppState,
+    app_id: String,
+    runtime: Arc<dyn Runtime>,
+    prev: AppSpec,
+    prev_legacy: bool,
+) {
+    tokio::time::sleep(std::time::Duration::from_secs(state.cfg.runtime.drain_secs)).await;
+    let _guard = state.deploy_lock(&app_id).await;
+    let Ok(current) = reload_app(&state, &app_id).await else {
+        // Deleted meanwhile; delete already removed every unit.
+        return;
+    };
+    if prev_legacy {
+        // The unslotted unit is superseded by the slots and never becomes
+        // active again (deploys only start slotted units).
+        let _ = runtime.remove(&prev).await;
+    } else if active_slot(&state.cfg, &current) == prev.slot {
+        tracing::info!(
+            app = %current.name,
+            instance = %prev.instance(),
+            "drain skipped: a later deploy made this slot active again"
+        );
+    } else {
+        let _ = runtime.stop(&prev).await;
+    }
 }
 
 /// Deploy a `static` app: sync the publish dir into the inactive slot's public
@@ -1484,6 +1529,7 @@ async fn cutover(
 pub async fn deploy_static(state: &AppState, app: &Application) -> Result<(String, DeployOutcome)> {
     // Same per-app serialization as binary deploys (see deploy_artifact).
     let _guard = state.deploy_lock(&app.id).await;
+    let app = &reload_app(state, &app.id).await?;
     let publish_dir = app
         .publish_dir
         .as_deref()
@@ -1553,6 +1599,10 @@ pub async fn rollback_static(
     state: &AppState,
     app: &Application,
 ) -> Result<(String, DeployOutcome)> {
+    // Picks the slot to cut back to from active_port: serialize with deploys
+    // and drains, and read it fresh.
+    let _guard = state.deploy_lock(&app.id).await;
+    let app = &reload_app(state, &app.id).await?;
     let offset = state.cfg.runtime.slot_offset as i64;
     let other = match app.active_port {
         Some(ap) if ap == app.port + offset => (Slot::A, app.port),
@@ -1635,9 +1685,10 @@ async fn deploy_artifact(
     artifact: Artifact,
 ) -> Result<(String, DeployOutcome)> {
     // Serialize with concurrent deploys of the same app: without this, two
-    // deploys can pick the same inactive slot and the second drain can stop
-    // the just-cut-over slot.
+    // deploys can pick the same inactive slot and restart the live one.
+    // The caller's row predates the lock, so the slot pick reads it again.
     let _guard = state.deploy_lock(&app.id).await;
+    let app = &reload_app(state, &app.id).await?;
     let env = load_env(state, &app.id).await?;
 
     // Target the inactive slot; remember the previous slot to drain on success.
@@ -2053,6 +2104,11 @@ pub async fn update(
     let org_id = authz::authorize_org(&state, &user, &org, Role::Admin).await?;
     // Same quota race as create: hold across check and UPDATE.
     let _org_guard = state.org_create_lock(&org_id).await;
+    fetch_org_app(&state.pool, &org_id, &id).await?;
+    // A placement change resets active_port and stops slots; interleaved
+    // with a deploy's cutover, that would leave active_port naming the old
+    // placement. Lock only after the org check so unknown ids add no locks.
+    let _deploy_guard = state.deploy_lock(&id).await;
     let app = fetch_org_app(&state.pool, &org_id, &id).await?;
     // Only the values this request sets: an unrelated edit must not be
     // blocked by a stored row (the renderer refuses those at deploy).

@@ -7286,7 +7286,11 @@ impl Drop for ProcAppGuard {
         ] {
             let pid_file = self.state_dir.join(format!("{instance}.pid"));
             if let Ok(pid) = std::fs::read_to_string(&pid_file) {
-                let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+                // A crashed instance leaves its pid file; ignore "no such process".
+                let _ = std::process::Command::new("kill")
+                    .arg(pid.trim())
+                    .stderr(std::process::Stdio::null())
+                    .status();
             }
         }
     }
@@ -7392,4 +7396,120 @@ async fn create_refuses_names_that_overlap_slot_instances() {
     std::fs::create_dir_all(dir.path().join("bin")).unwrap();
     std::fs::write(dir.path().join("bin/stray-b"), "x").unwrap();
     assert_eq!(create("stray", 9477).await.status(), StatusCode::CONFLICT);
+}
+
+async fn slot_state(
+    state: &AppState,
+    app: &turaes_core::models::Application,
+    slot: turaes_runtime::Slot,
+) -> turaes_runtime::RunState {
+    let offset = state.cfg.runtime.slot_offset as i64;
+    let port = match slot {
+        turaes_runtime::Slot::A => app.port,
+        turaes_runtime::Slot::B => app.port + offset,
+    };
+    let spec = crate::routes::apps::spec_for_slot(&state.cfg, app, Some(slot), port as u16);
+    crate::routes::apps::runtime_for(&state.cfg, &app.runtime)
+        .status(&spec)
+        .await
+        .unwrap()
+}
+
+/// Poll until `slot` reports stopped (drains run in the background).
+async fn wait_until_stopped(
+    state: &AppState,
+    app: &turaes_core::models::Application,
+    slot: turaes_runtime::Slot,
+) {
+    for _ in 0..150 {
+        if slot_state(state, app, slot).await == turaes_runtime::RunState::Stopped {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("slot {slot:?} was never drained");
+}
+
+async fn assert_slot_serves(state: &AppState, port: i64) {
+    let resp = state
+        .http
+        .get(format!("http://127.0.0.1:{port}/health"))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+}
+
+#[tokio::test]
+async fn deploy_rereads_the_slot_pointer_under_the_lock() {
+    use turaes_runtime::Slot;
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let router = app::build_router(state.clone());
+    let _procs = ProcAppGuard::new(&state, "stalerow");
+    let source = write_health_server(dir.path());
+    let id = create_app(&router, "stalerow", &source, 9480).await;
+    crate::routes::apps::deploy_app(&state, &load_app(&state, &id).await)
+        .await
+        .unwrap();
+
+    // Both callers read the row while slot A was active, as two requests
+    // racing for the lock would. The second must see B active and target A,
+    // not restart the live slot B in place.
+    let stale = load_app(&state, &id).await;
+    assert_eq!(stale.active_port, Some(9480));
+    crate::routes::apps::deploy_app(&state, &stale)
+        .await
+        .unwrap();
+    assert_eq!(load_app(&state, &id).await.active_port, Some(10480));
+    crate::routes::apps::deploy_app(&state, &stale)
+        .await
+        .unwrap();
+    let app = load_app(&state, &id).await;
+    assert_eq!(app.active_port, Some(9480));
+
+    wait_until_stopped(&state, &app, Slot::B).await;
+    assert_eq!(
+        slot_state(&state, &app, Slot::A).await,
+        turaes_runtime::RunState::Running
+    );
+    assert_slot_serves(&state, 9480).await;
+}
+
+#[tokio::test]
+async fn drain_never_stops_the_slot_a_later_deploy_made_active() {
+    use turaes_runtime::Slot;
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/test.db?mode=rwc", dir.path().display());
+    let mut cfg = test_config(dir.path(), &url);
+    // Long enough that deploy #3 cuts back to slot A before deploy #2's
+    // drain of A fires; short enough to keep the test quick.
+    cfg.runtime.drain_secs = 1;
+    let pool = db::connect(&cfg.database.url).await.unwrap();
+    db::migrate(&pool).await.unwrap();
+    let state = AppState::for_test(Arc::new(cfg), pool);
+    let router = app::build_router(state.clone());
+    let _procs = ProcAppGuard::new(&state, "draincheck");
+    let source = write_health_server(dir.path());
+    let id = create_app(&router, "draincheck", &source, 9481).await;
+
+    let deploy = || async {
+        crate::routes::apps::deploy_app(&state, &load_app(&state, &id).await)
+            .await
+            .unwrap()
+    };
+    deploy().await; // A active, nothing to drain
+    deploy().await; // B active, schedules the drain of A
+    deploy().await; // A active again, schedules the drain of B
+    let app = load_app(&state, &id).await;
+    assert_eq!(app.active_port, Some(9481));
+
+    // Drains queue on the deploy lock in schedule order, so once B (drained
+    // second) is stopped, deploy #2's drain of A has already run.
+    wait_until_stopped(&state, &app, Slot::B).await;
+    assert_eq!(
+        slot_state(&state, &app, Slot::A).await,
+        turaes_runtime::RunState::Running
+    );
+    assert_slot_serves(&state, 9481).await;
 }
