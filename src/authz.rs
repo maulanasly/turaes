@@ -138,20 +138,32 @@ pub async fn resolve(
     login: &str,
     name: Option<&str>,
 ) -> Result<CurrentUser> {
-    let id: Option<String> = sqlx::query_scalar("SELECT id FROM users WHERE github_id = ?")
-        .bind(github_id)
-        .fetch_optional(&state.pool)
-        .await?;
-    let id = match id {
-        Some(id) => {
-            sqlx::query(
-                "UPDATE users SET login = ?, name = ?, last_seen_at = datetime('now') WHERE id = ?",
-            )
-            .bind(login)
-            .bind(name)
-            .bind(&id)
-            .execute(&state.pool)
-            .await?;
+    // Decide in the read whether a write is needed: even a no-op UPDATE takes
+    // SQLite's write lock, and this runs on every cookie-authenticated request.
+    let existing: Option<(String, bool)> = sqlx::query_as(
+        "SELECT id, \
+           (login IS NOT ? OR name IS NOT ? OR last_seen_at IS NULL \
+            OR last_seen_at < datetime('now', '-5 minutes')) \
+         FROM users WHERE github_id = ?",
+    )
+    .bind(login)
+    .bind(name)
+    .bind(github_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    let id = match existing {
+        Some((id, stale)) => {
+            if stale {
+                sqlx::query(
+                    "UPDATE users SET login = ?, name = ?, last_seen_at = datetime('now') \
+                     WHERE id = ?",
+                )
+                .bind(login)
+                .bind(name)
+                .bind(&id)
+                .execute(&state.pool)
+                .await?;
+            }
             id
         }
         None => {
@@ -186,45 +198,61 @@ pub async fn resolve(
     })
 }
 
-/// Bootstrap rule for a user with no memberships: the very first user becomes
-/// `owner` of `default`; everyone after starts as `viewer`.
+/// One-time bootstrap at a user's first sign-in: if they have no memberships
+/// (i.e. were not invited), the very first user becomes `owner` of `default`
+/// and everyone after starts as `viewer`. It never runs again for that user,
+/// so removing someone from their last organization sticks.
 async fn ensure_bootstrap_membership(state: &AppState, user_id: &str) -> Result<()> {
-    let owned: i64 = sqlx::query_scalar("SELECT count(*) FROM memberships WHERE user_id = ?")
-        .bind(user_id)
-        .fetch_one(&state.pool)
-        .await?;
-    if owned > 0 {
+    if is_bootstrapped(state, user_id).await? {
         return Ok(());
     }
     let _guard = BOOTSTRAP_MEMBERSHIP_LOCK.lock().await;
-    // A concurrent request for this same user may have populated membership
-    // while this request waited.
-    let owned: i64 = sqlx::query_scalar("SELECT count(*) FROM memberships WHERE user_id = ?")
-        .bind(user_id)
-        .fetch_one(&state.pool)
-        .await?;
-    if owned > 0 {
+    // A concurrent first request for this same user may have finished the
+    // bootstrap while this one waited.
+    if is_bootstrapped(state, user_id).await? {
         return Ok(());
     }
-    let default_members: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM memberships WHERE org_id = 'default'")
-            .fetch_one(&state.pool)
-            .await?;
-    let role = if default_members == 0 {
-        "owner"
-    } else {
-        "viewer"
-    };
-    sqlx::query(
-        "INSERT OR IGNORE INTO memberships (id, org_id, user_id, role) \
-         VALUES (?, 'default', ?, ?)",
-    )
-    .bind(uuid::Uuid::new_v4().to_string())
-    .bind(user_id)
-    .bind(role)
-    .execute(&state.pool)
-    .await?;
+    let mut tx = state.pool.begin().await?;
+    let owned: i64 = sqlx::query_scalar("SELECT count(*) FROM memberships WHERE user_id = ?")
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if owned == 0 {
+        let default_members: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM memberships WHERE org_id = ?")
+                .bind(DEFAULT_ORG)
+                .fetch_one(&mut *tx)
+                .await?;
+        let role = if default_members == 0 {
+            Role::Owner
+        } else {
+            Role::Viewer
+        };
+        sqlx::query(
+            "INSERT OR IGNORE INTO memberships (id, org_id, user_id, role) VALUES (?, ?, ?, ?)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(DEFAULT_ORG)
+        .bind(user_id)
+        .bind(role.as_str())
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query("UPDATE users SET bootstrapped_at = datetime('now') WHERE id = ?")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(())
+}
+
+async fn is_bootstrapped(state: &AppState, user_id: &str) -> Result<bool> {
+    let done: Option<bool> =
+        sqlx::query_scalar("SELECT bootstrapped_at IS NOT NULL FROM users WHERE id = ?")
+            .bind(user_id)
+            .fetch_optional(&state.pool)
+            .await?;
+    Ok(done.unwrap_or(false))
 }
 
 /// Resolve a bearer API token to a principal restricted to the token's org.

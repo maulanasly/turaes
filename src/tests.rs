@@ -7124,3 +7124,136 @@ async fn preview_pages_are_not_embedded() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 }
+
+// ---- One-time membership bootstrap ------------------------------------------
+
+#[tokio::test]
+async fn removed_member_is_not_rebootstrapped() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    // The dev user signs in first and owns `default`; the next user is viewer.
+    crate::authz::resolve(&state, 0, "dev", Some("Dev mode"))
+        .await
+        .unwrap();
+    let member = crate::authz::resolve(&state, 4242, "leaver", None)
+        .await
+        .unwrap();
+    assert_eq!(member.role_in("default"), Some(crate::authz::Role::Viewer));
+
+    let router = test_router(dir.path()).await;
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/orgs/default/members/{}", member.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    // Their next request must not quietly re-add them to `default`.
+    let again = crate::authz::resolve(&state, 4242, "leaver", None)
+        .await
+        .unwrap();
+    assert!(again.orgs.is_empty(), "{:?}", again.orgs);
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM memberships WHERE user_id = ?")
+        .bind(&member.id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[tokio::test]
+async fn invited_user_keeps_only_the_invited_membership() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    crate::authz::resolve(&state, 0, "dev", Some("Dev mode"))
+        .await
+        .unwrap();
+    let router = test_router(dir.path()).await;
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/orgs/default/members")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"github_id": 5151, "role": "developer"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    // First sign-in after the invite: bootstrap runs once and adds nothing.
+    let user = crate::authz::resolve(&state, 5151, "invitee", None)
+        .await
+        .unwrap();
+    assert_eq!(user.orgs.len(), 1);
+    assert_eq!(user.role_in("default"), Some(crate::authz::Role::Developer));
+    let done: bool =
+        sqlx::query_scalar("SELECT bootstrapped_at IS NOT NULL FROM users WHERE id = ?")
+            .bind(&user.id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert!(done);
+}
+
+#[tokio::test]
+async fn resolve_skips_redundant_user_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let user = crate::authz::resolve(&state, 0, "dev", Some("Dev mode"))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET last_seen_at = '2000-01-01 00:00:00' WHERE id = ?")
+        .bind(&user.id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    // Stale last_seen: refreshed.
+    crate::authz::resolve(&state, 0, "dev", Some("Dev mode"))
+        .await
+        .unwrap();
+    let seen: String = sqlx::query_scalar("SELECT last_seen_at FROM users WHERE id = ?")
+        .bind(&user.id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_ne!(seen, "2000-01-01 00:00:00");
+    // Fresh and unchanged: left alone (marker value survives).
+    sqlx::query("UPDATE users SET last_seen_at = datetime('now', '-1 minute') WHERE id = ?")
+        .bind(&user.id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let before: String = sqlx::query_scalar("SELECT last_seen_at FROM users WHERE id = ?")
+        .bind(&user.id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    crate::authz::resolve(&state, 0, "dev", Some("Dev mode"))
+        .await
+        .unwrap();
+    let after: String = sqlx::query_scalar("SELECT last_seen_at FROM users WHERE id = ?")
+        .bind(&user.id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(before, after);
+    // A changed login is written immediately.
+    crate::authz::resolve(&state, 0, "dev-renamed", Some("Dev mode"))
+        .await
+        .unwrap();
+    let login: String = sqlx::query_scalar("SELECT login FROM users WHERE id = ?")
+        .bind(&user.id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(login, "dev-renamed");
+}
