@@ -65,7 +65,7 @@ impl BootstrapPlan {
 }
 
 fn ssh_base(key: &std::path::Path, plan: &BootstrapPlan) -> Command {
-    let mut cmd = Command::new("ssh");
+    let mut cmd = Command::new(turaes_runtime::tools::SSH);
     cmd.arg("-i")
         .arg(key)
         .arg("-o")
@@ -101,7 +101,7 @@ pub async fn run(plan: &BootstrapPlan) -> Result<String> {
 /// pre-seeded `~/.ssh/known_hosts` entries, so operators can pin keys ahead
 /// of time — but a first connection is pure TOFU and should be noticed.
 fn warn_if_tofu(host: &str) {
-    let known = std::process::Command::new("ssh-keygen")
+    let known = std::process::Command::new(turaes_runtime::tools::SSH_KEYGEN)
         .arg("-F")
         .arg(host)
         .output()
@@ -123,7 +123,7 @@ async fn run_inner(plan: &BootstrapPlan, key_path: &std::path::Path) -> Result<S
 
     // 1. Push the control-plane binary.
     let target = format!("{}@{}", plan.user, plan.host);
-    let scp = Command::new("scp")
+    let scp = Command::new(turaes_runtime::tools::SCP)
         .arg("-i")
         .arg(key_path)
         .arg("-o")

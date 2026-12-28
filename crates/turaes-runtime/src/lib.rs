@@ -8,6 +8,7 @@ pub mod deploy;
 pub mod proc;
 pub mod runtime;
 pub mod systemd;
+pub mod tools;
 
 pub use deploy::{artifact_hash, DeployOutcome, Deployer};
 pub use runtime::{AppSpec, RunState, Runtime, Slot};

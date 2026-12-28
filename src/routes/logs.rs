@@ -25,7 +25,7 @@ pub fn log_argv(cfg: &Config, app: &Application) -> (String, Vec<String>) {
         "proc" => {
             let log = format!("{}/{}/{}.log", cfg.runtime.state_dir, app.name, app.name);
             (
-                "tail".into(),
+                turaes_runtime::tools::TAIL.into(),
                 vec!["-n".into(), "50".into(), "-f".into(), log],
             )
         }
@@ -58,7 +58,7 @@ pub fn log_argv(cfg: &Config, app: &Application) -> (String, Vec<String>) {
                     .iter()
                     .map(|s| s.to_string()),
             );
-            ("journalctl".into(), args)
+            (turaes_runtime::tools::JOURNALCTL.into(), args)
         }
     }
 }
@@ -229,7 +229,7 @@ mod tests {
         let cfg = Config::from_toml(include_str!("../../config/default.toml")).unwrap();
         // Slot A serves the base port.
         let (program, args) = log_argv(&cfg, &app("systemd", "beruang", Some(8000)));
-        assert_eq!(program, "journalctl");
+        assert_eq!(program, turaes_runtime::tools::JOURNALCTL);
         assert!(args.contains(&"beruang-a.service".to_string()));
         assert!(!args.contains(&"beruang-b.service".to_string()));
         assert!(!args.contains(&"beruang.service".to_string()));
@@ -237,7 +237,7 @@ mod tests {
         // Slot B serves base port + slot_offset.
         let b_port = 8000 + cfg.runtime.slot_offset as i64;
         let (program, args) = log_argv(&cfg, &app("systemd", "beruang", Some(b_port)));
-        assert_eq!(program, "journalctl");
+        assert_eq!(program, turaes_runtime::tools::JOURNALCTL);
         assert!(args.contains(&"beruang-b.service".to_string()));
         assert!(!args.contains(&"beruang-a.service".to_string()));
     }
@@ -248,7 +248,7 @@ mod tests {
         // journalctl skips units with no entries, so this is always safe.
         let cfg = Config::from_toml(include_str!("../../config/default.toml")).unwrap();
         let (program, args) = log_argv(&cfg, &app("systemd", "beruang", None));
-        assert_eq!(program, "journalctl");
+        assert_eq!(program, turaes_runtime::tools::JOURNALCTL);
         assert!(args.contains(&"beruang.service".to_string()));
         assert!(args.contains(&"beruang-a.service".to_string()));
         assert!(args.contains(&"beruang-b.service".to_string()));
@@ -258,7 +258,7 @@ mod tests {
     fn proc_uses_tail() {
         let cfg = Config::from_toml(include_str!("../../config/default.toml")).unwrap();
         let (program, args) = log_argv(&cfg, &app("proc", "demo", None));
-        assert_eq!(program, "tail");
+        assert_eq!(program, turaes_runtime::tools::TAIL);
         assert!(args.iter().any(|a| a.ends_with("/demo/demo.log")));
     }
 

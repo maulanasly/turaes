@@ -137,7 +137,7 @@ pub fn restore_file(src: &Path, dest: &Path) -> Result<()> {
     // non-systemd platforms (the --force contract covers the rest).
     #[cfg(target_os = "linux")]
     {
-        if std::process::Command::new("systemctl")
+        if std::process::Command::new(turaes_runtime::tools::SYSTEMCTL)
             .arg("is-active")
             .arg("--quiet")
             .arg("turaes")
