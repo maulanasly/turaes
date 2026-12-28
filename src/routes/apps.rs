@@ -892,6 +892,7 @@ pub async fn create(
             &input.name,
             field,
             &binary_path,
+            true,
         )?;
     }
     let server_id = input.server_id.clone().unwrap_or_else(|| "local".into());
@@ -1091,6 +1092,8 @@ pub async fn deploy(
             (dep_id, out, None)
         }
         Some((version, channel)) => {
+            // A pushed release is new code; on a proc app it would run as root.
+            crate::exec_policy::require_runtime_allowed(&user, &app.runtime)?;
             if app.kind != "service" || app.command.is_some() {
                 return Err(Error::BadRequest(format!(
                     "versioned deploys hold service binaries in v1; '{}' is {}",
@@ -1697,6 +1700,9 @@ pub async fn rollback(
 ) -> Result<Json<serde_json::Value>> {
     let org_id = authz::authorize_org(&state, &user, &org, Role::Developer).await?;
     let app = fetch_org_app(&state.pool, &org_id, &id).await?;
+    // Earlier builds may predate the app becoming proc (or be any hash the
+    // org holds), so swapping code under a root process is operator-only.
+    crate::exec_policy::require_runtime_allowed(&user, &app.runtime)?;
     ensure_local(&app)?;
     // Static trees live in the slot directories, not the artifact store.
     if app.kind == "static" {
@@ -2161,6 +2167,7 @@ pub async fn update(
                 &app.name,
                 "publish_dir",
                 dir,
+                false,
             )?;
         }
     } else if command.is_none() && app.command.is_some() {
@@ -2170,6 +2177,7 @@ pub async fn update(
             &app.name,
             "binary_path",
             &binary_path,
+            false,
         )?;
     }
     // Snapshot the previous placement before the UPDATE below moves app fields.

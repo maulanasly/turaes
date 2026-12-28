@@ -70,7 +70,10 @@ pub async fn put(
     validate_key(&key)?;
     turaes_core::unitsafe::check_env_value("value", &body.value)?;
     let org_id = authz::authorize_org(&state, &user, &org, Role::Developer).await?;
-    fetch_org_app(&state.pool, &org_id, &id).await?;
+    let app = fetch_org_app(&state.pool, &org_id, &id).await?;
+    // A proc app runs as the control-plane user, so env (LD_PRELOAD, PATH)
+    // is code execution as root.
+    crate::exec_policy::require_runtime_allowed(&user, &app.runtime)?;
     let sealed = state.secrets.seal(&body.value)?;
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM env_vars WHERE application_id = ? AND key = ?)",
@@ -115,7 +118,8 @@ pub async fn delete(
     Path((org, id, key)): Path<(String, String, String)>,
 ) -> Result<StatusCode> {
     let org_id = authz::authorize_org(&state, &user, &org, Role::Developer).await?;
-    fetch_org_app(&state.pool, &org_id, &id).await?;
+    let app = fetch_org_app(&state.pool, &org_id, &id).await?;
+    crate::exec_policy::require_runtime_allowed(&user, &app.runtime)?;
     let affected = sqlx::query("DELETE FROM env_vars WHERE application_id = ? AND key = ?")
         .bind(&id)
         .bind(&key)

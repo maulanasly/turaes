@@ -87,8 +87,9 @@ answer `403` to everyone else:
 - platform alerts (those with no org): listing and resolving
 - the `proc` runtime on app create/update, including when it is the configured
   default driver; it runs unconfined as the control-plane user
-- `binary_path` / `publish_dir` outside the turaes-managed directories (see
+- `binary_path` / `publish_dir` outside the app's own state directory (see
   [Applications](#applications))
+- on `proc` apps: env var changes, pinned deploys and rollbacks
 
 An API token only carries its own org, so an `admin`-scope token minted in
 `default` by a default admin is an operator; no other token is.
@@ -232,16 +233,24 @@ to the unit as `%%` (a literal percent, not a systemd specifier);
 but reject NUL with `422` on `value`.
 
 Deploy reads `binary_path` (and syncs `publish_dir`) as the control-plane
-user, so non-operators may only point them inside turaes-managed directories:
-the artifact store (`runtime.artifact_dir`) or the app's own state directory
-(`{runtime.state_dir}/{name}`). Paths are normalized, so `..` cannot escape,
-and symlinks that resolve outside are refused both on save and again at
-deploy. Anything else is `403`. Operators may use any host path. The check
-applies on create, when `PATCH` sets `publish_dir`, and when `PATCH` clears
-`command` (the old `command[0]` becomes the copied binary). `command[0]` itself
-is not restricted: command apps exec in place as the app's own systemd user
-and are never copied. Editing any app whose effective runtime is `proc` is
-operator-only.
+user, so non-operators may only point them inside the app's own state
+directory (`{runtime.state_dir}/{name}`). Paths are normalized, so `..` cannot
+escape, and symlinks that resolve outside are refused both on save and again
+at deploy. The shared artifact store is never a tenant source (registry
+deploys resolve their hash directly and never read `binary_path`). On create,
+the state directory must not already exist: the default `state_dir` is
+`/var/lib`, so an app named after a host directory (`postgresql`, `turaes`)
+would otherwise expose it. Anything else is `403`. Operators may use any host
+path. The check applies on create, when `PATCH` sets `publish_dir`, and when
+`PATCH` clears `command` (the old `command[0]` becomes the copied binary).
+`command[0]` itself is not restricted: command apps exec in place as the
+app's own systemd user and are never copied.
+
+An app whose effective runtime is `proc` runs as the control-plane user, so
+everything that changes what it executes is operator-only: any `PATCH`, env
+var `PUT`/`DELETE` (`LD_PRELOAD`, `PATH`), pinned (`version`/`channel`)
+deploys and rollbacks. Plain redeploy, start, stop and restart stay at
+`developer`.
 
 Primary domains and aliases share one namespace: claiming a domain already
 used as another app's primary or alias yields `409` on the `domain` field,

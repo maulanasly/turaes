@@ -6445,7 +6445,6 @@ async fn non_operator_sources_stay_in_managed_dirs() {
     let state = test_state(dir.path()).await;
     let tenant = seeded_token(&state, 880030, "tenant", "acme", "admin", "admin").await;
     let state_dir = state.cfg.runtime.state_dir.clone();
-    let artifact_dir = state.cfg.runtime.artifact_dir.clone();
     let create = |name: &str, binary: String, port: u16| json!({"name": name, "binary_path": binary, "port": port, "runtime": "systemd"});
 
     let denied = [
@@ -6483,7 +6482,6 @@ async fn non_operator_sources_stay_in_managed_dirs() {
     for (name, binary, port) in [
         ("ok1", format!("{state_dir}/ok1/bin/ok1"), 9821),
         ("ok2", format!("{state_dir}/ok2/./bin/../ok2"), 9831),
-        ("ok3", format!("{artifact_dir}/sha256/abc"), 9841),
     ] {
         let resp = send_as(
             &state,
@@ -6495,6 +6493,71 @@ async fn non_operator_sources_stay_in_managed_dirs() {
         .await;
         assert_eq!(resp.status(), StatusCode::CREATED, "{name}");
     }
+
+    // The shared artifact store is no tenant source: another org's blob and
+    // the caller's own org's blob are both refused (registry deploys resolve
+    // hashes themselves and never read binary_path).
+    let blob = |name: &str, bytes: &[u8]| {
+        let src = dir.path().join(name);
+        std::fs::write(&src, bytes).unwrap();
+        src
+    };
+    let foreign = state
+        .artifacts
+        .put_file(&blob("foreign", b"other tenant's binary"))
+        .await
+        .unwrap();
+    let own = state
+        .artifacts
+        .put_file(&blob("own", b"acme binary"))
+        .await
+        .unwrap();
+    for (org, hash) in [("other", &foreign), ("acme", &own)] {
+        sqlx::query("INSERT OR IGNORE INTO organizations (id, slug, name) VALUES (?, ?, ?)")
+            .bind(org)
+            .bind(org)
+            .bind(org)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO artifacts (id, org_id, hash) VALUES (?, ?, ?)")
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(org)
+            .bind(hash)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+    }
+    for hash in [&foreign, &own] {
+        let path = state.artifacts.path_for(hash).unwrap();
+        let resp = send_as(
+            &state,
+            Some(&tenant),
+            "POST",
+            "/api/v1/orgs/acme/apps",
+            Some(create("blob", path.to_string_lossy().into_owned(), 9841)),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{hash}");
+    }
+
+    // A name that collides with an existing host directory under state_dir
+    // (the default is /var/lib) is not the app's to read from.
+    std::fs::create_dir_all(format!("{state_dir}/postgresql")).unwrap();
+    std::fs::write(format!("{state_dir}/postgresql/secret"), b"x").unwrap();
+    let resp = send_as(
+        &state,
+        Some(&tenant),
+        "POST",
+        "/api/v1/orgs/acme/apps",
+        Some(create(
+            "postgresql",
+            format!("{state_dir}/postgresql/secret"),
+            9871,
+        )),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
     // Clearing a command turns argv[0] into a copied binary: re-checked.
     let resp = send_as(
@@ -6629,4 +6692,90 @@ async fn platform_alerts_are_operator_only() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn proc_app_env_and_code_swaps_are_operator_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let developer = seeded_token(&state, 880060, "devel", "default", "developer", "deploy").await;
+    // Tests default to driver = "proc", so this operator-made app is proc.
+    let resp = send_as(
+        &state,
+        None,
+        "POST",
+        "/api/v1/orgs/default/apps",
+        Some(json!({"name": "rootapp", "binary_path": "/bin/true", "port": 9901})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let app = body_json(resp).await["application"].clone();
+    assert_eq!(app["runtime"], "proc");
+    let id = app["id"].as_str().unwrap().to_string();
+    let env = format!("/api/v1/orgs/default/apps/{id}/env/LD_PRELOAD");
+
+    let resp = send_as(
+        &state,
+        Some(&developer),
+        "PUT",
+        &env,
+        Some(json!({"value": "/tmp/x.so"})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let resp = send_as(&state, Some(&developer), "DELETE", &env, None).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    // Pinned registry deploys and rollbacks swap the code a root process runs.
+    let resp = send_as(
+        &state,
+        Some(&developer),
+        "POST",
+        &format!("/api/v1/orgs/default/apps/{id}/deploy"),
+        Some(json!({"version": "1.0.0"})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let resp = send_as(
+        &state,
+        Some(&developer),
+        "POST",
+        &format!("/api/v1/orgs/default/apps/{id}/rollback"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Operators may; developers keep env on confined (systemd) apps.
+    let resp = send_as(
+        &state,
+        None,
+        "PUT",
+        &env,
+        Some(json!({"value": "/tmp/x.so"})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let resp = send_as(&state, None, "DELETE", &env, None).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let resp = send_as(
+        &state,
+        None,
+        "POST",
+        "/api/v1/orgs/default/apps",
+        Some(json!({"name": "confined", "binary_path": "/bin/true", "port": 9911, "runtime": "systemd"})),
+    )
+    .await;
+    let cid = body_json(resp).await["application"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let resp = send_as(
+        &state,
+        Some(&developer),
+        "PUT",
+        &format!("/api/v1/orgs/default/apps/{cid}/env/PATH"),
+        Some(json!({"value": "/usr/bin"})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
 }

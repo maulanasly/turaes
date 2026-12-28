@@ -23,62 +23,94 @@ pub fn require_runtime_allowed(user: &CurrentUser, runtime: &str) -> Result<()> 
     Ok(())
 }
 
-/// Reject a deploy source outside the turaes-managed directories for
+/// Reject a deploy source outside the app's own state directory for
 /// non-operators. `field` names the request field in the error detail.
+///
+/// The artifact store is deliberately not a source: it is shared by every
+/// org, and registry deploys resolve hashes themselves without reading
+/// `binary_path`, so nothing legitimate points a tenant app into it.
+///
+/// `creating` adds a collision guard. `{state_dir}/{app}` is only ours if
+/// turaes creates it; the default `state_dir` is `/var/lib`, so an app named
+/// after an existing directory (`turaes`, `postgresql`) would otherwise turn
+/// that host directory into a readable source.
 pub fn require_source_allowed(
     cfg: &RuntimeConfig,
     user: &CurrentUser,
     app_name: &str,
     field: &str,
     path: &str,
+    creating: bool,
 ) -> Result<()> {
-    if user.is_operator() || is_managed_path(cfg, app_name, path) {
+    if user.is_operator() {
         return Ok(());
     }
-    Err(Error::Forbidden(format!(
-        "{field} must be inside the artifact store or this app's state directory \
-         ({}/{app_name}); other host paths are restricted to platform operators",
-        cfg.state_dir
-    )))
+    if !is_managed_path(cfg, app_name, path) {
+        return Err(Error::Forbidden(format!(
+            "{field} must be inside this app's state directory ({}/{app_name}); \
+             other host paths are restricted to platform operators",
+            cfg.state_dir
+        )));
+    }
+    if creating && Path::new(&cfg.state_dir).join(app_name).exists() {
+        return Err(Error::Forbidden(format!(
+            "{}/{app_name} already exists on this host and is not managed by turaes; \
+             pick another app name or ask a platform operator",
+            cfg.state_dir
+        )));
+    }
+    Ok(())
 }
 
 /// Deploy-time recheck for a source that was accepted as managed. A path that
-/// is lexically managed must still resolve inside a managed root: the app's
-/// own process can write its state dir and could plant a symlink there after
-/// the API accepted the path. Paths outside every root were set by an
-/// operator and pass unchanged.
+/// is lexically managed must still resolve inside the app's state dir: the
+/// app's own process can write there and could plant a symlink after the API
+/// accepted the path. Paths outside the root were set by an operator and
+/// pass unchanged.
 pub fn ensure_source_still_managed(cfg: &RuntimeConfig, app_name: &str, path: &str) -> Result<()> {
-    let Some(lexical) = normalize(Path::new(path)) else {
+    let (Some(lexical), Some(root)) = (normalize(Path::new(path)), managed_root(cfg, app_name))
+    else {
         return Ok(());
     };
-    let roots = managed_roots(cfg, app_name);
-    if !roots.iter().any(|r| lexical.starts_with(&r.lexical)) {
+    if !lexical.starts_with(&root.lexical) {
         return Ok(());
     }
     if is_managed_path(cfg, app_name, path) {
         Ok(())
     } else {
         Err(Error::Forbidden(format!(
-            "deploy source '{path}' resolves outside the turaes-managed directories"
+            "deploy source '{path}' resolves outside the app's state directory"
         )))
     }
 }
 
-/// True when `path` stays inside `{artifact_dir}` or `{state_dir}/{app}`,
-/// both lexically (so `..` cannot escape) and, when the path exists, after
-/// resolving symlinks.
+/// True when `path` stays strictly inside `{state_dir}/{app}`, both
+/// lexically (so `..` cannot escape) and, when the path exists, after
+/// resolving symlinks. Anything under the artifact store is refused even if
+/// the two directories overlap.
 pub fn is_managed_path(cfg: &RuntimeConfig, app_name: &str, path: &str) -> bool {
-    let Some(lexical) = normalize(Path::new(path)) else {
+    let (Some(lexical), Some(root)) = (normalize(Path::new(path)), managed_root(cfg, app_name))
+    else {
         return false;
     };
-    let roots = managed_roots(cfg, app_name);
-    let Some(root) = roots.iter().find(|r| lexical.starts_with(&r.lexical)) else {
+    if !lexical.starts_with(&root.lexical) || lexical == root.lexical {
         return false;
+    }
+    let store = normalize(Path::new(&cfg.artifact_dir));
+    let store_real = store
+        .as_ref()
+        .map(|s| std::fs::canonicalize(s).unwrap_or_else(|_| s.clone()));
+    let in_store = |p: &Path| {
+        store.as_ref().is_some_and(|s| p.starts_with(s))
+            || store_real.as_ref().is_some_and(|s| p.starts_with(s))
     };
+    if in_store(&lexical) {
+        return false;
+    }
     match std::fs::canonicalize(&lexical) {
-        Ok(real) => roots.iter().any(|r| real.starts_with(&r.resolved)) && real != root.resolved,
+        Ok(real) => real.starts_with(&root.resolved) && real != root.resolved && !in_store(&real),
         // Nothing to follow yet; the deploy-time recheck covers later links.
-        Err(_) => lexical != root.lexical,
+        Err(_) => true,
     }
 }
 
@@ -87,16 +119,12 @@ struct Root {
     resolved: PathBuf,
 }
 
-fn managed_roots(cfg: &RuntimeConfig, app_name: &str) -> Vec<Root> {
-    let app_state = Path::new(&cfg.state_dir).join(app_name);
-    [Path::new(&cfg.artifact_dir).to_path_buf(), app_state]
-        .into_iter()
-        .filter_map(|p| normalize(&p))
-        .map(|lexical| Root {
-            resolved: std::fs::canonicalize(&lexical).unwrap_or_else(|_| lexical.clone()),
-            lexical,
-        })
-        .collect()
+fn managed_root(cfg: &RuntimeConfig, app_name: &str) -> Option<Root> {
+    let lexical = normalize(&Path::new(&cfg.state_dir).join(app_name))?;
+    Some(Root {
+        resolved: std::fs::canonicalize(&lexical).unwrap_or_else(|_| lexical.clone()),
+        lexical,
+    })
 }
 
 /// Lexically normalize an absolute path. Returns `None` for relative paths
@@ -159,10 +187,19 @@ mod tests {
             "web",
             &format!("{state}/web/bin/web")
         ));
-        assert!(is_managed_path(
+        // The shared artifact store is never a tenant source, even when it
+        // sits inside the app's state dir.
+        assert!(!is_managed_path(
             &cfg,
             "web",
             &format!("{artifacts}/sha256/ab")
+        ));
+        let mut nested = cfg.clone();
+        nested.artifact_dir = format!("{state}/web/store");
+        assert!(!is_managed_path(
+            &nested,
+            "web",
+            &format!("{state}/web/store/sha256/ab")
         ));
         assert!(!is_managed_path(&cfg, "web", &format!("{state}/web")));
         assert!(!is_managed_path(&cfg, "web", &format!("{state}/other/bin")));
@@ -191,5 +228,30 @@ mod tests {
         assert!(ensure_source_still_managed(&cfg, "web", &link).is_err());
         // Operator-chosen host paths are outside every root and pass.
         assert!(ensure_source_still_managed(&cfg, "web", "/srv/web/bin").is_ok());
+    }
+
+    #[test]
+    fn creating_over_an_existing_host_dir_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_with(dir.path());
+        let viewer = crate::authz::CurrentUser {
+            id: "u".into(),
+            github_id: 1,
+            login: "t".into(),
+            name: None,
+            orgs: vec![],
+        };
+        let src = format!("{}/postgresql/base/1", cfg.state_dir);
+        assert!(
+            require_source_allowed(&cfg, &viewer, "postgresql", "binary_path", &src, true).is_ok()
+        );
+        std::fs::create_dir_all(Path::new(&cfg.state_dir).join("postgresql")).unwrap();
+        assert!(
+            require_source_allowed(&cfg, &viewer, "postgresql", "binary_path", &src, true).is_err()
+        );
+        // Once the app exists its state dir is turaes-made: edits pass.
+        assert!(
+            require_source_allowed(&cfg, &viewer, "postgresql", "binary_path", &src, false).is_ok()
+        );
     }
 }
