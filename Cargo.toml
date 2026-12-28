@@ -84,7 +84,8 @@ base64 = "0.22"
 urlencoding = "2"
 
 # static assets
-rust-embed = "8"
+# include-exclude: keep design previews (static/preview/) out of the binary.
+rust-embed = { version = "8", features = ["include-exclude"] }
 
 # registry bundle intake (gzip + tar, pure Rust, no system deps)
 flate2 = "1"
