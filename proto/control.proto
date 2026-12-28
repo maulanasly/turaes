@@ -59,6 +59,9 @@ message RegisterRequest {
   string name = 2;
   string address = 3;
   string version = 4;
+  // Token from this agent's previous registration. Required to re-register a
+  // name that is already bound; proves the caller is the current owner.
+  string agent_token = 5;
 }
 
 message RegisterResponse {

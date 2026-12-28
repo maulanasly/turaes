@@ -51,17 +51,28 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
             turaes_core::Error::Internal(format!("failed to connect to {}: {e}", args.control))
         })?;
 
+    let token_path = Path::new(&cfg.runtime.state_dir).join("agent.token");
+    let previous = tokio::fs::read_to_string(&token_path)
+        .await
+        .map(|t| t.trim().to_string())
+        .unwrap_or_default();
     let registered = client
         .register(pb::RegisterRequest {
             join_token: args.token.clone(),
             name: args.name.clone(),
             address: args.address.clone(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            agent_token: previous,
         })
         .await
         .map_err(|e| turaes_core::Error::Unauthorized(format!("register failed: {}", e.message())))?
         .into_inner();
     let agent_token = registered.agent_token;
+    // The control plane only lets a bound name re-register with its current
+    // token, so losing this file means an operator has to reset the binding.
+    if let Err(e) = save_agent_token(&token_path, &agent_token).await {
+        tracing::warn!(path = %token_path.display(), error = %e, "failed to persist agent token; a restart will need `turaes server reset-agent`");
+    }
     println!(
         "registered as '{}' (server {})",
         args.name, registered.server_id
@@ -167,6 +178,24 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
 
         tokio::time::sleep(interval).await;
     }
+}
+
+/// Atomically replace the stored agent token, owner-only from creation.
+pub async fn save_agent_token(path: &Path, token: &str) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    if let Some(dir) = path.parent() {
+        tokio::fs::create_dir_all(dir).await?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(&tmp).await?;
+    file.write_all(token.as_bytes()).await?;
+    file.sync_all().await?;
+    drop(file);
+    tokio::fs::rename(&tmp, path).await
 }
 
 /// Sample cgroup/proc resources and the app's `/metrics` into an AppMetrics.

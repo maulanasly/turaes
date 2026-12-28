@@ -343,6 +343,10 @@ pub async fn run_bootstrap(state: &AppState, id: &str) -> Result<String> {
         token: state.cfg.agent.join_token.clone(),
     };
 
+    plan.validate()?;
+    // Re-provisioning installs a fresh agent with no stored token; unbind so
+    // its Register is accepted (Register otherwise refuses a bound name).
+    crate::grpc::reset_agent_binding(&state.pool, &server.id).await?;
     let output = crate::bootstrap::run(&plan).await?;
     sqlx::query(
         "UPDATE servers SET status = 'online', last_seen_at = datetime('now') WHERE id = ?",

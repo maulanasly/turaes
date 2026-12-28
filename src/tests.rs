@@ -425,6 +425,7 @@ async fn agent_register_and_heartbeat() {
         name: "w1".into(),
         address: "10.0.0.9".into(),
         version: "0".into(),
+        agent_token: String::new(),
     };
 
     assert!(crate::grpc::register(&state, req("wrong")).await.is_err());
@@ -471,6 +472,7 @@ async fn agent_poll_and_report() {
             name: "pollw".into(),
             address: "10.0.0.5".into(),
             version: "0".into(),
+            agent_token: String::new(),
         },
     )
     .await
@@ -564,6 +566,7 @@ async fn agent_push_metrics_rolls_up() {
             name: "mw".into(),
             address: "10.0.0.7".into(),
             version: "0".into(),
+            agent_token: String::new(),
         },
     )
     .await
@@ -4955,6 +4958,7 @@ async fn registry_agent_download_scoped_to_placement() {
             name: "w1".into(),
             address: "10.0.0.9".into(),
             version: "0".into(),
+            agent_token: String::new(),
         },
     )
     .await
@@ -4966,6 +4970,7 @@ async fn registry_agent_download_scoped_to_placement() {
             name: "w2".into(),
             address: "10.0.0.10".into(),
             version: "0".into(),
+            agent_token: String::new(),
         },
     )
     .await
@@ -5479,6 +5484,7 @@ async fn agent_report_republishes_parked_routes() {
             name: "w9".into(),
             address: "10.0.0.19".into(),
             version: "0".into(),
+            agent_token: String::new(),
         },
     )
     .await
@@ -7644,4 +7650,152 @@ async fn create_server_rejects_injection_inputs() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
+}
+
+fn reg_req(name: &str, agent_token: &str) -> crate::grpc::pb::RegisterRequest {
+    crate::grpc::pb::RegisterRequest {
+        join_token: "test-join".into(),
+        name: name.into(),
+        address: "10.0.0.40".into(),
+        version: "0".into(),
+        agent_token: agent_token.into(),
+    }
+}
+
+async fn heartbeat_ok(state: &AppState, token: &str) -> bool {
+    crate::grpc::heartbeat(
+        state,
+        crate::grpc::pb::HeartbeatRequest {
+            agent_token: token.into(),
+        },
+    )
+    .await
+    .is_ok()
+}
+
+#[tokio::test]
+async fn register_refuses_rebinding_a_bound_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+
+    let first = crate::grpc::register(&state, reg_req("bound", ""))
+        .await
+        .unwrap();
+
+    // Join token alone cannot take over the name.
+    let err = crate::grpc::register(&state, reg_req("bound", ""))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::AlreadyExists);
+    let err = crate::grpc::register(&state, reg_req("bound", "not-the-token"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::AlreadyExists);
+    assert!(heartbeat_ok(&state, &first.agent_token).await);
+    let refused: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = 'agent.rebind_refused'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(refused, 2);
+
+    // The current owner may rotate; the old token stops working.
+    let rotated = crate::grpc::register(&state, reg_req("bound", &first.agent_token))
+        .await
+        .unwrap();
+    assert_eq!(rotated.server_id, first.server_id);
+    assert!(!heartbeat_ok(&state, &first.agent_token).await);
+    assert!(heartbeat_ok(&state, &rotated.agent_token).await);
+
+    // An operator reset reopens the name for a fresh agent.
+    assert!(
+        crate::grpc::reset_agent_binding(&state.pool, &first.server_id)
+            .await
+            .unwrap()
+    );
+    let fresh = crate::grpc::register(&state, reg_req("bound", ""))
+        .await
+        .unwrap();
+    assert_eq!(fresh.server_id, first.server_id);
+    assert!(!heartbeat_ok(&state, &rotated.agent_token).await);
+}
+
+#[tokio::test]
+async fn register_binds_operator_created_server_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let router = app::build_router(state.clone());
+
+    // Created by an operator, never joined: no agent binding yet.
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/servers")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"name": "pending-1", "address": "10.0.0.41"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let id = body_json(resp).await["server"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let reg = crate::grpc::register(&state, reg_req("pending-1", ""))
+        .await
+        .unwrap();
+    assert_eq!(reg.server_id, id);
+    let err = crate::grpc::register(&state, reg_req("pending-1", ""))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::AlreadyExists);
+}
+
+#[tokio::test]
+async fn register_validates_name_and_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+
+    let mut bad_addr = reg_req("w-addr", "");
+    bad_addr.address = "10.0.0.1\nTURAES_ENV".into();
+    let err = crate::grpc::register(&state, bad_addr).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    let err = crate::grpc::register(&state, reg_req("Bad Name", ""))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    // An empty address on rotation keeps the recorded one.
+    let first = crate::grpc::register(&state, reg_req("w-keep", ""))
+        .await
+        .unwrap();
+    let mut again = reg_req("w-keep", &first.agent_token);
+    again.address = String::new();
+    crate::grpc::register(&state, again).await.unwrap();
+    let address: String = sqlx::query_scalar("SELECT address FROM servers WHERE name = 'w-keep'")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(address, "10.0.0.40");
+}
+
+#[tokio::test]
+async fn agent_token_file_is_owner_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state").join("agent.token");
+    crate::agent::save_agent_token(&path, "one").await.unwrap();
+    crate::agent::save_agent_token(&path, "two").await.unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 }

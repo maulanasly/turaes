@@ -396,7 +396,13 @@ pub async fn report(state: &AppState, req: ReportRequest) -> Result<ReportRespon
     Ok(ReportResponse { ok: true })
 }
 
-/// Validate the join token and issue (or rebind) an agent token.
+/// Validate the join token and issue (or rotate) an agent token.
+///
+/// The join token is shared by every node, so it must not be enough to take
+/// over a name that already has an agent: a bound server only re-registers
+/// when the caller presents its current agent token. Unbound rows (created by
+/// an operator and not yet joined, or reset by a re-bootstrap) accept the
+/// first agent that joins.
 pub async fn register(state: &AppState, req: RegisterRequest) -> Result<RegisterResponse, Status> {
     let expected = &state.cfg.agent.join_token;
     if expected.is_empty() {
@@ -410,51 +416,94 @@ pub async fn register(state: &AppState, req: RegisterRequest) -> Result<Register
     if req.name.trim().is_empty() {
         return Err(Status::invalid_argument("name is required"));
     }
+    // The address is served to edges as a route backend and used for SSH, so
+    // an agent may not write arbitrary text into it.
+    if !req.address.is_empty() {
+        crate::bootstrap::validate_host("address", &req.address)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+    }
 
     let token = random_token(32);
     let hash = token_hash(&token);
     let enc = state.secrets.seal(&token).map_err(internal)?;
 
-    let existing: Option<Server> =
-        sqlx::query_as::<_, Server>("SELECT * FROM servers WHERE name = ?")
+    let existing: Option<(String, bool, Option<String>)> =
+        sqlx::query_as("SELECT id, is_local, agent_token_hash FROM servers WHERE name = ?")
             .bind(&req.name)
             .fetch_optional(&state.pool)
             .await
             .map_err(internal)?;
 
-    let id = if let Some(server) = existing {
-        if server.is_local {
+    let id = if let Some((server_id, is_local, bound_hash)) = existing {
+        if is_local {
             return Err(Status::invalid_argument(
                 "cannot register an agent as the local server",
             ));
         }
+        let rotating = match bound_hash.as_deref() {
+            None | Some("") => false,
+            Some(bound) => {
+                let owns = !req.agent_token.is_empty()
+                    && secrets_equal(&token_hash(&req.agent_token), bound);
+                if !owns {
+                    let _ = crate::audit::record(
+                        state,
+                        None,
+                        None,
+                        None,
+                        "agent.rebind_refused",
+                        Some("server"),
+                        Some(&server_id),
+                        Some(
+                            &serde_json::json!({"name": req.name, "address": req.address})
+                                .to_string(),
+                        ),
+                    )
+                    .await;
+                    tracing::warn!(server = %req.name, "refused agent registration for an already-bound server");
+                    return Err(Status::already_exists(format!(
+                        "server '{}' already has a registered agent; re-bootstrap it \
+                         (turaes server bootstrap) or run `turaes server reset-agent {}` \
+                         to allow a new agent to join",
+                        req.name, req.name
+                    )));
+                }
+                true
+            }
+        };
+        // An agent that omits its address keeps the one already on record.
         sqlx::query(
-            "UPDATE servers SET address = ?, status = 'online', last_seen_at = datetime('now'), \
-             agent_version = ?, agent_token_hash = ?, agent_token_enc = ? WHERE id = ?",
+            "UPDATE servers SET address = COALESCE(NULLIF(?, ''), address), status = 'online', \
+             last_seen_at = datetime('now'), agent_version = ?, agent_token_hash = ?, \
+             agent_token_enc = ? WHERE id = ?",
         )
         .bind(&req.address)
         .bind(&req.version)
         .bind(&hash)
         .bind(&enc)
-        .bind(&server.id)
+        .bind(&server_id)
         .execute(&state.pool)
         .await
         .map_err(internal)?;
-        // Rebinding invalidates the previous agent token: audit it loudly so
-        // a takeover (leaked join token re-registering a live node) is visible.
         let _ = crate::audit::record(
             state,
             None,
             None,
             None,
-            "agent.rebind",
+            if rotating {
+                "agent.rotate"
+            } else {
+                "agent.bind"
+            },
             Some("server"),
-            Some(&server.id),
+            Some(&server_id),
             Some(&serde_json::json!({"name": req.name, "address": req.address}).to_string()),
         )
         .await;
-        server.id
+        server_id
     } else {
+        crate::bootstrap::validate_server_name(&req.name)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let id = uuid::Uuid::new_v4().to_string();
         sqlx::query(
             "INSERT INTO servers \
@@ -479,6 +528,23 @@ pub async fn register(state: &AppState, req: RegisterRequest) -> Result<Register
         server_id: id,
         agent_token: token,
     })
+}
+
+/// Drop a server's agent binding so the next `Register` for its name is
+/// accepted. Used when an operator re-provisions a node.
+pub async fn reset_agent_binding(
+    pool: &sqlx::SqlitePool,
+    server_id: &str,
+) -> turaes_core::Result<bool> {
+    let affected = sqlx::query(
+        "UPDATE servers SET agent_token_hash = NULL, agent_token_enc = NULL \
+         WHERE id = ? AND is_local = 0",
+    )
+    .bind(server_id)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(affected > 0)
 }
 
 /// Authenticate a heartbeat by hashed token and refresh last-seen.

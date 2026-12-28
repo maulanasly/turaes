@@ -205,6 +205,12 @@ pub enum ServerCommand {
         /// Server id or name.
         id: String,
     },
+    /// Unbind the server's agent so a new agent may register under its name
+    /// (e.g. after reinstalling a node by hand).
+    ResetAgent {
+        /// Server id or name.
+        id: String,
+    },
 }
 
 /// Local (non-HTTP) application management.
