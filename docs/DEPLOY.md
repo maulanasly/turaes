@@ -193,6 +193,27 @@ account (`service user '<name>' already exists and is not managed by
 turaes`). To adopt an account you created by hand, set its comment:
 `sudo usermod -c "turaes app <app>" <user>`.
 
+### Fleet channel (gRPC, multi-node)
+
+```bash
+TURAES_GRPC_ENABLED=true
+TURAES_GRPC_PORT=9443
+TURAES_AGENT_JOIN_TOKEN=$(openssl rand -hex 32)   # agents: Register
+TURAES_EDGE_TOKEN=$(openssl rand -hex 32)         # edges: EdgeRoutes/EdgeCerts
+```
+
+The two secrets are deliberately separate. Every worker holds the join token,
+and the edge RPCs return every TLS private key, so the join token is never
+accepted for them. An empty `TURAES_EDGE_TOKEN`, or one equal to the join
+token, disables the edge RPCs. Set the same `TURAES_EDGE_TOKEN` in the edge's
+`/etc/turaes/edge.env`.
+
+The join token only admits *new* nodes. A server name that already has an
+agent re-registers only with that agent's current token, which the agent keeps
+in `{TURAES_STATE_DIR}/agent.token`. `turaes server bootstrap` resets the
+binding for you; after reinstalling a node by hand run
+`turaes server reset-agent <name>` first.
+
 ## 4. TLS with certbot
 
 turaes does **not** do ACME itself; it loads certs issued by certbot into the

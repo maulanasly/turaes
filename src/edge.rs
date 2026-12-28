@@ -20,7 +20,7 @@ use crate::grpc::pb;
 pub struct EdgeArgs {
     /// Control-plane gRPC endpoint, e.g. `http://10.0.0.2:9443`.
     pub control: String,
-    /// Shared control token (same secret as the agent join token).
+    /// Edge token (`TURAES_EDGE_TOKEN`), distinct from the agent join token.
     pub token: String,
     /// Route/cert refresh interval, seconds.
     pub interval: u64,

@@ -85,6 +85,9 @@ port = 9443
 [agent]
 # Shared join token an agent presents to Register. Set via env in production.
 join_token = ""
+# Separate secret for edges (EdgeRoutes/EdgeCerts hand out TLS private keys).
+# Empty disables the edge RPCs. Set via TURAES_EDGE_TOKEN in production.
+edge_token = ""
 
 [runtime]
 # "systemd" (default on Linux) or "proc" (embedded supervisor; no root needed).

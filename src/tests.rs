@@ -74,6 +74,7 @@ port = 0
 
 [agent]
 join_token = "test-join"
+edge_token = "test-edge"
 "#,
         base = base.display()
     );
@@ -787,19 +788,22 @@ async fn edge_routes_lists_apps_and_rejects_bad_token() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
 
-    assert!(crate::grpc::edge_routes(
-        &state,
-        EdgeRoutesRequest {
-            token: "bad".into()
-        }
-    )
-    .await
-    .is_err());
+    for token in ["bad", "test-join", ""] {
+        let err = crate::grpc::edge_routes(
+            &state,
+            EdgeRoutesRequest {
+                token: token.into(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated, "{token}");
+    }
 
     let resp = crate::grpc::edge_routes(
         &state,
         EdgeRoutesRequest {
-            token: "test-join".into(),
+            token: "test-edge".into(),
         },
     )
     .await
@@ -839,19 +843,23 @@ async fn edge_certs_serves_cert_material() {
     std::fs::write(cert_dir.join("fullchain.pem"), b"FULLCHAIN").unwrap();
     std::fs::write(cert_dir.join("privkey.pem"), b"PRIVKEY").unwrap();
 
-    assert!(crate::grpc::edge_certs(
-        &state,
-        EdgeCertsRequest {
-            token: "bad".into()
-        }
-    )
-    .await
-    .is_err());
+    // The agent join token must never unlock private keys.
+    for token in ["bad", "test-join"] {
+        let err = crate::grpc::edge_certs(
+            &state,
+            EdgeCertsRequest {
+                token: token.into(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated, "{token}");
+    }
 
     let resp = crate::grpc::edge_certs(
         &state,
         EdgeCertsRequest {
-            token: "test-join".into(),
+            token: "test-edge".into(),
         },
     )
     .await
@@ -7798,4 +7806,51 @@ async fn agent_token_file_is_owner_only() {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
     }
+}
+
+#[tokio::test]
+async fn edge_rpcs_disabled_without_edge_token() {
+    use crate::grpc::pb::{EdgeCertsRequest, EdgeRoutesRequest};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = test_state(dir.path()).await;
+    let mut cfg = (*state.cfg).clone();
+    cfg.agent.edge_token = String::new();
+    state.cfg = Arc::new(cfg);
+
+    for token in ["", "test-join"] {
+        let err = crate::grpc::edge_routes(
+            &state,
+            EdgeRoutesRequest {
+                token: token.into(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert!(err.message().contains("TURAES_EDGE_TOKEN"));
+        let err = crate::grpc::edge_certs(
+            &state,
+            EdgeCertsRequest {
+                token: token.into(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    // An edge token equal to the join token is treated as unset.
+    let mut cfg = (*state.cfg).clone();
+    cfg.agent.edge_token = cfg.agent.join_token.clone();
+    state.cfg = Arc::new(cfg);
+    let err = crate::grpc::edge_certs(
+        &state,
+        EdgeCertsRequest {
+            token: "test-join".into(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
 }

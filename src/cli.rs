@@ -130,8 +130,9 @@ pub enum Command {
         /// Control-plane gRPC endpoint, e.g. http://10.0.0.2:9443.
         #[arg(long, env = "TURAES_CONTROL_URL")]
         control: String,
-        /// Shared control token.
-        #[arg(long, env = "TURAES_AGENT_TOKEN")]
+        /// Edge token (must match TURAES_EDGE_TOKEN on the control plane; the
+        /// agent join token is not accepted).
+        #[arg(long, env = "TURAES_EDGE_TOKEN")]
         token: String,
         /// Route refresh interval in seconds.
         #[arg(long, default_value_t = 10)]

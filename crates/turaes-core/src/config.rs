@@ -94,6 +94,11 @@ pub struct AgentConfig {
     /// Shared secret an agent presents to `Register`.
     #[serde(default)]
     pub join_token: String,
+    /// Secret an edge presents to `EdgeRoutes`/`EdgeCerts`. Separate from the
+    /// join token because edges receive every TLS private key; a worker node
+    /// must not be able to fetch them. Empty disables the edge RPCs.
+    #[serde(default)]
+    pub edge_token: String,
 }
 
 /// HTTP listener for the dashboard and API.
@@ -501,6 +506,7 @@ fn apply_env(cfg: &mut Config) -> Result<()> {
     env_str("TURAES_GRPC_HOST", &mut cfg.grpc.host);
     env_parse("TURAES_GRPC_PORT", &mut cfg.grpc.port);
     env_str("TURAES_AGENT_JOIN_TOKEN", &mut cfg.agent.join_token);
+    env_str("TURAES_EDGE_TOKEN", &mut cfg.agent.edge_token);
 
     Ok(())
 }

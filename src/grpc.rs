@@ -107,16 +107,34 @@ impl Control for ControlService {
     }
 }
 
+/// Edge RPCs return every TLS private key, so they take their own secret:
+/// the join token is held by every worker node and must not unlock them.
+fn authenticate_edge(state: &AppState, token: &str) -> Result<(), Status> {
+    let expected = &state.cfg.agent.edge_token;
+    if expected.is_empty() {
+        return Err(Status::permission_denied(
+            "edge RPCs are disabled: set TURAES_EDGE_TOKEN on the control plane and the edge",
+        ));
+    }
+    // Reusing the join token would hand every worker the TLS keys again.
+    if secrets_equal(expected, &state.cfg.agent.join_token) {
+        return Err(Status::permission_denied(
+            "edge RPCs are disabled: TURAES_EDGE_TOKEN must differ from the agent join token",
+        ));
+    }
+    if !secrets_equal(token, expected) {
+        return Err(Status::unauthenticated("invalid edge token"));
+    }
+    Ok(())
+}
+
 /// Return certificate material (PEM) for app + dashboard hosts the control
 /// plane has on disk (certbot layout), for an edge to install locally.
 pub async fn edge_certs(
     state: &AppState,
     req: EdgeCertsRequest,
 ) -> Result<EdgeCertsResponse, Status> {
-    let expected = &state.cfg.agent.join_token;
-    if expected.is_empty() || !secrets_equal(&req.token, expected) {
-        return Err(Status::unauthenticated("invalid edge token"));
-    }
+    authenticate_edge(state, &req.token)?;
 
     let mut hosts: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT domain FROM applications WHERE domain IS NOT NULL AND domain != ''",
@@ -157,10 +175,7 @@ pub async fn edge_routes(
 ) -> Result<EdgeRoutesResponse, Status> {
     use sqlx::Row;
 
-    let expected = &state.cfg.agent.join_token;
-    if expected.is_empty() || !secrets_equal(&req.token, expected) {
-        return Err(Status::unauthenticated("invalid edge token"));
-    }
+    authenticate_edge(state, &req.token)?;
 
     // One EdgeRoute per (host, backend): app domains + aliases over placements.
     let mut routes = Vec::new();

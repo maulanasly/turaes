@@ -628,6 +628,16 @@ async fn doctor(cfg: &Config, json: bool) -> turaes_core::Result<()> {
             "set"
         }
     );
+    println!(
+        "  agent.edge_token  {}",
+        if cfg.agent.edge_token.is_empty() {
+            "(unset, edge RPCs disabled)"
+        } else if cfg.agent.edge_token == cfg.agent.join_token {
+            "WARNING same as join_token (workers can fetch TLS keys)"
+        } else {
+            "set"
+        }
+    );
     println!("  proxy.pingora     {}", turaes_proxy::pingora_enabled());
     println!("  secure_cookies    {}", cfg.secure_cookies());
 
