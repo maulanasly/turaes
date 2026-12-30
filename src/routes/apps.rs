@@ -404,30 +404,80 @@ pub fn spec_for(cfg: &Config, app: &Application) -> AppSpec {
     spec_for_slot(cfg, app, None, app.port as u16)
 }
 
-/// The spec for the currently-active slot (for lifecycle: stop/start/restart).
-pub fn active_spec(cfg: &Config, app: &Application) -> AppSpec {
+/// The slot `active_port` points at, if it names one of the app's own slots.
+pub fn active_slot(cfg: &Config, app: &Application) -> Option<Slot> {
     let offset = cfg.runtime.slot_offset as i64;
     match app.active_port {
-        Some(ap) if ap == app.port + offset => spec_for_slot(cfg, app, Some(Slot::B), ap as u16),
-        Some(ap) if ap == app.port => spec_for_slot(cfg, app, Some(Slot::A), ap as u16),
-        // Stale or absent: never fabricate a slot identity from a foreign
-        // port. Placement changes reset active_port, so this only meets
-        // legacy rows — act on the unslotted unit instead of the wrong slot.
-        _ => spec_for(cfg, app),
+        Some(ap) if ap == app.port + offset => Some(Slot::B),
+        Some(ap) if ap == app.port => Some(Slot::A),
+        _ => None,
     }
 }
 
-/// Drop a deleted local app's installed binary. Both slots share it, so this
-/// runs once on delete, never per-slot removal. Leaving it behind would make
-/// the create-time install-path guard treat the name as foreign forever.
+/// The spec for the currently-active slot (for lifecycle: stop/start/restart).
+pub fn active_spec(cfg: &Config, app: &Application) -> AppSpec {
+    let offset = cfg.runtime.slot_offset as i64;
+    let spec = match active_slot(cfg, app) {
+        Some(Slot::B) => spec_for_slot(cfg, app, Some(Slot::B), (app.port + offset) as u16),
+        Some(Slot::A) => spec_for_slot(cfg, app, Some(Slot::A), app.port as u16),
+        // Stale or absent: never fabricate a slot identity from a foreign
+        // port. Placement changes reset active_port, so this only meets
+        // legacy rows — act on the unslotted unit instead of the wrong slot.
+        None => spec_for(cfg, app),
+    };
+    with_legacy_install_fallback(cfg, spec)
+}
+
+/// A slot last deployed before slots had their own binaries still runs the
+/// shared legacy file. systemd units keep that path in `ExecStart`, but the
+/// proc runtime execs `installed_path` on every start, so point it at the
+/// legacy file until the slot's next deploy installs its own.
+fn with_legacy_install_fallback(cfg: &Config, mut spec: AppSpec) -> AppSpec {
+    if spec.slot.is_some() && !std::path::Path::new(&spec.installed_path).exists() {
+        let legacy = installed_path_for(cfg, &spec.name, None);
+        if std::path::Path::new(&legacy).exists() {
+            spec.installed_path = legacy;
+        }
+    }
+    spec
+}
+
+/// Install path for one slot of an app, or the legacy shared path (`None`).
+///
+/// Each slot owns its file: if both shared one, deploying slot B would swap
+/// the code under slot A, and A's next restart (crash, operator, rollback)
+/// would come back on the new, possibly bad, build. The separator is a dot
+/// because app names cannot contain one: `foo-a` would be the legacy path of an
+/// app named `foo-a`, and deploying or deleting `foo` would clobber it.
+pub fn installed_path_for(cfg: &Config, name: &str, slot: Option<Slot>) -> String {
+    match slot {
+        Some(s) => format!("{}/{}.{}", cfg.runtime.bin_dir, name, s.as_str()),
+        None => format!("{}/{}", cfg.runtime.bin_dir, name),
+    }
+}
+
+/// Every path an app may have installed to: both slots plus the legacy
+/// unslotted path (pre-slot installs and units not yet redeployed).
+pub fn installed_paths(cfg: &Config, name: &str) -> [String; 3] {
+    [
+        installed_path_for(cfg, name, Some(Slot::A)),
+        installed_path_for(cfg, name, Some(Slot::B)),
+        installed_path_for(cfg, name, None),
+    ]
+}
+
+/// Drop a deleted local app's installed binaries (both slots and the legacy
+/// path). Leaving one behind would make the create-time install-path guard
+/// treat the name as foreign forever.
 pub async fn remove_installed_binary(cfg: &Config, app: &Application) {
     if app.server_id != "local" {
         return;
     }
-    let spec = spec_for(cfg, app);
-    // Never delete the operator's source binary if it was pointed at bin_dir.
-    if spec.installed_path != spec.binary_path {
-        let _ = tokio::fs::remove_file(&spec.installed_path).await;
+    for path in installed_paths(cfg, &app.name) {
+        // Never delete the operator's source binary if it was pointed at bin_dir.
+        if path != app.binary_path {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
     }
 }
 
@@ -441,7 +491,7 @@ pub fn spec_for_slot(cfg: &Config, app: &Application, slot: Option<Slot>, port: 
         name: app.name.clone(),
         slot,
         binary_path: app.binary_path.clone(),
-        installed_path: format!("{}/{}", cfg.runtime.bin_dir, app.name),
+        installed_path: installed_path_for(cfg, &app.name, slot),
         args: app.args.clone(),
         port,
         state_dir: format!("{}/{}", cfg.runtime.state_dir, app.name),
@@ -1074,6 +1124,9 @@ pub async fn delete(
         Some(&serde_json::json!({"name": app.name}).to_string()),
     )
     .await?;
+    // Never tear units down under an in-flight deploy, which would then
+    // reinstall a slot for a deleted app.
+    let _deploy_guard = state.deploy_lock(&app.id).await;
     let runtime = runtime_for(&state.cfg, &app.runtime);
     let offset = state.cfg.runtime.slot_offset as i64;
     let _ = runtime.remove(&spec_for(&state.cfg, &app)).await;
@@ -1287,6 +1340,17 @@ pub async fn deploy_app_hash(
     ))
 }
 
+/// Re-read an app row by id. Deploy paths call this under the per-app deploy
+/// lock: a row read before the lock predates any deploy that held it, and its
+/// stale `active_port` would pick the live slot as the "inactive" one.
+async fn reload_app(state: &AppState, app_id: &str) -> Result<Application> {
+    sqlx::query_as::<_, Application>("SELECT * FROM applications WHERE id = ?")
+        .bind(app_id)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| Error::NotFound("application not found".into()))
+}
+
 /// Pick the inactive blue/green slot for the next deploy.
 /// Returns (target slot, target port, previous spec, previous is legacy).
 async fn pick_inactive_slot(
@@ -1417,18 +1481,49 @@ async fn cutover(
     // cancelling it) must never strand both slots running.
     if let Some(prev) = previous {
         let runtime = runtime_for(&state.cfg, &app.runtime);
-        let drain_secs = state.cfg.runtime.drain_secs;
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(drain_secs)).await;
-            if prev_legacy {
-                // Legacy unslotted unit is superseded by the slots.
-                let _ = runtime.remove(&prev).await;
-            } else {
-                let _ = runtime.stop(&prev).await;
-            }
-        });
+        tokio::spawn(drain_previous(
+            state.clone(),
+            app.id.clone(),
+            runtime,
+            prev,
+            prev_legacy,
+        ));
     }
     Ok(())
+}
+
+/// Stop the slot a deploy replaced, once `drain_secs` have passed.
+///
+/// The sleep runs outside the deploy lock so a deploy queued behind it is
+/// never held up by the window. The stop runs inside it, after re-reading the
+/// app: a later deploy may have cut traffic back over to this very slot, and
+/// stopping it then would take the live slot down.
+async fn drain_previous(
+    state: AppState,
+    app_id: String,
+    runtime: Arc<dyn Runtime>,
+    prev: AppSpec,
+    prev_legacy: bool,
+) {
+    tokio::time::sleep(std::time::Duration::from_secs(state.cfg.runtime.drain_secs)).await;
+    let _guard = state.deploy_lock(&app_id).await;
+    let Ok(current) = reload_app(&state, &app_id).await else {
+        // Deleted meanwhile; delete already removed every unit.
+        return;
+    };
+    if prev_legacy {
+        // The unslotted unit is superseded by the slots and never becomes
+        // active again (deploys only start slotted units).
+        let _ = runtime.remove(&prev).await;
+    } else if active_slot(&state.cfg, &current) == prev.slot {
+        tracing::info!(
+            app = %current.name,
+            instance = %prev.instance(),
+            "drain skipped: a later deploy made this slot active again"
+        );
+    } else {
+        let _ = runtime.stop(&prev).await;
+    }
 }
 
 /// Deploy a `static` app: sync the publish dir into the inactive slot's public
@@ -1436,6 +1531,7 @@ async fn cutover(
 pub async fn deploy_static(state: &AppState, app: &Application) -> Result<(String, DeployOutcome)> {
     // Same per-app serialization as binary deploys (see deploy_artifact).
     let _guard = state.deploy_lock(&app.id).await;
+    let app = &reload_app(state, &app.id).await?;
     let publish_dir = app
         .publish_dir
         .as_deref()
@@ -1505,6 +1601,10 @@ pub async fn rollback_static(
     state: &AppState,
     app: &Application,
 ) -> Result<(String, DeployOutcome)> {
+    // Picks the slot to cut back to from active_port: serialize with deploys
+    // and drains, and read it fresh.
+    let _guard = state.deploy_lock(&app.id).await;
+    let app = &reload_app(state, &app.id).await?;
     let offset = state.cfg.runtime.slot_offset as i64;
     let other = match app.active_port {
         Some(ap) if ap == app.port + offset => (Slot::A, app.port),
@@ -1587,9 +1687,10 @@ async fn deploy_artifact(
     artifact: Artifact,
 ) -> Result<(String, DeployOutcome)> {
     // Serialize with concurrent deploys of the same app: without this, two
-    // deploys can pick the same inactive slot and the second drain can stop
-    // the just-cut-over slot.
+    // deploys can pick the same inactive slot and restart the live one.
+    // The caller's row predates the lock, so the slot pick reads it again.
     let _guard = state.deploy_lock(&app.id).await;
+    let app = &reload_app(state, &app.id).await?;
     let env = load_env(state, &app.id).await?;
 
     // Target the inactive slot; remember the previous slot to drain on success.
@@ -2005,6 +2106,11 @@ pub async fn update(
     let org_id = authz::authorize_org(&state, &user, &org, Role::Admin).await?;
     // Same quota race as create: hold across check and UPDATE.
     let _org_guard = state.org_create_lock(&org_id).await;
+    fetch_org_app(&state.pool, &org_id, &id).await?;
+    // A placement change resets active_port and stops slots; interleaved
+    // with a deploy's cutover, that would leave active_port naming the old
+    // placement. Lock only after the org check so unknown ids add no locks.
+    let _deploy_guard = state.deploy_lock(&id).await;
     let app = fetch_org_app(&state.pool, &org_id, &id).await?;
     // Only the values this request sets: an unrelated edit must not be
     // blocked by a stored row (the renderer refuses those at deploy).
@@ -2455,6 +2561,62 @@ mod tests {
         assert_eq!(
             active_spec(&cfg, &spec_app(9000, None)).instance(),
             "phantom"
+        );
+    }
+
+    #[test]
+    fn each_slot_installs_its_own_binary() {
+        let mut cfg = Config::from_toml(include_str!("../../config/default.toml")).unwrap();
+        cfg.runtime.bin_dir = "/opt/bin".into();
+        let app = spec_app(8000, None);
+        let a = super::spec_for_slot(&cfg, &app, Some(turaes_runtime::Slot::A), 8000);
+        let b = super::spec_for_slot(&cfg, &app, Some(turaes_runtime::Slot::B), 18000);
+        assert_eq!(a.installed_path, "/opt/bin/phantom.a");
+        assert_eq!(b.installed_path, "/opt/bin/phantom.b");
+        // Unslotted specs (legacy units, remote agents) keep the old path.
+        assert_eq!(
+            super::spec_for(&cfg, &app).installed_path,
+            "/opt/bin/phantom"
+        );
+    }
+
+    #[test]
+    fn active_spec_falls_back_to_the_legacy_binary_until_redeployed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::from_toml(include_str!("../../config/default.toml")).unwrap();
+        cfg.runtime.bin_dir = dir.path().to_string_lossy().into_owned();
+        let app = spec_app(8000, Some(8000));
+        let legacy = dir.path().join("phantom");
+        let own = dir.path().join("phantom.a");
+
+        // Nothing installed: the slot's own path, never a phantom fallback.
+        assert_eq!(
+            active_spec(&cfg, &app).installed_path,
+            own.to_string_lossy()
+        );
+        std::fs::write(&legacy, "old").unwrap();
+        assert_eq!(
+            active_spec(&cfg, &app).installed_path,
+            legacy.to_string_lossy()
+        );
+        std::fs::write(&own, "new").unwrap();
+        assert_eq!(
+            active_spec(&cfg, &app).installed_path,
+            own.to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn slot_overlap_runs_both_ways() {
+        use crate::routes::app_validation::slot_overlapping_names;
+        assert_eq!(slot_overlapping_names("foo"), vec!["foo-a", "foo-b"]);
+        assert_eq!(
+            slot_overlapping_names("foo-a"),
+            vec!["foo-a-a", "foo-a-b", "foo"]
+        );
+        assert_eq!(
+            slot_overlapping_names("foo-b"),
+            vec!["foo-b-a", "foo-b-b", "foo"]
         );
     }
 

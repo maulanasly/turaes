@@ -285,16 +285,51 @@ pub(crate) async fn ensure_install_path_free(
         // The UNIQUE name constraint reports this clash with a clearer message.
         return Ok(());
     }
-    let path = std::path::Path::new(&state.cfg.runtime.bin_dir).join(name);
-    // symlink_metadata: a dangling symlink still occupies the path.
-    if std::fs::symlink_metadata(&path).is_ok() {
-        return Err(Error::FieldConflict {
-            field: "name".into(),
-            detail: format!(
-                "'{}' already exists and is not managed by turaes; choose another name",
-                path.display()
-            ),
-        });
+    for path in apps::installed_paths(&state.cfg, name) {
+        // symlink_metadata: a dangling symlink still occupies the path.
+        if std::fs::symlink_metadata(&path).is_ok() {
+            return Err(Error::FieldConflict {
+                field: "name".into(),
+                detail: format!(
+                    "'{path}' already exists and is not managed by turaes; choose another name"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Names whose slot instances overlap `name`'s. Slot A of `foo` is
+/// `foo-a` (unit and env file), which is exactly the unslotted
+/// identity of an app named `foo-a`; the overlap runs both ways.
+pub(crate) fn slot_overlapping_names(name: &str) -> Vec<String> {
+    let mut names = vec![format!("{name}-a"), format!("{name}-b")];
+    if let Some(stem) = name.strip_suffix("-a").or_else(|| name.strip_suffix("-b")) {
+        if !stem.is_empty() {
+            names.push(stem.to_string());
+        }
+    }
+    names
+}
+
+/// Refuse a name that would share unit and env file paths with another
+/// app's blue/green slot (409). Applies to every placement: an app can move
+/// between servers later, and the names are global.
+pub(crate) async fn ensure_no_slot_overlap(state: &AppState, name: &str) -> Result<()> {
+    for other in slot_overlapping_names(name) {
+        let taken: Option<String> =
+            sqlx::query_scalar("SELECT id FROM applications WHERE name = ? LIMIT 1")
+                .bind(&other)
+                .fetch_optional(&state.pool)
+                .await?;
+        if taken.is_some() {
+            return Err(Error::FieldConflict {
+                field: "name".into(),
+                detail: format!(
+                    "'{name}' would share blue/green slot names with the app '{other}'; choose another name"
+                ),
+            });
+        }
     }
     Ok(())
 }
@@ -303,7 +338,9 @@ pub(crate) async fn ensure_install_path_free(
 /// preflight, manifest apply, CLI `app add`) runs it before inserting:
 ///
 /// - reserved name: 422, for everyone;
-/// - unmanaged file at `{bin_dir}/{name}`: 409, for everyone;
+/// - name overlapping another app's slot names (`foo` vs `foo-a`): 409;
+/// - unmanaged file at `{bin_dir}/{name}` or `{bin_dir}/{name}.{a,b}`: 409,
+///   for everyone;
 /// - existing `{state_dir}/{name}`: 403 for non-operators
 ///   ([`crate::exec_policy::require_state_dir_unclaimed`]).
 ///
@@ -317,6 +354,7 @@ pub(crate) async fn ensure_name_installable(
     operator: bool,
 ) -> Result<()> {
     ensure_name_not_reserved(name)?;
+    ensure_no_slot_overlap(state, name).await?;
     ensure_install_path_free(state, name, server_id).await?;
     crate::exec_policy::require_state_dir_unclaimed(&state.cfg.runtime, operator, name)
 }

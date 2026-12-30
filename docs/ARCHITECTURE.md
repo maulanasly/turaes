@@ -149,7 +149,7 @@ Group={app}
 WorkingDirectory=/var/lib/{app}
 EnvironmentFile=/etc/{app}.env
 Environment=PORT={port}
-ExecStart=/var/lib/turaes/bin/{app} {args}
+ExecStart=/var/lib/turaes/bin/{app}.{slot} {args}
 Restart=always
 RestartSec=5
 NoNewPrivileges=true
@@ -162,15 +162,20 @@ TasksMax=512
 ```
 
 Installed binaries live in `runtime.bin_dir` (default `/var/lib/turaes/bin`),
-deliberately off `PATH`, and every system tool turaes runs as root is invoked
+one per blue/green slot (`{app}.a`, `{app}.b`) so deploying one slot never
+changes the code the other slot restarts into. `{bin_dir}/{app}` is the legacy
+shared path: unslotted specs (remote agents) still use it, and a slot last
+deployed before the split keeps running it until its next deploy. The
+directory is deliberately off `PATH`, and every system tool turaes runs as root is invoked
 by absolute path (`turaes_runtime::tools`). The service account is created
 with `--home-dir {state_dir}/{app}` and the GECOS marker `turaes app {app}`;
 an existing account is reused only when it carries that marker (or the
 legacy empty-GECOS + matching-home shape), never uid 0, so an app named
 `root` or `postgres` cannot inherit that identity. Every create path runs one
-name check (`ensure_name_installable`): a short reserved list (422), an
-occupied, unmanaged `{bin_dir}/{name}` (409), and, for non-operators, an
-existing `{state_dir}/{name}` (403).
+name check (`ensure_name_installable`): a short reserved list (422), a name
+that overlaps another app's slot instances (`foo` vs `foo-a`/`foo-b`, 409), an
+occupied, unmanaged `{bin_dir}/{name}` or `{bin_dir}/{name}.{a,b}` (409), and,
+for non-operators, an existing `{state_dir}/{name}` (403).
 
 Per-org quotas (`org_quotas`: apps, summed memory/CPU limits, hostnames) are
 enforced at the API on create/update/domain-claim; limits render into the unit

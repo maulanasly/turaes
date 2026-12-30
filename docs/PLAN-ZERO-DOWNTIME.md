@@ -52,7 +52,12 @@ env `PORT`, state dir, pid/log.
 
 **4.3 Flow.** deploy → start **inactive** slot → health-gate on its port →
 publish routes (`ArcSwap`) → after `drain_secs` stop the old slot (kept for
-rollback). On failure keep the blue slot, mark failed.
+rollback). On failure keep the blue slot, mark failed. Deploys, static
+rollback, app update and delete take the per-app deploy lock and re-read the
+app row inside it. The drain sleeps outside the lock, then takes it and stops
+the old slot only if it is still inactive, so a later deploy that cut back to
+that slot keeps serving. Each slot installs its own binary
+(`{bin_dir}/{name}.{a,b}`), so the retained slot restarts into its own build.
 
 **4.4 Rollback.** Flip `active_port` back, or reinstall the previous artifact and
 cut over.
