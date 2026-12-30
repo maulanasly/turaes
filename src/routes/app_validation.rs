@@ -300,7 +300,7 @@ pub(crate) async fn ensure_install_path_free(
 }
 
 /// Names whose slot instances overlap `name`'s. Slot A of `foo` is
-/// `foo-a` (unit, env file and binary), which is exactly the unslotted
+/// `foo-a` (unit and env file), which is exactly the unslotted
 /// identity of an app named `foo-a`; the overlap runs both ways.
 pub(crate) fn slot_overlapping_names(name: &str) -> Vec<String> {
     let mut names = vec![format!("{name}-a"), format!("{name}-b")];
@@ -312,7 +312,7 @@ pub(crate) fn slot_overlapping_names(name: &str) -> Vec<String> {
     names
 }
 
-/// Refuse a name that would share unit, env and binary paths with another
+/// Refuse a name that would share unit and env file paths with another
 /// app's blue/green slot (409). Applies to every placement: an app can move
 /// between servers later, and the names are global.
 pub(crate) async fn ensure_no_slot_overlap(state: &AppState, name: &str) -> Result<()> {
@@ -339,7 +339,7 @@ pub(crate) async fn ensure_no_slot_overlap(state: &AppState, name: &str) -> Resu
 ///
 /// - reserved name: 422, for everyone;
 /// - name overlapping another app's slot names (`foo` vs `foo-a`): 409;
-/// - unmanaged file at `{bin_dir}/{name}` or `{bin_dir}/{name}-{a,b}`: 409,
+/// - unmanaged file at `{bin_dir}/{name}` or `{bin_dir}/{name}.{a,b}`: 409,
 ///   for everyone;
 /// - existing `{state_dir}/{name}`: 403 for non-operators
 ///   ([`crate::exec_policy::require_state_dir_unclaimed`]).

@@ -6883,9 +6883,9 @@ async fn redeploy_and_recreate_reuse_managed_install_path() {
     };
     // Each slot installs its own binary.
     assert_eq!(deploy(id.clone()).await, StatusCode::OK);
-    assert!(dir.path().join("bin/again-a").exists());
+    assert!(dir.path().join("bin/again.a").exists());
     assert_eq!(deploy(id.clone()).await, StatusCode::OK);
-    assert!(dir.path().join("bin/again-b").exists());
+    assert!(dir.path().join("bin/again.b").exists());
 
     // Delete drops the installed binary, so the name is free again.
     let resp = router
@@ -6900,7 +6900,7 @@ async fn redeploy_and_recreate_reuse_managed_install_path() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-    for name in ["again", "again-a", "again-b"] {
+    for name in ["again", "again.a", "again.b"] {
         assert!(!dir.path().join("bin").join(name).exists(), "{name}");
     }
     create_app(&router, "again", &bin, 9304).await;
@@ -7331,8 +7331,8 @@ async fn slot_deploy_keeps_the_previous_slot_build_installed() {
     // Slot A (blue) still holds build1: a restart there brings back the
     // previous build, not the one slot B (green) was just deployed with.
     let bin = dir.path().join("bin");
-    assert_eq!(std::fs::read(bin.join("twobuilds-a")).unwrap(), build1);
-    assert_eq!(std::fs::read(bin.join("twobuilds-b")).unwrap(), build2);
+    assert_eq!(std::fs::read(bin.join("twobuilds.a")).unwrap(), build1);
+    assert_eq!(std::fs::read(bin.join("twobuilds.b")).unwrap(), build2);
     assert!(!bin.join("twobuilds").exists());
 }
 
@@ -7345,7 +7345,7 @@ async fn delete_removes_slot_and_legacy_binaries() {
     // As left by a pre-slot install plus deploys to both slots.
     let bin = dir.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    for name in ["gone", "gone-a", "gone-b"] {
+    for name in ["gone", "gone.a", "gone.b"] {
         std::fs::write(bin.join(name), "x").unwrap();
     }
 
@@ -7361,7 +7361,7 @@ async fn delete_removes_slot_and_legacy_binaries() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-    for name in ["gone", "gone-a", "gone-b"] {
+    for name in ["gone", "gone.a", "gone.b"] {
         assert!(!bin.join(name).exists(), "{name}");
     }
 }
@@ -7394,7 +7394,7 @@ async fn create_refuses_names_that_overlap_slot_instances() {
 
     // A stray file at a slot install path is as foreign as one at the base.
     std::fs::create_dir_all(dir.path().join("bin")).unwrap();
-    std::fs::write(dir.path().join("bin/stray-b"), "x").unwrap();
+    std::fs::write(dir.path().join("bin/stray.b"), "x").unwrap();
     assert_eq!(create("stray", 9477).await.status(), StatusCode::CONFLICT);
 }
 
@@ -7512,4 +7512,39 @@ async fn drain_never_stops_the_slot_a_later_deploy_made_active() {
         turaes_runtime::RunState::Running
     );
     assert_slot_serves(&state, 9481).await;
+}
+
+/// `foo` and `foo-a` can coexist on hosts that predate the overlap guard.
+/// Deleting one must leave the binary the other still runs from.
+#[tokio::test]
+async fn delete_spares_the_binary_of_an_overlapping_legacy_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let router = test_router(dir.path()).await;
+    let id = create_app(&router, "pair", "/bin/true", 9481).await;
+    sqlx::query(
+        "INSERT INTO applications (id, name, binary_path, port) \
+         VALUES ('legacy-pair-a', 'pair-a', '/bin/true', 9482)",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for name in ["pair.a", "pair-a"] {
+        std::fs::write(bin.join(name), "x").unwrap();
+    }
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/orgs/default/apps/{id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.status());
+    assert!(!bin.join("pair.a").exists());
+    assert!(bin.join("pair-a").exists());
 }

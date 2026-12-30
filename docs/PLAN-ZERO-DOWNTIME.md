@@ -57,7 +57,7 @@ rollback, app update and delete take the per-app deploy lock and re-read the
 app row inside it. The drain sleeps outside the lock, then takes it and stops
 the old slot only if it is still inactive, so a later deploy that cut back to
 that slot keeps serving. Each slot installs its own binary
-(`{bin_dir}/{name}-{a,b}`), so the retained slot restarts into its own build.
+(`{bin_dir}/{name}.{a,b}`), so the retained slot restarts into its own build.
 
 **4.4 Rollback.** Flip `active_port` back, or reinstall the previous artifact and
 cut over.

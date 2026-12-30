@@ -446,10 +446,12 @@ fn with_legacy_install_fallback(cfg: &Config, mut spec: AppSpec) -> AppSpec {
 ///
 /// Each slot owns its file: if both shared one, deploying slot B would swap
 /// the code under slot A, and A's next restart (crash, operator, rollback)
-/// would come back on the new, possibly bad, build.
+/// would come back on the new, possibly bad, build. The separator is a dot
+/// because app names cannot contain one: `foo-a` would be the legacy path of an
+/// app named `foo-a`, and deploying or deleting `foo` would clobber it.
 pub fn installed_path_for(cfg: &Config, name: &str, slot: Option<Slot>) -> String {
     match slot {
-        Some(s) => format!("{}/{}-{}", cfg.runtime.bin_dir, name, s.as_str()),
+        Some(s) => format!("{}/{}.{}", cfg.runtime.bin_dir, name, s.as_str()),
         None => format!("{}/{}", cfg.runtime.bin_dir, name),
     }
 }
@@ -2569,8 +2571,8 @@ mod tests {
         let app = spec_app(8000, None);
         let a = super::spec_for_slot(&cfg, &app, Some(turaes_runtime::Slot::A), 8000);
         let b = super::spec_for_slot(&cfg, &app, Some(turaes_runtime::Slot::B), 18000);
-        assert_eq!(a.installed_path, "/opt/bin/phantom-a");
-        assert_eq!(b.installed_path, "/opt/bin/phantom-b");
+        assert_eq!(a.installed_path, "/opt/bin/phantom.a");
+        assert_eq!(b.installed_path, "/opt/bin/phantom.b");
         // Unslotted specs (legacy units, remote agents) keep the old path.
         assert_eq!(
             super::spec_for(&cfg, &app).installed_path,
@@ -2585,7 +2587,7 @@ mod tests {
         cfg.runtime.bin_dir = dir.path().to_string_lossy().into_owned();
         let app = spec_app(8000, Some(8000));
         let legacy = dir.path().join("phantom");
-        let own = dir.path().join("phantom-a");
+        let own = dir.path().join("phantom.a");
 
         // Nothing installed: the slot's own path, never a phantom fallback.
         assert_eq!(
