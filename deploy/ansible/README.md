@@ -118,14 +118,16 @@ Tags let you compose: `--skip-tags first-app`, or run roles individually.
   for `turaes_node_ssh_user` (default `root` — the bootstrap script needs root
   writes and never uses sudo).
 - **edge**: UFW `22/80/443`; `edge.env` + `turaes-edge@a` serve the fleet and
-  pull routes/certs from the control plane with the same join token.
+  pull routes/certs from the control plane with `turaes_edge_token` (the join
+  token is not accepted for edge RPCs).
 
 Run order for a new worker: `make ansible-agent` (prep), then `make ansible-join`
 (register + bootstrap). `join.yml` is idempotent: it skips already-registered
 names and re-bootstraps only nodes not `online`. Edges: `make ansible-edge`.
 
 Note: the control plane must be provisioned **with** `turaes_grpc_enabled`,
-`turaes_agent_join_token` and `turaes_control_address` for join/edge to work.
+`turaes_agent_join_token` and `turaes_control_address` for join/edge to work,
+and `turaes_edge_token` for edges.
 Env seeding is one-shot — an already-live single-host control plane needs those
 vars added to `/etc/turaes/turaes.env` by hand before joining workers.
 

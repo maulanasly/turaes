@@ -259,6 +259,36 @@ pub async fn run_server(state: &AppState, cmd: ServerCommand, json: bool) -> Res
             println!("{output}");
             Ok(())
         }
+        ServerCommand::ResetAgent { id } => {
+            let server =
+                sqlx::query_as::<_, Server>("SELECT * FROM servers WHERE id = ? OR name = ?")
+                    .bind(&id)
+                    .bind(&id)
+                    .fetch_optional(&state.pool)
+                    .await?
+                    .ok_or_else(|| Error::NotFound(format!("server '{id}'")))?;
+            if !crate::grpc::reset_agent_binding(&state.pool, &server.id).await? {
+                return Err(Error::BadRequest(
+                    "the local server has no agent binding".into(),
+                ));
+            }
+            crate::audit::record(
+                state,
+                None,
+                None,
+                None,
+                "agent.reset",
+                Some("server"),
+                Some(&server.id),
+                None,
+            )
+            .await?;
+            println!(
+                "reset agent binding for {}; the next agent to register as '{}' will be accepted",
+                server.name, server.name
+            );
+            Ok(())
+        }
     }
 }
 
@@ -276,6 +306,13 @@ async fn server_add(
             "server --name and --address are required".into(),
         ));
     }
+    crate::bootstrap::validate_server_input(
+        name,
+        address,
+        ssh_host.as_deref(),
+        ssh_user.as_deref(),
+        ssh_port,
+    )?;
     let ssh_key_enc = match ssh_key_file {
         Some(path) => {
             let key = tokio::fs::read_to_string(&path)

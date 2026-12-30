@@ -88,6 +88,14 @@ pub async fn create(
     if input.name.trim().is_empty() || input.address.trim().is_empty() {
         return Err(Error::BadRequest("name and address are required".into()));
     }
+    // These values later reach ssh/scp argv and a remote shell script.
+    crate::bootstrap::validate_server_input(
+        &input.name,
+        &input.address,
+        input.ssh_host.as_deref(),
+        input.ssh_user.as_deref(),
+        input.ssh_port,
+    )?;
     let id = uuid::Uuid::new_v4().to_string();
     let ssh_key_enc = match input.ssh_key.as_deref() {
         Some(k) if !k.is_empty() => Some(state.secrets.seal(k)?),
@@ -330,11 +338,24 @@ pub async fn run_bootstrap(state: &AppState, id: &str) -> Result<String> {
         key_pem,
         name: server.name.clone(),
         address: server.address.clone(),
-        control_url: format!("http://{}:{}", control, state.cfg.grpc.port),
+        control_url: format!(
+            "{}://{}:{}",
+            if state.cfg.grpc.tls_enabled() {
+                "https"
+            } else {
+                "http"
+            },
+            control,
+            state.cfg.grpc.port
+        ),
         http_url: format!("http://{}:{}", control, state.cfg.server.port),
         token: state.cfg.agent.join_token.clone(),
     };
 
+    plan.validate()?;
+    // Re-provisioning installs a fresh agent with no stored token; unbind so
+    // its Register is accepted (Register otherwise refuses a bound name).
+    crate::grpc::reset_agent_binding(&state.pool, &server.id).await?;
     let output = crate::bootstrap::run(&plan).await?;
     sqlx::query(
         "UPDATE servers SET status = 'online', last_seen_at = datetime('now') WHERE id = ?",

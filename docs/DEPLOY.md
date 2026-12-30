@@ -193,6 +193,50 @@ account (`service user '<name>' already exists and is not managed by
 turaes`). To adopt an account you created by hand, set its comment:
 `sudo usermod -c "turaes app <app>" <user>`.
 
+### Fleet channel (gRPC, multi-node)
+
+```bash
+TURAES_GRPC_ENABLED=true
+TURAES_GRPC_PORT=9443
+TURAES_AGENT_JOIN_TOKEN=$(openssl rand -hex 32)   # agents: Register
+TURAES_EDGE_TOKEN=$(openssl rand -hex 32)         # edges: EdgeRoutes/EdgeCerts
+```
+
+The two secrets are deliberately separate. Every worker holds the join token,
+and the edge RPCs return every TLS private key, so the join token is never
+accepted for them. An empty `TURAES_EDGE_TOKEN`, or one equal to the join
+token, disables the edge RPCs. Set the same `TURAES_EDGE_TOKEN` in the edge's
+`/etc/turaes/edge.env`.
+
+The join token only admits *new* nodes. A server name that already has an
+agent re-registers only with that agent's current token, which the agent keeps
+in `/var/lib/turaes/agent.token` (`TURAES_AGENT_TOKEN_FILE`).
+`turaes server bootstrap` resets the binding for you; after reinstalling a
+node by hand run `turaes server reset-agent <name>` first. An agent whose token
+is rejected exits, and systemd restarts it to register again.
+
+#### Transport security
+
+gRPC binds `0.0.0.0` by default so existing fleets keep working, but it then
+carries the join/edge tokens, decrypted app env and every TLS private key in
+plaintext. Either bind it to the private (VPC) interface only
+(`TURAES_GRPC_HOST=10.0.0.2`, with the security group scoped to the VPC), or
+serve it over TLS:
+
+```bash
+TURAES_GRPC_TLS_CERT=/etc/turaes/grpc/fullchain.pem
+TURAES_GRPC_TLS_KEY=/etc/turaes/grpc/privkey.pem
+```
+
+With TLS on, agents and edges dial `https://<control>:9443`
+(`TURAES_CONTROL_URL`) and `turaes server bootstrap` writes `https://` into
+`agent.env`. A certificate from a public CA works as-is; for a private or
+self-signed CA set `TURAES_CONTROL_CA=/etc/turaes/control-ca.pem` on the
+agent/edge (bootstrap does not distribute the CA yet, so add it to
+`agent.env` after bootstrapping). turaes logs a `SECURITY` warning at startup
+and `turaes doctor` reports `check.grpc.tls` with a warning whenever gRPC is
+plaintext on a non-loopback address.
+
 ## 4. TLS with certbot
 
 turaes does **not** do ACME itself; it loads certs issued by certbot into the

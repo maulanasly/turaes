@@ -79,6 +79,44 @@ pub struct GrpcConfig {
     /// Bind port.
     #[serde(default = "default_grpc_port")]
     pub port: u16,
+    /// PEM certificate chain for serving gRPC over TLS. Set together with
+    /// `tls_key`; both empty means plaintext.
+    #[serde(default)]
+    pub tls_cert: String,
+    /// PEM private key matching `tls_cert`.
+    #[serde(default)]
+    pub tls_key: String,
+}
+
+impl GrpcConfig {
+    /// Whether the gRPC listener serves TLS.
+    pub fn tls_enabled(&self) -> bool {
+        !self.tls_cert.is_empty() && !self.tls_key.is_empty()
+    }
+
+    /// Whether the bind host only accepts local connections.
+    pub fn is_loopback(&self) -> bool {
+        let host = self.host.trim_start_matches('[').trim_end_matches(']');
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    }
+
+    /// Warning text when join tokens, decrypted app env and TLS private keys
+    /// would cross the network in plaintext; `None` when the listener is off,
+    /// TLS-protected, or loopback-only.
+    pub fn plaintext_exposure(&self) -> Option<String> {
+        if !self.enabled || self.tls_enabled() || self.is_loopback() {
+            return None;
+        }
+        Some(format!(
+            "gRPC control channel on {}:{} is plaintext: join/edge tokens, app secrets and TLS \
+             private keys cross the network unencrypted. Set TURAES_GRPC_TLS_CERT and \
+             TURAES_GRPC_TLS_KEY, or bind TURAES_GRPC_HOST to a private interface only",
+            self.host, self.port
+        ))
+    }
 }
 
 fn default_grpc_host() -> String {
@@ -94,6 +132,11 @@ pub struct AgentConfig {
     /// Shared secret an agent presents to `Register`.
     #[serde(default)]
     pub join_token: String,
+    /// Secret an edge presents to `EdgeRoutes`/`EdgeCerts`. Separate from the
+    /// join token because edges receive every TLS private key; a worker node
+    /// must not be able to fetch them. Empty disables the edge RPCs.
+    #[serde(default)]
+    pub edge_token: String,
 }
 
 /// HTTP listener for the dashboard and API.
@@ -328,6 +371,13 @@ impl Config {
                 self.auth.app_origin
             )));
         }
+        if self.grpc.tls_cert.is_empty() != self.grpc.tls_key.is_empty() {
+            return Err(Error::Config(
+                "grpc.tls_cert and grpc.tls_key must be set together \
+                 (TURAES_GRPC_TLS_CERT / TURAES_GRPC_TLS_KEY)"
+                    .into(),
+            ));
+        }
         if !matches!(self.runtime.driver.as_str(), "systemd" | "proc") {
             return Err(Error::Config(format!(
                 "runtime.driver must be 'systemd' or 'proc', got '{}'",
@@ -500,7 +550,10 @@ fn apply_env(cfg: &mut Config) -> Result<()> {
     env_bool("TURAES_GRPC_ENABLED", &mut cfg.grpc.enabled);
     env_str("TURAES_GRPC_HOST", &mut cfg.grpc.host);
     env_parse("TURAES_GRPC_PORT", &mut cfg.grpc.port);
+    env_str("TURAES_GRPC_TLS_CERT", &mut cfg.grpc.tls_cert);
+    env_str("TURAES_GRPC_TLS_KEY", &mut cfg.grpc.tls_key);
     env_str("TURAES_AGENT_JOIN_TOKEN", &mut cfg.agent.join_token);
+    env_str("TURAES_EDGE_TOKEN", &mut cfg.agent.edge_token);
 
     Ok(())
 }
@@ -532,6 +585,38 @@ mod tests {
             cfg.callback_url(),
             "https://turaes.example.com/auth/callback"
         );
+    }
+
+    #[test]
+    fn grpc_plaintext_exposure() {
+        let mut g = GrpcConfig {
+            enabled: true,
+            host: "0.0.0.0".into(),
+            port: 9443,
+            ..Default::default()
+        };
+        assert!(g.plaintext_exposure().is_some());
+        for host in ["127.0.0.1", "::1", "[::1]", "localhost"] {
+            g.host = host.into();
+            assert!(g.plaintext_exposure().is_none(), "{host}");
+        }
+        g.host = "10.0.0.2".into();
+        assert!(g.plaintext_exposure().is_some());
+        g.tls_cert = "/c.pem".into();
+        g.tls_key = "/k.pem".into();
+        assert!(g.plaintext_exposure().is_none());
+        g.enabled = false;
+        g.tls_cert.clear();
+        assert!(g.plaintext_exposure().is_none());
+    }
+
+    #[test]
+    fn grpc_tls_requires_cert_and_key() {
+        let mut cfg: Config = toml::from_str(EMBEDDED_DEFAULT).unwrap();
+        cfg.grpc.tls_cert = "/c.pem".into();
+        assert!(cfg.validate().is_err());
+        cfg.grpc.tls_key = "/k.pem".into();
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

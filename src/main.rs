@@ -15,6 +15,7 @@ mod edge;
 mod exec_policy;
 mod gc;
 mod grpc;
+mod grpc_tls;
 mod monitor;
 mod routes;
 mod secrets;
@@ -97,6 +98,8 @@ async fn main() {
             name,
             address,
             interval,
+            token_file,
+            control_ca,
         } => {
             agent::run(
                 cfg,
@@ -107,6 +110,8 @@ async fn main() {
                     name,
                     address,
                     interval,
+                    token_file,
+                    control_ca,
                 },
             )
             .await
@@ -116,6 +121,7 @@ async fn main() {
             control,
             token,
             interval,
+            control_ca,
         } => {
             edge::run(
                 cfg,
@@ -123,6 +129,7 @@ async fn main() {
                     control,
                     token,
                     interval,
+                    control_ca,
                 },
             )
             .await
@@ -239,6 +246,24 @@ fn check_fail(name: &'static str, detail: impl Into<String>) -> Check {
         name,
         ok: false,
         detail: detail.into(),
+    }
+}
+
+/// gRPC transport security. Plaintext on a non-loopback bind is reported as a
+/// warning rather than a failure so existing VPC-only fleets keep a passing
+/// doctor; missing TLS files are a failure because the listener cannot start.
+fn check_grpc_tls(grpc: &turaes_core::config::GrpcConfig) -> Check {
+    if grpc.tls_enabled() {
+        for path in [&grpc.tls_cert, &grpc.tls_key] {
+            if !std::path::Path::new(path).is_file() {
+                return check_fail("grpc.tls", format!("{path} missing"));
+            }
+        }
+        return check_ok("grpc.tls", format!("TLS with {}", grpc.tls_cert));
+    }
+    match grpc.plaintext_exposure() {
+        Some(warning) => check_ok("grpc.tls", format!("warning: {warning}")),
+        None => check_ok("grpc.tls", "plaintext on loopback only"),
     }
 }
 
@@ -530,6 +555,9 @@ async fn doctor(cfg: &Config, json: bool) -> turaes_core::Result<()> {
             ));
         }
     }
+    if cfg.grpc.enabled {
+        checks.push(check_grpc_tls(&cfg.grpc));
+    }
     if cfg.runtime.driver == "systemd" {
         for timer in [
             "turaes-backup.timer",
@@ -617,13 +645,35 @@ async fn doctor(cfg: &Config, json: bool) -> turaes_core::Result<()> {
     }
     println!("  proxy.enabled     {}", cfg.proxy.enabled);
     println!(
-        "  grpc.enabled      {} ({}:{})",
-        cfg.grpc.enabled, cfg.grpc.host, cfg.grpc.port
+        "  grpc.enabled      {} ({}:{}, {})",
+        cfg.grpc.enabled,
+        cfg.grpc.host,
+        cfg.grpc.port,
+        if cfg.grpc.tls_enabled() {
+            "tls"
+        } else {
+            "plaintext"
+        }
     );
+    if cfg.grpc.plaintext_exposure().is_some() {
+        println!(
+            "  WARNING           gRPC is plaintext on a non-loopback address (see check.grpc.tls)"
+        );
+    }
     println!(
         "  agent.join_token  {}",
         if cfg.agent.join_token.is_empty() {
             "(unset)"
+        } else {
+            "set"
+        }
+    );
+    println!(
+        "  agent.edge_token  {}",
+        if cfg.agent.edge_token.is_empty() {
+            "(unset, edge RPCs disabled)"
+        } else if cfg.agent.edge_token == cfg.agent.join_token {
+            "WARNING same as join_token (workers can fetch TLS keys)"
         } else {
             "set"
         }

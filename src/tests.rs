@@ -74,6 +74,7 @@ port = 0
 
 [agent]
 join_token = "test-join"
+edge_token = "test-edge"
 "#,
         base = base.display()
     );
@@ -90,6 +91,14 @@ async fn test_state(dir: &std::path::Path) -> AppState {
 
 async fn test_router(dir: &std::path::Path) -> axum::Router {
     app::build_router(test_state(dir).await)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 async fn body_json(resp: axum::response::Response) -> serde_json::Value {
@@ -417,6 +426,7 @@ async fn agent_register_and_heartbeat() {
         name: "w1".into(),
         address: "10.0.0.9".into(),
         version: "0".into(),
+        agent_token: String::new(),
     };
 
     assert!(crate::grpc::register(&state, req("wrong")).await.is_err());
@@ -463,6 +473,7 @@ async fn agent_poll_and_report() {
             name: "pollw".into(),
             address: "10.0.0.5".into(),
             version: "0".into(),
+            agent_token: String::new(),
         },
     )
     .await
@@ -556,6 +567,7 @@ async fn agent_push_metrics_rolls_up() {
             name: "mw".into(),
             address: "10.0.0.7".into(),
             version: "0".into(),
+            agent_token: String::new(),
         },
     )
     .await
@@ -776,19 +788,22 @@ async fn edge_routes_lists_apps_and_rejects_bad_token() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
 
-    assert!(crate::grpc::edge_routes(
-        &state,
-        EdgeRoutesRequest {
-            token: "bad".into()
-        }
-    )
-    .await
-    .is_err());
+    for token in ["bad", "test-join", ""] {
+        let err = crate::grpc::edge_routes(
+            &state,
+            EdgeRoutesRequest {
+                token: token.into(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated, "{token}");
+    }
 
     let resp = crate::grpc::edge_routes(
         &state,
         EdgeRoutesRequest {
-            token: "test-join".into(),
+            token: "test-edge".into(),
         },
     )
     .await
@@ -828,19 +843,23 @@ async fn edge_certs_serves_cert_material() {
     std::fs::write(cert_dir.join("fullchain.pem"), b"FULLCHAIN").unwrap();
     std::fs::write(cert_dir.join("privkey.pem"), b"PRIVKEY").unwrap();
 
-    assert!(crate::grpc::edge_certs(
-        &state,
-        EdgeCertsRequest {
-            token: "bad".into()
-        }
-    )
-    .await
-    .is_err());
+    // The agent join token must never unlock private keys.
+    for token in ["bad", "test-join"] {
+        let err = crate::grpc::edge_certs(
+            &state,
+            EdgeCertsRequest {
+                token: token.into(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated, "{token}");
+    }
 
     let resp = crate::grpc::edge_certs(
         &state,
         EdgeCertsRequest {
-            token: "test-join".into(),
+            token: "test-edge".into(),
         },
     )
     .await
@@ -2365,8 +2384,8 @@ fn age_file(path: &std::path::Path, hours_ago: u64) {
 async fn artifact_gc_keeps_referenced_blobs() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(dir.path()).await;
-    let live_hex = "a".repeat(64);
-    let orphan_hex = "b".repeat(64);
+    let live_hex = sha256_hex(b"live");
+    let orphan_hex = sha256_hex(b"orphan");
     state
         .artifacts
         .store_bytes(&format!("sha256:{live_hex}"), b"live")
@@ -4947,6 +4966,7 @@ async fn registry_agent_download_scoped_to_placement() {
             name: "w1".into(),
             address: "10.0.0.9".into(),
             version: "0".into(),
+            agent_token: String::new(),
         },
     )
     .await
@@ -4958,6 +4978,7 @@ async fn registry_agent_download_scoped_to_placement() {
             name: "w2".into(),
             address: "10.0.0.10".into(),
             version: "0".into(),
+            agent_token: String::new(),
         },
     )
     .await
@@ -5471,6 +5492,7 @@ async fn agent_report_republishes_parked_routes() {
             name: "w9".into(),
             address: "10.0.0.19".into(),
             version: "0".into(),
+            agent_token: String::new(),
         },
     )
     .await
@@ -7547,4 +7569,494 @@ async fn delete_spares_the_binary_of_an_overlapping_legacy_app() {
     assert!(resp.status().is_success(), "{}", resp.status());
     assert!(!bin.join("pair.a").exists());
     assert!(bin.join("pair-a").exists());
+}
+
+/// Serve `body` for every request on an ephemeral loopback port.
+async fn serve_static_body(body: &'static [u8]) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = axum::Router::new().fallback(move || async move { body });
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn agent_fetch_rejects_tampered_artifact() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = turaes_core::artifact::ArtifactStore::new(dir.path());
+    let claimed = format!("sha256:{}", sha256_hex(b"genuine binary"));
+    let base = serve_static_body(b"tampered binary").await;
+
+    let err = crate::agent::fetch_artifact(&store, &reqwest::Client::new(), &base, "tok", &claimed)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("mismatch"), "{err}");
+    assert!(!store.has(&claimed));
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path().join("sha256"))
+        .map(|rd| rd.filter_map(|e| e.ok()).collect())
+        .unwrap_or_default();
+    assert!(leftovers.is_empty(), "store must stay empty: {leftovers:?}");
+}
+
+#[tokio::test]
+async fn agent_fetch_stores_verified_artifact() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = turaes_core::artifact::ArtifactStore::new(dir.path());
+    let hash = format!("sha256:{}", sha256_hex(b"genuine binary"));
+    let base = serve_static_body(b"genuine binary").await;
+
+    let path = crate::agent::fetch_artifact(&store, &reqwest::Client::new(), &base, "tok", &hash)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"genuine binary");
+    assert!(store.has(&hash));
+}
+
+#[tokio::test]
+async fn create_server_rejects_injection_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = test_router(dir.path()).await;
+
+    let bad = [
+        json!({"name": "w\nTURAES_ENV", "address": "10.0.0.12"}),
+        json!({"name": "Worker", "address": "10.0.0.12"}),
+        json!({"name": "w1", "address": "-oProxyCommand=sh"}),
+        json!({"name": "w1", "address": "10.0.0.12", "ssh_host": "-oProxyCommand=sh"}),
+        json!({"name": "w1", "address": "10.0.0.12", "ssh_user": "-oProxyCommand=sh"}),
+        json!({"name": "w1", "address": "10.0.0.12", "ssh_user": "root@evil"}),
+        json!({"name": "w1", "address": "10.0.0.12", "ssh_port": 0}),
+    ];
+    for payload in bad {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/servers")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{payload}");
+        assert!(body_json(resp).await["detail"].is_string());
+    }
+
+    let ok = json!({"name": "w1", "address": "10.0.0.12", "ssh_host": "node1.internal", "ssh_user": "deploy", "ssh_port": 2222});
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/servers")
+                .header("content-type", "application/json")
+                .body(Body::from(ok.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+}
+
+fn reg_req(name: &str, agent_token: &str) -> crate::grpc::pb::RegisterRequest {
+    crate::grpc::pb::RegisterRequest {
+        join_token: "test-join".into(),
+        name: name.into(),
+        address: "10.0.0.40".into(),
+        version: "0".into(),
+        agent_token: agent_token.into(),
+    }
+}
+
+async fn heartbeat_ok(state: &AppState, token: &str) -> bool {
+    crate::grpc::heartbeat(
+        state,
+        crate::grpc::pb::HeartbeatRequest {
+            agent_token: token.into(),
+        },
+    )
+    .await
+    .is_ok()
+}
+
+#[tokio::test]
+async fn register_refuses_rebinding_a_bound_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+
+    let first = crate::grpc::register(&state, reg_req("bound", ""))
+        .await
+        .unwrap();
+
+    // Join token alone cannot take over the name.
+    let err = crate::grpc::register(&state, reg_req("bound", ""))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::AlreadyExists);
+    let err = crate::grpc::register(&state, reg_req("bound", "not-the-token"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::AlreadyExists);
+    assert!(heartbeat_ok(&state, &first.agent_token).await);
+    let refused: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = 'agent.rebind_refused'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(refused, 2);
+
+    // The current owner may rotate; the old token stops working.
+    let rotated = crate::grpc::register(&state, reg_req("bound", &first.agent_token))
+        .await
+        .unwrap();
+    assert_eq!(rotated.server_id, first.server_id);
+    assert!(!heartbeat_ok(&state, &first.agent_token).await);
+    assert!(heartbeat_ok(&state, &rotated.agent_token).await);
+
+    // An operator reset reopens the name for a fresh agent.
+    assert!(
+        crate::grpc::reset_agent_binding(&state.pool, &first.server_id)
+            .await
+            .unwrap()
+    );
+    let fresh = crate::grpc::register(&state, reg_req("bound", ""))
+        .await
+        .unwrap();
+    assert_eq!(fresh.server_id, first.server_id);
+    assert!(!heartbeat_ok(&state, &rotated.agent_token).await);
+}
+
+#[tokio::test]
+async fn register_binds_operator_created_server_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let router = app::build_router(state.clone());
+
+    // Created by an operator, never joined: no agent binding yet.
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/servers")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"name": "pending-1", "address": "10.0.0.41"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let id = body_json(resp).await["server"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let reg = crate::grpc::register(&state, reg_req("pending-1", ""))
+        .await
+        .unwrap();
+    assert_eq!(reg.server_id, id);
+    let err = crate::grpc::register(&state, reg_req("pending-1", ""))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::AlreadyExists);
+}
+
+#[tokio::test]
+async fn register_validates_name_and_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+
+    let mut bad_addr = reg_req("w-addr", "");
+    bad_addr.address = "10.0.0.1\nTURAES_ENV".into();
+    let err = crate::grpc::register(&state, bad_addr).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    let err = crate::grpc::register(&state, reg_req("Bad Name", ""))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    // An empty address on rotation keeps the recorded one.
+    let first = crate::grpc::register(&state, reg_req("w-keep", ""))
+        .await
+        .unwrap();
+    let mut again = reg_req("w-keep", &first.agent_token);
+    again.address = String::new();
+    crate::grpc::register(&state, again).await.unwrap();
+    let address: String = sqlx::query_scalar("SELECT address FROM servers WHERE name = 'w-keep'")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(address, "10.0.0.40");
+}
+
+#[tokio::test]
+async fn agent_token_file_is_owner_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state").join("agent.token");
+    crate::agent::save_agent_token(&path, "one").await.unwrap();
+    crate::agent::save_agent_token(&path, "two").await.unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}
+
+#[tokio::test]
+async fn edge_rpcs_disabled_without_edge_token() {
+    use crate::grpc::pb::{EdgeCertsRequest, EdgeRoutesRequest};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = test_state(dir.path()).await;
+    let mut cfg = (*state.cfg).clone();
+    cfg.agent.edge_token = String::new();
+    state.cfg = Arc::new(cfg);
+
+    for token in ["", "test-join"] {
+        let err = crate::grpc::edge_routes(
+            &state,
+            EdgeRoutesRequest {
+                token: token.into(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert!(err.message().contains("TURAES_EDGE_TOKEN"));
+        let err = crate::grpc::edge_certs(
+            &state,
+            EdgeCertsRequest {
+                token: token.into(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    // An edge token equal to the join token is treated as unset.
+    let mut cfg = (*state.cfg).clone();
+    cfg.agent.edge_token = cfg.agent.join_token.clone();
+    state.cfg = Arc::new(cfg);
+    let err = crate::grpc::edge_certs(
+        &state,
+        EdgeCertsRequest {
+            token: "test-join".into(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+}
+
+/// Write a throwaway CA and a localhost leaf signed by it into `dir`, using
+/// the openssl CLI (generated per run so no private key is ever committed).
+/// Returns `None` when openssl is unavailable.
+fn make_test_tls(dir: &std::path::Path) -> Option<(String, String, String)> {
+    let run = |args: &[&str]| {
+        std::process::Command::new("openssl")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    };
+    std::fs::write(
+        dir.join("ext.cnf"),
+        "subjectAltName=DNS:localhost,IP:127.0.0.1\n\
+         basicConstraints=critical,CA:FALSE\n\
+         keyUsage=critical,digitalSignature\n\
+         extendedKeyUsage=serverAuth\n",
+    )
+    .ok()?;
+    let ok = run(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-nodes",
+        "-keyout",
+        "ca.key",
+        "-out",
+        "ca.pem",
+        "-days",
+        "2",
+        "-subj",
+        "/CN=turaes test CA",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "keyUsage=critical,keyCertSign,cRLSign",
+    ]) && run(&[
+        "req",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-nodes",
+        "-keyout",
+        "server.key",
+        "-out",
+        "server.csr",
+        "-subj",
+        "/CN=localhost",
+    ]) && run(&[
+        "x509",
+        "-req",
+        "-in",
+        "server.csr",
+        "-CA",
+        "ca.pem",
+        "-CAkey",
+        "ca.key",
+        "-CAcreateserial",
+        "-out",
+        "server.pem",
+        "-days",
+        "2",
+        "-extfile",
+        "ext.cnf",
+    ]);
+    if !ok {
+        return None;
+    }
+    let p = |f: &str| dir.join(f).to_string_lossy().into_owned();
+    Some((p("ca.pem"), p("server.pem"), p("server.key")))
+}
+
+#[tokio::test]
+async fn grpc_serves_tls_and_clients_verify_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let tls_dir = dir.path().join("tls");
+    std::fs::create_dir_all(&tls_dir).unwrap();
+    let Some((ca, cert, key)) = make_test_tls(&tls_dir) else {
+        eprintln!("skipping: openssl not available");
+        return;
+    };
+
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let mut state = test_state(dir.path()).await;
+    let mut cfg = (*state.cfg).clone();
+    cfg.grpc.enabled = true;
+    cfg.grpc.port = port;
+    cfg.grpc.tls_cert = cert;
+    cfg.grpc.tls_key = key;
+    state.cfg = Arc::new(cfg);
+    tokio::spawn(crate::grpc::serve(state));
+
+    let url = format!("https://localhost:{port}");
+    let mut client = None;
+    for _ in 0..50 {
+        if let Ok(c) = crate::grpc::connect(&url, Some(&ca)).await {
+            client = Some(c);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let mut client = client.expect("TLS connect with the test CA");
+    let reg = client
+        .register(reg_req("tls-node", ""))
+        .await
+        .expect("register over TLS")
+        .into_inner();
+    assert!(!reg.agent_token.is_empty());
+
+    // Without the private CA the server certificate is not trusted.
+    let untrusted = match crate::grpc::connect(&url, None).await {
+        Err(_) => true,
+        Ok(mut c) => c.register(reg_req("tls-other", "")).await.is_err(),
+    };
+    assert!(untrusted);
+    // A plaintext client cannot talk to the TLS listener.
+    let plaintext = match crate::grpc::connect(&format!("http://127.0.0.1:{port}"), None).await {
+        Err(_) => true,
+        Ok(mut c) => c.register(reg_req("tls-plain", "")).await.is_err(),
+    };
+    assert!(plaintext);
+}
+
+/// Resetting the binding of a live agent must not leave it polling with a dead
+/// token: it exits so its supervisor can restart it into a new registration.
+#[tokio::test]
+async fn agent_exits_when_its_binding_is_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let incoming = futures::stream::unfold(listener, |l| async move {
+        let conn = l.accept().await.map(|(tcp, _)| tcp);
+        Some((conn, l))
+    });
+    let service = crate::grpc::pb::control_server::ControlServer::new(
+        crate::grpc::ControlService::new(state.clone()),
+    );
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(service)
+            .serve_with_incoming(incoming),
+    );
+
+    let args = || crate::agent::AgentArgs {
+        control: format!("http://{addr}"),
+        http: "http://127.0.0.1:9".into(),
+        token: state.cfg.agent.join_token.clone(),
+        name: "live-1".into(),
+        address: "10.0.0.77".into(),
+        interval: 5,
+        token_file: dir.path().join("agent.token").to_string_lossy().into(),
+        control_ca: None,
+    };
+    let agent = tokio::spawn(crate::agent::run(state.cfg.clone(), args()));
+    let bound = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT id FROM servers WHERE name = 'live-1' AND agent_token_hash IS NOT NULL",
+        )
+        .fetch_optional(&state.pool)
+        .await
+        .unwrap()
+    };
+    let mut id = None;
+    for _ in 0..100 {
+        id = bound().await;
+        if id.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let id = id.expect("agent registered");
+    assert!(crate::grpc::reset_agent_binding(&state.pool, &id)
+        .await
+        .unwrap());
+
+    let err = tokio::time::timeout(std::time::Duration::from_secs(20), agent)
+        .await
+        .expect("agent exits after the reset")
+        .unwrap()
+        .unwrap_err();
+    assert!(err.to_string().contains("agent token rejected"), "{err}");
+
+    // The restarted agent joins again under the same server row.
+    let restarted = tokio::spawn(crate::agent::run(state.cfg.clone(), args()));
+    let mut again = None;
+    for _ in 0..100 {
+        again = bound().await;
+        if again.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    restarted.abort();
+    server.abort();
+    assert_eq!(again.as_deref(), Some(id.as_str()));
 }
