@@ -212,7 +212,8 @@ The join token only admits *new* nodes. A server name that already has an
 agent re-registers only with that agent's current token, which the agent keeps
 in `/var/lib/turaes/agent.token` (`TURAES_AGENT_TOKEN_FILE`).
 `turaes server bootstrap` resets the binding for you; after reinstalling a
-node by hand run `turaes server reset-agent <name>` first.
+node by hand run `turaes server reset-agent <name>` first. An agent whose token
+is rejected exits, and systemd restarts it to register again.
 
 #### Transport security
 

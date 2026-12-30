@@ -7985,3 +7985,78 @@ async fn grpc_serves_tls_and_clients_verify_it() {
     };
     assert!(plaintext);
 }
+
+/// Resetting the binding of a live agent must not leave it polling with a dead
+/// token: it exits so its supervisor can restart it into a new registration.
+#[tokio::test]
+async fn agent_exits_when_its_binding_is_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let incoming = futures::stream::unfold(listener, |l| async move {
+        let conn = l.accept().await.map(|(tcp, _)| tcp);
+        Some((conn, l))
+    });
+    let service = crate::grpc::pb::control_server::ControlServer::new(
+        crate::grpc::ControlService::new(state.clone()),
+    );
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(service)
+            .serve_with_incoming(incoming),
+    );
+
+    let args = || crate::agent::AgentArgs {
+        control: format!("http://{addr}"),
+        http: "http://127.0.0.1:9".into(),
+        token: state.cfg.agent.join_token.clone(),
+        name: "live-1".into(),
+        address: "10.0.0.77".into(),
+        interval: 5,
+        token_file: dir.path().join("agent.token").to_string_lossy().into(),
+        control_ca: None,
+    };
+    let agent = tokio::spawn(crate::agent::run(state.cfg.clone(), args()));
+    let bound = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT id FROM servers WHERE name = 'live-1' AND agent_token_hash IS NOT NULL",
+        )
+        .fetch_optional(&state.pool)
+        .await
+        .unwrap()
+    };
+    let mut id = None;
+    for _ in 0..100 {
+        id = bound().await;
+        if id.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let id = id.expect("agent registered");
+    assert!(crate::grpc::reset_agent_binding(&state.pool, &id)
+        .await
+        .unwrap());
+
+    let err = tokio::time::timeout(std::time::Duration::from_secs(20), agent)
+        .await
+        .expect("agent exits after the reset")
+        .unwrap()
+        .unwrap_err();
+    assert!(err.to_string().contains("agent token rejected"), "{err}");
+
+    // The restarted agent joins again under the same server row.
+    let restarted = tokio::spawn(crate::agent::run(state.cfg.clone(), args()));
+    let mut again = None;
+    for _ in 0..100 {
+        again = bound().await;
+        if again.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    restarted.abort();
+    server.abort();
+    assert_eq!(again.as_deref(), Some(id.as_str()));
+}

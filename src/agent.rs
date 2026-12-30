@@ -173,6 +173,15 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
                         .await;
                 }
             }
+            // The binding was reset or taken by another agent. This token never
+            // becomes valid again, so exit: the supervisor restarts the agent
+            // and it registers afresh instead of polling uselessly forever.
+            Err(e) if e.code() == tonic::Code::Unauthenticated => {
+                return Err(turaes_core::Error::Unauthorized(format!(
+                    "agent token rejected ({}); restarting to register again",
+                    e.message()
+                )));
+            }
             Err(e) => tracing::warn!(error = %e.message(), "poll failed"),
         }
 

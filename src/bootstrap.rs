@@ -90,6 +90,10 @@ impl BootstrapPlan {
 
     /// The remote install script. Errors if a heredoc payload could close
     /// its heredoc early (which would turn the rest into shell commands).
+    ///
+    /// `restart`, not `enable --now`: on a re-bootstrap the agent is already
+    /// running, and `--now` would leave the old process up with the old binary
+    /// and a token the control plane has just unbound.
     pub fn script(&self) -> Result<String> {
         let env = self.env_file();
         ensure_heredoc_safe(&env, ENV_EOF)?;
@@ -105,7 +109,8 @@ impl BootstrapPlan {
              umask 022\n\
              cat > /etc/systemd/system/turaes-agent.service <<'{UNIT_EOF}'\n{AGENT_UNIT}{UNIT_EOF}\n\
              systemctl daemon-reload\n\
-             systemctl enable --now turaes-agent\n\
+             systemctl enable turaes-agent\n\
+             systemctl restart turaes-agent\n\
              sleep 1\n\
              systemctl is-active turaes-agent\n"
         ))
@@ -485,6 +490,8 @@ mod tests {
         assert_eq!(script.lines().filter(|l| *l == ENV_EOF).count(), 1);
         assert_eq!(script.lines().filter(|l| *l == UNIT_EOF).count(), 1);
         assert!(script.contains("<<'TURAES_ENV'\nTURAES_CONTROL_URL="));
+        // A re-bootstrap must replace the running agent process.
+        assert!(script.contains("systemctl restart turaes-agent\n"));
     }
 
     fn strs(args: Vec<OsString>) -> Vec<String> {
