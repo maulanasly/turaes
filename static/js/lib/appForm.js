@@ -320,8 +320,23 @@ export function createConsequences(kind, domain = "") {
   return notes;
 }
 
+// One line about an app that takes new builds by itself.
+export function buildsSummary(builds) {
+  const store = String(builds.url || "").replace(/^https?:\/\//, "");
+  const checked = builds.checked_at
+    ? `Last result: ${builds.last_result || "none yet"}.`
+    : "Not checked yet.";
+  return `New builds from ${store} deploy by themselves. ${checked}`;
+}
+
 // Consequences shown when confirming lifecycle actions.
-export function deployConsequences(app) {
+export function deployConsequences(app, builds = null) {
+  if (builds) {
+    return [
+      "Restarts the app, so expect a brief interruption.",
+      "New builds are not affected: they still deploy by themselves.",
+    ];
+  }
   if (app && app.kind === "static") {
     const route = app.domain
       ? "Checks the new file server, then moves the configured domain route."

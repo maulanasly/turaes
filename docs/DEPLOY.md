@@ -493,6 +493,10 @@ CI stores no secret: GitHub signs who is asking, and only the configured
 repository, branch and workflow file are accepted. The store keeps the newest 20
 builds per app and cannot deploy anything itself.
 
+For an app that follows a store, **Deploy** (and `turaes app deploy`) repeats the
+build in use with the current variables and limits. To run another build, choose
+it on the Deployments tab.
+
 Each build gets one attempt. If a worker reports that it does not answer its
 health check, the previous build is deployed again. Database changes a build
 made are not undone. Builds do not start an app that was stopped; the newest one
