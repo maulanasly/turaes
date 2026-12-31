@@ -3,8 +3,8 @@
 //! A blob is *referenced* when its hash appears as `deployments.artifact_hash`
 //! (or the never-written `previous_artifact`, included defensively) or is
 //! pinned by the registry metadata table. Anything else under
-//! else under `{artifact_dir}/sha256/` is unreachable — rollback can never
-//! name it — and is safe to delete. Two guards keep collection conservative:
+//! `{artifact_dir}/sha256/` is unreachable — rollback can never name it — and
+//! is safe to delete. Two guards keep collection conservative:
 //! files younger than a grace period are skipped (a deploy stores the blob
 //! *before* writing its deployment row), as are non-regular files. Crashed
 //! uploads leave `.tmp-*` files behind; stale ones are swept too.
@@ -43,8 +43,10 @@ pub struct GcReport {
 
 /// Hashes any deployment row still names, plus every blob a release pins
 /// (primary artifact + bundle `files_json` members). Yanked releases keep
-/// their rows, so yanked bytes stay pinned by design.
-async fn referenced_hashes(state: &AppState) -> Result<HashSet<String>> {
+/// their rows, so yanked bytes stay pinned by design. Metadata rows inside the
+/// orphan window count too: a push may be released days later, and another
+/// organization may have pushed the same bytes.
+pub(crate) async fn referenced_hashes(state: &AppState) -> Result<HashSet<String>> {
     let mut rows: Vec<Option<String>> = sqlx::query_scalar(
         "SELECT artifact_hash FROM deployments WHERE artifact_hash IS NOT NULL \
          UNION \
@@ -58,6 +60,12 @@ async fn referenced_hashes(state: &AppState) -> Result<HashSet<String>> {
     .fetch_all(&state.pool)
     .await?;
     rows.extend(release_hashes);
+    let recent: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT hash FROM artifacts WHERE created_at >= datetime('now', ?)")
+            .bind(format!("-{ORPHAN_DAYS} days"))
+            .fetch_all(&state.pool)
+            .await?;
+    rows.extend(recent);
     let files: Vec<Option<String>> = sqlx::query_scalar(
         "SELECT files_json FROM releases WHERE files_json IS NOT NULL AND files_json != ''",
     )

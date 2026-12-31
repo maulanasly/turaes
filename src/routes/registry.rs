@@ -1469,8 +1469,18 @@ pub async fn delete_artifact(
     if deleted == 0 {
         return Err(Error::NotFound(format!("artifact {hash}")));
     }
-    if let Ok(path) = state.artifacts.path_for(&prefixed) {
-        let _ = tokio::fs::remove_file(path).await;
+    // Blobs are shared by content across organizations, so the file goes only
+    // when no other org's metadata, deployment or release names it.
+    let other_rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM artifacts WHERE hash = ? OR hash = ?")
+            .bind(&prefixed)
+            .bind(&bare)
+            .fetch_one(&state.pool)
+            .await?;
+    if other_rows == 0 && !crate::gc::referenced_hashes(&state).await?.contains(&bare) {
+        if let Ok(path) = state.artifacts.path_for(&prefixed) {
+            let _ = tokio::fs::remove_file(path).await;
+        }
     }
     audit::record(
         &state,
