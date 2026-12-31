@@ -91,6 +91,15 @@ message DesiredApp {
   string health_path = 6;
   string metrics_path = 7;
   map<string, string> env = 8;
+  // Changes with every deploy, also when the artifact stays the same.
+  string deployment_id = 9;
+  // The app should be installed but not running.
+  bool stopped = 10;
+  // Goes up once per requested restart.
+  uint64 restart_seq = 11;
+  // 0 = unlimited.
+  uint64 mem_limit_mb = 12;
+  uint32 cpu_quota_pct = 13;
 }
 
 message PollResponse {
@@ -102,8 +111,11 @@ message ReportRequest {
   string app_name = 2;
   // "running" | "failed" | "stopped"
   string status = 3;
+  // Empty when the report is not about a deploy.
   string artifact_hash = 4;
   string message = 5;
+  // Set when reporting the result of a deploy.
+  string deployment_id = 6;
 }
 
 message ReportResponse {

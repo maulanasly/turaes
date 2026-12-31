@@ -1334,7 +1334,8 @@ pub async fn deploy_app_hash(
     .execute(&state.pool)
     .await?;
     sqlx::query(
-        "UPDATE applications SET status = 'deploying', updated_at = datetime('now') WHERE id = ?",
+        "UPDATE applications SET status = 'deploying', desired_state = 'running', \
+         updated_at = datetime('now') WHERE id = ?",
     )
     .bind(&app.id)
     .execute(&state.pool)
@@ -1811,16 +1812,6 @@ async fn fail_deployment(
     Ok(())
 }
 
-fn ensure_local(app: &Application) -> Result<()> {
-    if app.server_id != "local" {
-        return Err(Error::BadRequest(format!(
-            "remote deploy to server '{}' is not implemented yet (N1: agent transport)",
-            app.server_id
-        )));
-    }
-    Ok(())
-}
-
 /// Pick the most recent deployment hash that differs from the current one.
 pub(crate) fn select_previous_artifact(hashes: &[String]) -> Option<String> {
     let current = hashes.first()?;
@@ -1839,7 +1830,11 @@ pub async fn rollback(
     // Earlier builds may predate the app becoming proc (or be any hash the
     // org holds), so swapping code under a root process is operator-only.
     crate::exec_policy::require_runtime_allowed(&user, &app.runtime)?;
-    ensure_local(&app)?;
+    if app.server_id != "local" && (app.kind == "static" || app.command.is_some()) {
+        return Err(Error::BadRequest(
+            "workers only run prebuilt binaries, so there is no build to roll back to".into(),
+        ));
+    }
     // Static trees live in the slot directories, not the artifact store.
     if app.kind == "static" {
         if body
@@ -1948,12 +1943,7 @@ pub async fn rollback(
             "build {previous} is no longer in the store"
         )));
     }
-    let source = state
-        .artifacts
-        .path_for(&previous)?
-        .to_string_lossy()
-        .to_string();
-    let (dep_id, out) = deploy_app_source(&state, &app, source).await?;
+    let (dep_id, out) = deploy_app_hash(&state, &app, &previous).await?;
     audit::record(
         &state,
         Some(&org_id),
@@ -1974,13 +1964,53 @@ pub async fn rollback(
     })))
 }
 
+/// Ask a worker's agent to stop, start or restart an app. It acts at its next
+/// poll and reports the resulting status, so the state here is `unknown`.
+async fn queue_lifecycle(
+    state: &AppState,
+    app: &Application,
+    action: &str,
+) -> Result<Json<serde_json::Value>> {
+    let deployed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM deployments WHERE application_id = ? AND artifact_hash IS NOT NULL",
+    )
+    .bind(&app.id)
+    .fetch_one(&state.pool)
+    .await?;
+    if deployed == 0 {
+        return Err(Error::BadRequest(
+            "this app has never been deployed; deploy it first".into(),
+        ));
+    }
+    // Starting an app that should already be running (it failed, say) needs a
+    // restart request, or the agent would see nothing new to do.
+    sqlx::query(match action {
+        "stop" => "UPDATE applications SET desired_state = 'stopped' WHERE id = ?",
+        "start" => {
+            "UPDATE applications SET restart_seq = restart_seq + \
+             (desired_state = 'running' AND status != 'running'), \
+             desired_state = 'running' WHERE id = ?"
+        }
+        _ => {
+            "UPDATE applications SET restart_seq = restart_seq + 1, \
+             desired_state = 'running' WHERE id = ?"
+        }
+    })
+    .bind(&app.id)
+    .execute(&state.pool)
+    .await?;
+    Ok(Json(serde_json::json!({ "state": RunState::Unknown })))
+}
+
 /// Run a lifecycle action (`stop`/`start`/`restart`) and persist the state.
 async fn lifecycle(
     state: &AppState,
     app: &Application,
     action: &str,
 ) -> Result<Json<serde_json::Value>> {
-    ensure_local(app)?;
+    if app.server_id != "local" {
+        return queue_lifecycle(state, app, action).await;
+    }
     let spec = active_spec(&state.cfg, app);
     let runtime = runtime_for(&state.cfg, &app.runtime);
     match action {

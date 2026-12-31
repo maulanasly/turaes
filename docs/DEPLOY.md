@@ -222,6 +222,13 @@ directory stays. An agent that registers as a new server, for example after the
 control plane was rebuilt, leaves earlier apps running and no longer manages
 them.
 
+Deploy, rollback, stop, start and restart reach a worker the same way: the
+control plane stores what it wants and the agent acts at its next poll, so the
+dashboard shows the result a little later. A stopped app stays stopped when the
+worker reboots. Changed variables and resource limits apply at the next deploy,
+which may be of the same build. Update agents together with the control plane:
+an older agent ignores stop, start and restart.
+
 #### Transport security
 
 gRPC binds `0.0.0.0` by default so existing fleets keep working, but it then

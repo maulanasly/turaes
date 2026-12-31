@@ -68,6 +68,29 @@ impl Installed {
     }
 }
 
+/// The request last carried out for an app.
+#[derive(Debug, Clone, PartialEq)]
+struct Applied {
+    /// Deployment id, or the build hash from a control plane that sends none.
+    deployment: String,
+    restart_seq: u64,
+    stopped: bool,
+}
+
+impl Applied {
+    fn wanted(app: &pb::DesiredApp) -> Self {
+        Self {
+            deployment: if app.deployment_id.is_empty() {
+                app.artifact_hash.clone()
+            } else {
+                app.deployment_id.clone()
+            },
+            restart_seq: app.restart_seq,
+            stopped: app.stopped,
+        }
+    }
+}
+
 /// Arguments for the agent role.
 #[derive(Debug, Clone)]
 pub struct AgentArgs {
@@ -125,8 +148,9 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
     let http_base = args.http.trim_end_matches('/').to_string();
     let interval = Duration::from_secs(args.interval.max(5));
 
-    // name -> applied artifact hash
-    let mut applied: HashMap<String, String> = HashMap::new();
+    let mut applied: HashMap<String, Applied> = HashMap::new();
+    // name -> deployment installed since this agent started
+    let mut deployed: HashMap<String, String> = HashMap::new();
     let mut memo: HashMap<String, MetricsMemo> = HashMap::new();
     let installed_path = token_path.with_extension("apps.json");
     let mut installed = Installed::load(&installed_path, &registered.server_id).await;
@@ -161,6 +185,7 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
                     }
                     tracing::info!(app = %name, "app removed");
                     applied.remove(&name);
+                    deployed.remove(&name);
                     memo.remove(&name);
                     installed.apps.remove(&name);
                     installed.save(&installed_path).await;
@@ -170,7 +195,8 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
                     if app.artifact_hash.is_empty() {
                         continue; // never deployed
                     }
-                    if applied.get(&app.name) == Some(&app.artifact_hash) {
+                    let wanted = Applied::wanted(app);
+                    if applied.get(&app.name) == Some(&wanted) {
                         continue; // unchanged
                     }
                     // Recorded before installing, so a half-finished install is
@@ -179,22 +205,41 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
                         installed.apps.insert(app.name.clone(), app.runtime.clone());
                         installed.save(&installed_path).await;
                     }
-                    let outcome =
-                        reconcile(&cfg, &store, &http, &http_base, &agent_token, app).await;
+                    let installed_now = deployed.get(&app.name) == Some(&wanted.deployment);
+                    let deploying = !app.stopped && !installed_now;
+                    let outcome = if deploying {
+                        reconcile(&cfg, &store, &http, &http_base, &agent_token, app).await
+                    } else {
+                        lifecycle(&cfg, &store, app).await
+                    };
                     let (state, message) = match outcome {
                         Ok(state) => {
-                            applied.insert(app.name.clone(), app.artifact_hash.clone());
+                            if deploying {
+                                deployed.insert(app.name.clone(), wanted.deployment.clone());
+                            }
+                            applied.insert(app.name.clone(), wanted);
+                            // Health is judged afresh after a stop or start.
+                            memo.remove(&app.name);
                             (state, String::new())
                         }
                         Err(e) => ("failed".to_string(), e.to_string()),
+                    };
+                    if !message.is_empty() {
+                        tracing::warn!(app = %app.name, error = %message, "apply failed");
+                    }
+                    let (deployment_id, artifact_hash) = if deploying {
+                        (app.deployment_id.clone(), app.artifact_hash.clone())
+                    } else {
+                        Default::default()
                     };
                     let _ = client
                         .report(pb::ReportRequest {
                             agent_token: agent_token.clone(),
                             app_name: app.name.clone(),
                             status: state,
-                            artifact_hash: app.artifact_hash.clone(),
+                            artifact_hash,
                             message,
+                            deployment_id,
                         })
                         .await;
                 }
@@ -203,6 +248,11 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
                 // already applied).
                 let mut metrics = Vec::new();
                 for app in &apps {
+                    // Nothing to probe: it would only turn "stopped" into
+                    // "unhealthy".
+                    if app.stopped || app.artifact_hash.is_empty() {
+                        continue;
+                    }
                     // Health transition -> report status.
                     {
                         let hc = health::HealthConfig {
@@ -223,8 +273,8 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
                                     agent_token: agent_token.clone(),
                                     app_name: app.name.clone(),
                                     status: status.into(),
-                                    artifact_hash: app.artifact_hash.clone(),
                                     message: outcome.error_message.clone().unwrap_or_default(),
+                                    ..Default::default()
                                 })
                                 .await;
                         }
@@ -426,20 +476,42 @@ async fn reconcile(
         tracing::info!(app = %app.name, hash = %hash, "artifact fetched");
     }
 
-    let spec = AppSpec {
-        binary_path: store.path_for(hash)?.to_string_lossy().to_string(),
+    let spec = app_spec(cfg, store, app)?;
+    let env: BTreeMap<String, String> = app.env.clone().into_iter().collect();
+    let runtime = runtime_for(cfg, &app.runtime);
+    let out = Deployer::new(runtime).deploy(&spec, &env).await?;
+    Ok(out.state.as_status().to_string())
+}
+
+/// Stop an installed app, or (re)start it without installing anything.
+async fn lifecycle(cfg: &Config, store: &ArtifactStore, app: &pb::DesiredApp) -> Result<String> {
+    let spec = app_spec(cfg, store, app)?;
+    let runtime = runtime_for(cfg, &app.runtime);
+    // Status first: stopping an app that was never installed here would fail.
+    if !app.stopped {
+        runtime.restart(&spec).await?;
+    } else if runtime.status(&spec).await? != RunState::Stopped {
+        runtime.stop(&spec).await?;
+    }
+    Ok(runtime.status(&spec).await?.as_status().to_string())
+}
+
+fn app_spec(cfg: &Config, store: &ArtifactStore, app: &pb::DesiredApp) -> Result<AppSpec> {
+    Ok(AppSpec {
+        binary_path: store
+            .path_for(&app.artifact_hash)?
+            .to_string_lossy()
+            .to_string(),
         args: if app.args.trim().is_empty() {
             None
         } else {
             Some(app.args.clone())
         },
         port: app.port as u16,
+        mem_limit_mb: Some(app.mem_limit_mb).filter(|m| *m > 0),
+        cpu_quota_pct: Some(app.cpu_quota_pct).filter(|c| *c > 0),
         ..base_spec(cfg, &app.name)
-    };
-    let env: BTreeMap<String, String> = app.env.clone().into_iter().collect();
-    let runtime = runtime_for(cfg, &app.runtime);
-    let out = Deployer::new(runtime).deploy(&spec, &env).await?;
-    Ok(out.state.as_status().to_string())
+    })
 }
 
 /// Stop an app and drop its unit, binary and env file (which holds secrets).

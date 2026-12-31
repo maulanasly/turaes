@@ -518,6 +518,11 @@ async fn agent_poll_and_report() {
         .unwrap()
         .to_string();
 
+    sqlx::query("UPDATE applications SET mem_limit_mb = 600 WHERE id = ?")
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
     let poll = crate::grpc::poll(
         &state,
         PollRequest {
@@ -529,6 +534,9 @@ async fn agent_poll_and_report() {
     assert_eq!(poll.apps.len(), 1);
     assert_eq!(poll.apps[0].name, "papp");
     assert_eq!(poll.apps[0].artifact_hash, hash);
+    assert!(!poll.apps[0].deployment_id.is_empty());
+    assert_eq!(poll.apps[0].mem_limit_mb, 600);
+    let agent_token = reg.agent_token.clone();
 
     let report = crate::grpc::report(
         &state,
@@ -536,8 +544,9 @@ async fn agent_poll_and_report() {
             agent_token: reg.agent_token,
             app_name: "papp".into(),
             status: "running".into(),
-            artifact_hash: hash,
+            artifact_hash: hash.clone(),
             message: String::new(),
+            ..Default::default()
         },
     )
     .await
@@ -550,6 +559,37 @@ async fn agent_poll_and_report() {
         .await
         .unwrap();
     assert_eq!(status, "running");
+
+    // A rollback queues the earlier build for the agent.
+    let newer = state
+        .artifacts
+        .put_file(std::path::Path::new("/usr/bin/false"))
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO deployments (id, application_id, status, artifact_hash) \
+         VALUES ('newer', ?, 'running', ?)",
+    )
+    .bind(&id)
+    .bind(&newer)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let resp = app::build_router(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/orgs/default/apps/{id}/rollback"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let poll = crate::grpc::poll(&state, PollRequest { agent_token })
+        .await
+        .unwrap();
+    assert_eq!(poll.apps[0].artifact_hash, hash);
 }
 
 #[tokio::test]
@@ -5535,6 +5575,7 @@ async fn agent_report_republishes_parked_routes() {
             status: "stopped".into(),
             message: "halted".into(),
             artifact_hash: String::new(),
+            ..Default::default()
         },
     )
     .await
@@ -5553,6 +5594,7 @@ async fn agent_report_republishes_parked_routes() {
             status: "running".into(),
             message: "back".into(),
             artifact_hash: String::new(),
+            ..Default::default()
         },
     )
     .await
@@ -8061,10 +8103,11 @@ async fn agent_exits_when_its_binding_is_reset() {
     assert_eq!(again.as_deref(), Some(id.as_str()));
 }
 
-/// A worker must remove an app the control plane no longer lists, and deleting
-/// it must not touch something of the same name on the control plane's host.
+/// A worker follows stop, start, restart and a redeploy of the same build. It
+/// removes an app the control plane no longer lists, and deleting that app must
+/// not touch something of the same name on the control plane's host.
 #[tokio::test]
-async fn agent_removes_a_deleted_app_and_the_control_plane_leaves_its_own() {
+async fn agent_follows_the_whole_life_of_an_app() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(dir.path()).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -8088,18 +8131,18 @@ async fn agent_removes_a_deleted_app_and_the_control_plane_leaves_its_own() {
     cfg.runtime.bin_dir = node.join("bin").to_string_lossy().into();
     cfg.runtime.state_dir = node.join("state").to_string_lossy().into();
     cfg.runtime.env_dir = node.join("env").to_string_lossy().into();
-    let hash = state
-        .artifacts
-        .put_file(std::path::Path::new("/usr/bin/sleep"))
-        .await
-        .unwrap();
+    // A script, because some systems ship `sleep` as one binary for many tools
+    // that only works under its own name.
+    let script = dir.path().join("sleeper");
+    std::fs::write(&script, "#!/bin/sh\nexec sleep \"$1\"\n").unwrap();
+    let hash = state.artifacts.put_file(&script).await.unwrap();
     sqlx::query("INSERT INTO servers (id, name, address) VALUES ('w1', 'w1', '10.0.0.9')")
         .execute(&state.pool)
         .await
         .unwrap();
     sqlx::query(
         "INSERT INTO applications (id, name, binary_path, port, args, runtime, server_id) \
-         VALUES ('ra', 'remoteapp', '/usr/bin/sleep', 9620, '60', 'proc', 'w1')",
+         VALUES ('ra', 'remoteapp', '/srv/remoteapp', 9620, '60', 'proc', 'w1')",
     )
     .execute(&state.pool)
     .await
@@ -8144,6 +8187,73 @@ async fn agent_removes_a_deleted_app_and_the_control_plane_leaves_its_own() {
     };
     let pid_file = node.join("state/remoteapp/remoteapp.pid");
     wait(pid_file.clone(), true).await;
+
+    let settles = |sql: &'static str, want: &'static str| {
+        let pool = state.pool.clone();
+        async move {
+            let mut got = String::new();
+            for _ in 0..300 {
+                got = sqlx::query_scalar(sql).fetch_one(&pool).await.unwrap();
+                if got == want {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            panic!("{sql}: {got}, not {want}");
+        }
+    };
+    const APP: &str = "SELECT status FROM applications WHERE id = 'ra'";
+    const LATEST: &str = "SELECT id || ' ' || status FROM deployments \
+                          WHERE application_id = 'ra' ORDER BY rowid DESC LIMIT 1";
+    let post = |action: &'static str| {
+        let router = app::build_router(state.clone());
+        async move {
+            let resp = router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/orgs/default/apps/ra/{action}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{action}");
+            assert_eq!(body_json(resp).await["state"], "unknown", "{action}");
+        }
+    };
+    let pid = || std::fs::read_to_string(&pid_file).unwrap_or_default();
+    settles(LATEST, "rad running").await;
+
+    post("stop").await;
+    settles(APP, "stopped").await;
+    assert!(!pid_file.exists());
+    // Stopping is not a deploy, so it leaves the deployment history alone.
+    settles(LATEST, "rad running").await;
+
+    post("start").await;
+    settles(APP, "running").await;
+    let before = pid();
+    assert!(!before.is_empty());
+
+    post("restart").await;
+    for _ in 0..300 {
+        if !pid().is_empty() && pid() != before {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_ne!(pid(), before, "restarted");
+
+    sqlx::query(
+        "INSERT INTO deployments (id, application_id, status, artifact_hash) \
+         VALUES ('again', 'ra', 'queued', ?)",
+    )
+    .bind(&hash)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    settles(LATEST, "again running").await;
 
     let own = std::path::Path::new(&state.cfg.runtime.state_dir).join("remoteapp");
     std::fs::create_dir_all(&own).unwrap();
