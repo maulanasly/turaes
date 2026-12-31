@@ -713,17 +713,7 @@ async fn remove(state: &AppState, org_id: &str, name: &str) -> Result<()> {
         Some(&serde_json::json!({"name": app.name, "via": "cli"}).to_string()),
     )
     .await?;
-    let runtime = apps::runtime_for(&state.cfg, &app.runtime);
-    let offset = state.cfg.runtime.slot_offset as i64;
-    let _ = runtime.remove(&apps::spec_for(&state.cfg, &app)).await;
-    for (slot, port) in [
-        (turaes_runtime::Slot::A, app.port),
-        (turaes_runtime::Slot::B, app.port + offset),
-    ] {
-        let spec = apps::spec_for_slot(&state.cfg, &app, Some(slot), port as u16);
-        let _ = runtime.remove(&spec).await;
-    }
-    apps::remove_installed_binary(&state.cfg, &app).await;
+    apps::remove_local_install(&state.cfg, &app).await;
     sqlx::query("DELETE FROM applications WHERE id = ?")
         .bind(&app.id)
         .execute(&state.pool)
