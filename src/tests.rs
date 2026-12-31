@@ -8060,3 +8060,114 @@ async fn agent_exits_when_its_binding_is_reset() {
     server.abort();
     assert_eq!(again.as_deref(), Some(id.as_str()));
 }
+
+/// Two orgs pushed identical bytes: the store keeps one blob, so either org
+/// dropping its metadata must not take the file from the other.
+#[tokio::test]
+async fn registry_delete_keeps_blob_other_orgs_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let router = app::build_router(state.clone());
+    sqlx::query("INSERT INTO organizations (id, slug, name) VALUES ('other', 'other', 'Other')")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO applications (id, name, binary_path, port, org_id) \
+         VALUES ('oa', 'otherapp', '/bin/true', 9610, 'other')",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let delete = |hash: String| {
+        let router = router.clone();
+        async move {
+            router
+                .oneshot(
+                    Request::builder()
+                        .method("DELETE")
+                        .uri(format!("/api/v1/orgs/default/registry/artifacts/{hash}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    let own_row = |hash: String| {
+        let pool = state.pool.clone();
+        async move {
+            sqlx::query("INSERT INTO artifacts (id, org_id, hash) VALUES (?, 'default', ?)")
+                .bind(format!("mine-{hash}"))
+                .bind(&hash)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+
+    // Used by the other org as registry metadata, as a deployment, and as a
+    // bundle member; the last blob is used by nobody else.
+    let mut hashes = Vec::new();
+    for bytes in [&b"row"[..], b"deployment", b"member", b"mine only"] {
+        let hash = format!("sha256:{}", sha256_hex(bytes));
+        state.artifacts.store_bytes(&hash, bytes).await.unwrap();
+        own_row(hash.clone()).await;
+        hashes.push(hash);
+    }
+    sqlx::query("INSERT INTO artifacts (id, org_id, hash) VALUES ('t1', 'other', ?)")
+        .bind(&hashes[0])
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO deployments (id, application_id, status, artifact_hash) \
+         VALUES ('od', 'oa', 'running', ?)",
+    )
+    .bind(&hashes[1])
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO releases (id, org_id, application_id, version, artifact_id, files_json) \
+         VALUES ('or', 'other', 'oa', '1.0.0', 't1', ?)",
+    )
+    .bind(json!([{"path": "extra", "hash": hashes[2]}]).to_string())
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    for hash in &hashes {
+        assert_eq!(delete(hash.clone()).await, StatusCode::NO_CONTENT);
+    }
+    assert!(state.artifacts.has(&hashes[0]), "other org's artifact row");
+    assert!(state.artifacts.has(&hashes[1]), "other org's deployment");
+    assert!(state.artifacts.has(&hashes[2]), "other org's bundle member");
+    assert!(!state.artifacts.has(&hashes[3]), "unused blob is deleted");
+}
+
+/// A pushed artifact without a release is kept for the orphan window, not
+/// just for the one-hour upload grace period.
+#[tokio::test]
+async fn artifact_gc_keeps_recent_unreleased_pushes() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let hash = format!("sha256:{}", sha256_hex(b"pushed"));
+    let path = state.artifacts.store_bytes(&hash, b"pushed").await.unwrap();
+    age_file(&path, 2);
+    sqlx::query("INSERT INTO artifacts (id, org_id, hash) VALUES ('p1', 'default', ?)")
+        .bind(&hash)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    crate::gc::collect_artifacts(&state, false).await.unwrap();
+    assert!(state.artifacts.has(&hash));
+
+    sqlx::query("UPDATE artifacts SET created_at = datetime('now', '-31 days')")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    crate::gc::collect_artifacts(&state, false).await.unwrap();
+    assert!(!state.artifacts.has(&hash));
+}
