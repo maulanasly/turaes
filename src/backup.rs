@@ -83,6 +83,10 @@ pub async fn snapshot_before_migrate(cfg: &Config, pool: &Pool) -> Result<PathBu
 
 /// Delete all but the newest `retain` `*.db` snapshots in `dir`.
 /// Returns the number of files removed. Always keeps at least one.
+///
+/// Nightly snapshots outrank pre-migration ones, except that with room for two
+/// the newest pre-migration snapshot stays: it is the way back from the
+/// migration that is about to run.
 pub fn prune_dir(dir: &Path, retain: usize) -> Result<usize> {
     let keep = retain.max(1);
     let entries = std::fs::read_dir(dir).map_err(Error::Io)?;
@@ -91,6 +95,17 @@ pub fn prune_dir(dir: &Path, retain: usize) -> Result<usize> {
         .filter(|p| p.extension().is_some_and(|e| e == "db"))
         .collect();
     snaps.sort();
+    if let Some(newest) = snaps
+        .iter()
+        .rposition(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("pre-migration-"))
+        })
+        .filter(|_| keep > 1)
+    {
+        let snap = snaps.remove(newest);
+        snaps.push(snap);
+    }
     if snaps.len() <= keep {
         return Ok(0);
     }
@@ -243,6 +258,25 @@ mod tests {
         assert!(dir.path().join("turaes-20260102T000000Z.db").exists());
         assert!(dir.path().join("turaes-20260103T000000Z.db").exists());
         assert!(dir.path().join("notes.txt").exists());
+    }
+
+    #[test]
+    fn prune_keeps_the_snapshot_taken_before_migrating() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "pre-migration-20260101T000000Z.db",
+            "pre-migration-20260104T000000Z.db",
+            "turaes-20260102T000000Z.db",
+            "turaes-20260103T000000Z.db",
+        ] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        assert_eq!(prune_dir(dir.path(), 2).unwrap(), 2);
+        assert!(dir
+            .path()
+            .join("pre-migration-20260104T000000Z.db")
+            .exists());
+        assert!(dir.path().join("turaes-20260103T000000Z.db").exists());
     }
 
     #[test]

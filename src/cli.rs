@@ -31,12 +31,17 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Take a timestamped SQLite snapshot into the backup dir (and prune).
-    Backup,
+    /// Take a timestamped SQLite snapshot into the backup dir (and prune), then
+    /// copy it to R2 when R2 is configured.
+    Backup {
+        /// List the snapshots stored in R2 instead of taking one.
+        #[arg(long)]
+        list_remote: bool,
+    },
     /// Restore the database from a snapshot file. Stop turaes first and pass
     /// `--force` to confirm.
     Restore {
-        /// Snapshot file to restore from.
+        /// Snapshot file, or `r2:latest` / `r2:<name>` to download it from R2.
         file: PathBuf,
         /// Confirm turaes is stopped and the database may be replaced.
         #[arg(long)]

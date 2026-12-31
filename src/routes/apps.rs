@@ -1191,7 +1191,7 @@ pub async fn deploy(
                 channel.as_deref(),
             )
             .await?;
-            if !state.artifacts.has(&hash) {
+            if !crate::remote::ensure_local(&state, &hash).await? {
                 return Err(Error::NotFound(format!(
                     "release {} pins {} which is not in the store",
                     release.version, hash
@@ -1886,11 +1886,6 @@ pub async fn rollback(
             })?
         }
     };
-    if !state.artifacts.has(&previous) {
-        return Err(Error::NotFound(format!(
-            "build {previous} is no longer in the store"
-        )));
-    }
     // A hash must have run under this app: store-wide hashes are unguessable
     // but can leak via logs and dashboards, and cross-app redeploys would
     // otherwise need no access to the victim.
@@ -1936,6 +1931,12 @@ pub async fn rollback(
             )));
         }
         authz::authorize_org(&state, &user, &org, Role::Admin).await?;
+    }
+    // Last, so only a permitted rollback can trigger a download from R2.
+    if !crate::remote::ensure_local(&state, &previous).await? {
+        return Err(Error::NotFound(format!(
+            "build {previous} is no longer in the store"
+        )));
     }
     let source = state
         .artifacts
