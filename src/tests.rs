@@ -8131,18 +8131,18 @@ async fn agent_follows_the_whole_life_of_an_app() {
     cfg.runtime.bin_dir = node.join("bin").to_string_lossy().into();
     cfg.runtime.state_dir = node.join("state").to_string_lossy().into();
     cfg.runtime.env_dir = node.join("env").to_string_lossy().into();
-    let hash = state
-        .artifacts
-        .put_file(std::path::Path::new("/usr/bin/sleep"))
-        .await
-        .unwrap();
+    // A script, because some systems ship `sleep` as one binary for many tools
+    // that only works under its own name.
+    let script = dir.path().join("sleeper");
+    std::fs::write(&script, "#!/bin/sh\nexec sleep \"$1\"\n").unwrap();
+    let hash = state.artifacts.put_file(&script).await.unwrap();
     sqlx::query("INSERT INTO servers (id, name, address) VALUES ('w1', 'w1', '10.0.0.9')")
         .execute(&state.pool)
         .await
         .unwrap();
     sqlx::query(
         "INSERT INTO applications (id, name, binary_path, port, args, runtime, server_id) \
-         VALUES ('ra', 'remoteapp', '/usr/bin/sleep', 9620, '60', 'proc', 'w1')",
+         VALUES ('ra', 'remoteapp', '/srv/remoteapp', 9620, '60', 'proc', 'w1')",
     )
     .execute(&state.pool)
     .await
