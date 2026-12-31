@@ -665,12 +665,7 @@ async fn rollback(state: &AppState, org_id: &str, name: &str) -> Result<()> {
             "build {previous} is no longer in the store"
         )));
     }
-    let source = state
-        .artifacts
-        .path_for(&previous)?
-        .to_string_lossy()
-        .to_string();
-    let (dep_id, out) = apps::deploy_app_source(state, &app, source).await?;
+    let (dep_id, out) = apps::deploy_app_hash(state, &app, &previous).await?;
     audit::record(
         state,
         Some(org_id),

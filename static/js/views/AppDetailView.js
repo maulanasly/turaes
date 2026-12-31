@@ -745,26 +745,33 @@ export function AppDetailView({ id, tab, range: routeRange, role, servers, isOpe
     } else toast.success(`Deployed ${app.name}`);
   });
 
+  // A worker acts on its next check-in, so claim only that it was asked.
+  const settled = (done, asked) => (result) => {
+    if (result.state === "unknown" && app.server_id !== "local") {
+      toast.info(`${asked} queued for ${serverName(servers, app.server_id)}. The status updates when it is done.`);
+    } else toast.success(done);
+  };
+
   const rollback = () => run("rollback", {
     title: `Roll back ${app.name}?`,
     body: "Reverts this app to a previous deployed version.",
     consequences: rollbackConsequences(app),
     confirmLabel: "Roll back",
-  }, "rollback", null, () => toast.success("Rolled back"));
+  }, "rollback", null, settled("Rolled back", "Rollback"));
 
   const rollbackTo = (hash) => run("rollback", {
     title: `Roll back ${app.name}?`,
     body: `Reverts this app to build ${shortHash(hash)}.`,
     consequences: rollbackConsequences(app, shortHash(hash)),
     confirmLabel: "Roll back",
-  }, "rollback", { artifact_hash: hash }, () => toast.success("Rolled back"));
+  }, "rollback", { artifact_hash: hash }, settled("Rolled back", "Rollback"));
 
   const start = () => run("start", {
     title: `Start ${app.name}?`,
     body: "Brings the app back online.",
     consequences: startConsequences(app),
     confirmLabel: "Start",
-  }, "start", null, () => toast.success(`Started ${app.name}`));
+  }, "start", null, settled(`Started ${app.name}`, "Start"));
 
   const stop = () => run("stop", {
     title: `Stop ${app.name}?`,
@@ -772,14 +779,14 @@ export function AppDetailView({ id, tab, range: routeRange, role, servers, isOpe
     consequences: stopConsequences(app),
     confirmLabel: "Stop",
     danger: true,
-  }, "stop", null, () => toast.success(`Stopped ${app.name}`));
+  }, "stop", null, settled(`Stopped ${app.name}`, "Stop"));
 
   const restart = () => run("restart", {
     title: `Restart ${app.name}?`,
     body: "The active process restarts; expect a brief interruption.",
     consequences: restartConsequences(app),
     confirmLabel: "Restart",
-  }, "restart", null, () => toast.success(`Restarted ${app.name}`));
+  }, "restart", null, settled(`Restarted ${app.name}`, "Restart"));
 
   const toggleMaintenance = () => {
     const on = !app.maintenance;
