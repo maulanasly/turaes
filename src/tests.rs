@@ -8158,11 +8158,12 @@ async fn agent_follows_the_whole_life_of_an_app() {
     cfg.runtime.bin_dir = node.join("bin").to_string_lossy().into();
     cfg.runtime.state_dir = node.join("state").to_string_lossy().into();
     cfg.runtime.env_dir = node.join("env").to_string_lossy().into();
-    // A script, because some systems ship `sleep` as one binary for many tools
-    // that only works under its own name.
-    let script = dir.path().join("sleeper");
-    std::fs::write(&script, "#!/bin/sh\nexec sleep \"$1\"\n").unwrap();
-    let hash = state.artifacts.put_file(&script).await.unwrap();
+    let script = write_health_server(dir.path());
+    let hash = state
+        .artifacts
+        .put_file(std::path::Path::new(&script))
+        .await
+        .unwrap();
     sqlx::query("INSERT INTO servers (id, name, address) VALUES ('w1', 'w1', '10.0.0.9')")
         .execute(&state.pool)
         .await
@@ -8760,4 +8761,309 @@ async fn r2_keeps_the_newest_backups_and_restores_them() {
             .await
             .is_err());
     }
+}
+
+/// A signing key as GitHub's OIDC issuer would hold it, plus its public half.
+/// Made with the openssl CLI so no private key is committed; `None` without it.
+fn oidc_key(dir: &std::path::Path) -> Option<(jsonwebtoken::EncodingKey, serde_json::Value)> {
+    use base64::Engine;
+    let openssl = |args: &[&str]| {
+        let out = std::process::Command::new("openssl")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .ok()?;
+        out.status.success().then_some(out.stdout)
+    };
+    openssl(&["genrsa", "-traditional", "-out", "oidc.pem", "2048"])?;
+    let modulus =
+        String::from_utf8(openssl(&["rsa", "-in", "oidc.pem", "-noout", "-modulus"])?).ok()?;
+    let hex = modulus.trim().strip_prefix("Modulus=")?.to_string();
+    let n: Vec<u8> = (0..hex.len() / 2)
+        .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+        .collect();
+    let n = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(n);
+    let pem = std::fs::read(dir.join("oidc.pem")).ok()?;
+    let key = jsonwebtoken::EncodingKey::from_rsa_pem(&pem).ok()?;
+    let jwks = json!({"keys": [
+        {"kty": "RSA", "alg": "RS256", "use": "sig", "kid": "k1", "n": n, "e": "AQAB"}
+    ]});
+    Some((key, jwks))
+}
+
+/// A running build store that takes `shop` builds from `me/shop`, its URL and
+/// a function that makes upload tokens.
+async fn build_store(
+    dir: &std::path::Path,
+) -> Option<(String, impl Fn(i64, serde_json::Value) -> String)> {
+    let (key, jwks) = oidc_key(dir)?;
+    let serve = |router: axum::Router, listener: tokio::net::TcpListener| {
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    };
+    let issuer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer_url = format!("http://{}", issuer.local_addr().unwrap());
+    let keys = axum::routing::get(move || async move { axum::Json(jwks) });
+    serve(axum::Router::new().route("/.well-known/jwks", keys), issuer);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let cfg = crate::builds::BuildsConfig {
+        dir: dir.join("builds"),
+        url: url.clone(),
+        read_token_sha256: turaes_core::crypto::token_hash("reader"),
+        sources: crate::builds::parse_sources("shop=me/shop@main:dev.yml").unwrap(),
+        issuer: issuer_url.clone(),
+    };
+    serve(crate::builds::router(cfg).unwrap(), listener);
+    let audience = url.clone();
+    let sign = move |number: i64, changes: serde_json::Value| {
+        let mut claims = json!({
+            "iss": issuer_url, "aud": audience,
+            "exp": chrono::Utc::now().timestamp() + 300,
+            "repository": "me/shop", "ref": "refs/heads/main",
+            "workflow_ref": "me/shop/.github/workflows/dev.yml@refs/heads/main",
+            "event_name": "push", "run_number": number.to_string(),
+            "sha": "0123456789abcdef0123456789abcdef01234567",
+        });
+        for (k, v) in changes.as_object().unwrap() {
+            claims[k] = v.clone();
+        }
+        let mut head = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+        head.kid = Some("k1".into());
+        jsonwebtoken::encode(&head, &claims, &key).unwrap()
+    };
+    Some((url, sign))
+}
+
+async fn put_build(url: &str, token: &str, body: &[u8], sha256: &str) -> u16 {
+    reqwest::Client::new()
+        .put(format!("{url}/v1/shop"))
+        .bearer_auth(token)
+        .header("x-sha256", sha256)
+        .body(body.to_vec())
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+/// Only the configured repository, branch and workflow may upload, and only
+/// the read token may read.
+#[tokio::test]
+async fn build_store_checks_who_uploads_and_who_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((url, sign)) = build_store(dir.path()).await else {
+        eprintln!("skipping: openssl not available");
+        return;
+    };
+    let body = b"build one";
+    let sum = sha256_hex(body);
+    for (changes, want) in [
+        (json!({"ref": "refs/heads/feature"}), 403),
+        (json!({"repository": "someone/shop"}), 403),
+        (
+            json!({"workflow_ref": "me/shop/.github/workflows/other.yml@refs/heads/main"}),
+            403,
+        ),
+        (json!({"event_name": "pull_request"}), 403),
+        (json!({"aud": "https://elsewhere.example"}), 401),
+        (json!({"iss": "https://elsewhere.example"}), 401),
+        (json!({"exp": chrono::Utc::now().timestamp() - 3600}), 401),
+    ] {
+        let got = put_build(&url, &sign(1, changes.clone()), body, &sum).await;
+        assert_eq!(got, want, "{changes}");
+    }
+    // Signed with something else entirely.
+    let mut head = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
+    head.kid = Some("k1".into());
+    let forged = jsonwebtoken::encode(
+        &head,
+        &json!({"repository": "me/shop"}),
+        &jsonwebtoken::EncodingKey::from_secret(b"x"),
+    )
+    .unwrap();
+    assert_eq!(put_build(&url, &forged, body, &sum).await, 401);
+    assert_eq!(
+        put_build(&url, &sign(1, json!({})), body, &sha256_hex(b"no")).await,
+        422
+    );
+
+    let get = |path: String, token: &'static str| {
+        let url = format!("{url}{path}");
+        async move {
+            reqwest::Client::new()
+                .get(url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(get("/v1/shop/latest".into(), "reader").await.status(), 404);
+    assert_eq!(put_build(&url, &sign(7, json!({})), body, &sum).await, 201);
+    // A slower, older run finishing later does not become the newest build.
+    assert_eq!(
+        put_build(&url, &sign(6, json!({})), b"old", &sha256_hex(b"old")).await,
+        201
+    );
+    assert_eq!(get("/v1/shop/latest".into(), "guess").await.status(), 401);
+    let newest: serde_json::Value = get("/v1/shop/latest".into(), "reader")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        (&newest["number"], &newest["sha256"]),
+        (&json!(7), &json!(sum))
+    );
+    let file = format!("/v1/shop/files/{sum}");
+    assert_eq!(get(file.clone(), "guess").await.status(), 401);
+    assert_eq!(get(file, "reader").await.bytes().await.unwrap(), &body[..]);
+    let outside = get("/v1/shop/files/..%2findex.json".into(), "reader").await;
+    assert_eq!(outside.status(), 404);
+
+    // The oldest builds make room.
+    for n in 8..=27 {
+        let body = format!("build {n}");
+        let sum = sha256_hex(body.as_bytes());
+        assert_eq!(
+            put_build(&url, &sign(n, json!({})), body.as_bytes(), &sum).await,
+            201
+        );
+    }
+    assert!(!dir.path().join("builds/shop").join(&sum).exists());
+    let kept = std::fs::read_dir(dir.path().join("builds/shop")).unwrap();
+    assert_eq!(kept.count(), 21, "20 builds and the index");
+}
+
+/// A followed app takes a new build, and goes back when the next one does not
+/// come up on its worker.
+#[tokio::test]
+async fn followed_app_deploys_new_builds_and_rolls_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((url, sign)) = build_store(dir.path()).await else {
+        eprintln!("skipping: openssl not available");
+        return;
+    };
+    let state = test_state(dir.path()).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let incoming = futures::stream::unfold(listener, |l| async move {
+        let conn = l.accept().await.map(|(tcp, _)| tcp);
+        Some((conn, l))
+    });
+    let service = crate::grpc::pb::control_server::ControlServer::new(
+        crate::grpc::ControlService::new(state.clone()),
+    );
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(service)
+            .serve_with_incoming(incoming),
+    );
+    for sql in [
+        "INSERT INTO servers (id, name, address) VALUES ('w1', 'w1', '10.0.0.9')",
+        "INSERT INTO applications (id, name, binary_path, port, runtime, server_id) \
+         VALUES ('sh', 'shop', '/srv/shop', 9630, 'proc', 'w1')",
+        "INSERT INTO app_servers (id, application_id, server_id, port) \
+         VALUES ('shs', 'sh', 'w1', 9630)",
+    ] {
+        sqlx::query(sql).execute(&state.pool).await.unwrap();
+    }
+    sqlx::query("INSERT INTO build_sources (application_id, url, token_enc) VALUES ('sh', ?, ?)")
+        .bind(&url)
+        .bind(state.secrets.seal("reader").unwrap())
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    // The worker shares the artifact store, so it has nothing to download.
+    let node = dir.path().join("node");
+    let mut cfg = (*state.cfg).clone();
+    cfg.runtime.bin_dir = node.join("bin").to_string_lossy().into();
+    cfg.runtime.state_dir = node.join("state").to_string_lossy().into();
+    cfg.runtime.env_dir = node.join("env").to_string_lossy().into();
+    let agent = tokio::spawn(crate::agent::run(
+        Arc::new(cfg),
+        crate::agent::AgentArgs {
+            control: format!("http://{addr}"),
+            http: "http://127.0.0.1:9".into(),
+            token: state.cfg.agent.join_token.clone(),
+            name: "w1".into(),
+            address: "10.0.0.9".into(),
+            interval: 5,
+            token_file: node.join("agent.token").to_string_lossy().into(),
+            control_ca: None,
+        },
+    ));
+
+    let result = || async {
+        sqlx::query_as::<_, (i64, String)>(
+            "SELECT last_number, last_result FROM build_sources WHERE application_id = 'sh'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap()
+    };
+    let installed = || sha256_hex(&std::fs::read(node.join("bin/shop")).unwrap());
+
+    let good = std::fs::read(write_health_server(dir.path())).unwrap();
+    let good_sum = sha256_hex(&good);
+    assert_eq!(
+        put_build(&url, &sign(1, json!({})), &good, &good_sum).await,
+        201
+    );
+    crate::follow::check(&state, "sh").await.unwrap();
+    assert_eq!(result().await, (1, "build 1 (0123456): running".into()));
+    assert_eq!(installed(), good_sum);
+
+    let broken = b"#!/bin/sh\nexec sleep 60\n";
+    assert_eq!(
+        put_build(&url, &sign(2, json!({})), broken, &sha256_hex(broken)).await,
+        201
+    );
+    crate::follow::check(&state, "sh").await.unwrap();
+    let (number, text) = result().await;
+    assert_eq!(number, 2);
+    assert!(
+        text.contains("went back to the previous build (running)"),
+        "{text}"
+    );
+    assert_eq!(installed(), good_sum);
+
+    // One attempt per build.
+    let deployments = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM deployments WHERE application_id = 'sh'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(deployments().await, 3);
+    crate::follow::check(&state, "sh").await.unwrap();
+    assert_eq!(deployments().await, 3);
+
+    // A build does not start an app that was stopped.
+    sqlx::query("UPDATE applications SET status = 'stopped' WHERE id = 'sh'")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let next = [&good[..], b"\n"].concat();
+    assert_eq!(
+        put_build(&url, &sign(3, json!({})), &next, &sha256_hex(&next)).await,
+        201
+    );
+    crate::follow::check(&state, "sh").await.unwrap();
+    assert_eq!(deployments().await, 3);
+
+    sqlx::query("DELETE FROM applications WHERE id = 'sh'")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        if !node.join("bin/shop").exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    agent.abort();
+    server.abort();
 }

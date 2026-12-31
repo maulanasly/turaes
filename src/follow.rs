@@ -1,0 +1,251 @@
+//! Deploys new builds of apps that follow a build store (see `builds.rs`).
+//!
+//! The control plane asks; nothing has to reach it. Each build gets one
+//! attempt. If a worker reports that it does not come up, the build that ran
+//! before is deployed again. A local app needs no such step: its old slot keeps
+//! serving when a deploy fails.
+
+use std::time::Duration;
+
+use turaes_core::models::Application;
+use turaes_core::{Error, Result};
+
+use crate::audit;
+use crate::builds::Build;
+use crate::routes::apps::deploy_app_hash;
+use crate::state::AppState;
+
+const INTERVAL: Duration = Duration::from_secs(60);
+const CALL_TIMEOUT: Duration = Duration::from_secs(20);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// How long a worker may take to report. A worker that is offline deploys the
+/// build when it is back, so silence is not a failure.
+const REPORT_POLLS: u32 = 150;
+const REPORT_EVERY: Duration = Duration::from_secs(2);
+
+/// Check every followed app about once a minute, forever.
+pub async fn run(state: AppState) {
+    loop {
+        match apps(&state).await {
+            Ok(ids) => {
+                let state = &state;
+                let checks = ids.iter().map(|id| async move {
+                    if let Err(e) = check(state, id).await {
+                        tracing::warn!(app = %id, error = %e, "checking for a new build failed");
+                        note(state, id, &format!("check failed: {e}")).await;
+                    }
+                });
+                futures::future::join_all(checks).await;
+            }
+            Err(e) => tracing::warn!(error = %e, "cannot list followed apps"),
+        }
+        tokio::time::sleep(INTERVAL).await;
+    }
+}
+
+async fn apps(state: &AppState) -> Result<Vec<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT application_id FROM build_sources")
+            .fetch_all(&state.pool)
+            .await?,
+    )
+}
+
+async fn note(state: &AppState, app_id: &str, result: &str) {
+    let saved = sqlx::query(
+        "UPDATE build_sources SET last_result = ?, checked_at = datetime('now') \
+         WHERE application_id = ?",
+    )
+    .bind(result)
+    .bind(app_id)
+    .execute(&state.pool)
+    .await;
+    if let Err(e) = saved {
+        tracing::warn!(error = %e, "cannot record the build check");
+    }
+}
+
+/// Deploy the newest build of one app unless it was handled before.
+pub async fn check(state: &AppState, app_id: &str) -> Result<()> {
+    let (url, token, last): (String, String, i64) = sqlx::query_as(
+        "SELECT url, token_enc, last_number FROM build_sources WHERE application_id = ?",
+    )
+    .bind(app_id)
+    .fetch_one(&state.pool)
+    .await?;
+    let token = state.secrets.open(&token)?;
+    let app = sqlx::query_as::<_, Application>("SELECT * FROM applications WHERE id = ?")
+        .bind(app_id)
+        .fetch_one(&state.pool)
+        .await?;
+    let current: Option<String> = sqlx::query_scalar(
+        "SELECT artifact_hash FROM deployments \
+         WHERE application_id = ? AND artifact_hash IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+    )
+    .bind(app_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    // A build must not start an app someone stopped. It waits for the start.
+    if app.status == "stopped" && current.is_some() {
+        return Ok(());
+    }
+
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        // The token is for this host only.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(failed)?;
+    let resp = http
+        .get(format!("{url}/v1/{}/latest", app.name))
+        .bearer_auth(&token)
+        .timeout(CALL_TIMEOUT)
+        .send()
+        .await
+        .map_err(failed)?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        note(state, app_id, "no builds yet").await;
+        return Ok(());
+    }
+    let build: Build = resp
+        .error_for_status()
+        .map_err(failed)?
+        .json()
+        .await
+        .map_err(failed)?;
+    if build.number <= last {
+        sqlx::query(
+            "UPDATE build_sources SET checked_at = datetime('now') WHERE application_id = ?",
+        )
+        .bind(app_id)
+        .execute(&state.pool)
+        .await?;
+        return Ok(());
+    }
+
+    if !state.artifacts.has(&build.sha256) {
+        let mut resp = http
+            .get(format!("{url}/v1/{}/files/{}", app.name, build.sha256))
+            .bearer_auth(&token)
+            .timeout(DOWNLOAD_TIMEOUT)
+            .send()
+            .await
+            .map_err(failed)?
+            .error_for_status()
+            .map_err(failed)?;
+        // Kept only if it hashes to the announced value.
+        let mut pending = state.artifacts.begin_verified(&build.sha256).await?;
+        while let Some(chunk) = resp.chunk().await.map_err(failed)? {
+            pending.write(&chunk).await?;
+        }
+        pending.commit().await?;
+    }
+
+    // Before deploying, so a build that breaks is not tried every minute.
+    sqlx::query("UPDATE build_sources SET last_number = ? WHERE application_id = ?")
+        .bind(build.number)
+        .bind(app_id)
+        .execute(&state.pool)
+        .await?;
+    let hash = format!("sha256:{}", build.sha256);
+    let short = build.commit.get(..7).unwrap_or(&build.commit);
+    let label = format!("build {} ({short})", build.number);
+    if current.as_deref() == Some(hash.as_str()) {
+        note(state, app_id, &format!("{label} is already deployed")).await;
+        return Ok(());
+    }
+    tracing::info!(app = %app.name, build = build.number, commit = %build.commit, "deploying a new build");
+    let status = match deploy(state, &app, &hash, &label, "app.deploy").await {
+        Ok(status) => status,
+        Err(e) => {
+            note(state, app_id, &format!("{label} failed: {e}")).await;
+            return Ok(());
+        }
+    };
+    let result = match (status.as_str(), &current) {
+        ("failed", Some(previous)) if app.server_id != "local" => {
+            tracing::warn!(app = %app.name, build = build.number, "build did not come up; rolling back");
+            let back = deploy(state, &app, previous, "previous build", "app.rollback").await?;
+            format!("{label} did not come up; went back to the previous build ({back})")
+        }
+        (status, _) => format!("{label}: {status}"),
+    };
+    note(state, app_id, &result).await;
+    Ok(())
+}
+
+fn failed(e: reqwest::Error) -> Error {
+    Error::Internal(format!("build store: {e}"))
+}
+
+/// Deploy and wait for the outcome: `running`, `failed`, or `queued` while the
+/// worker is silent.
+async fn deploy(
+    state: &AppState,
+    app: &Application,
+    hash: &str,
+    label: &str,
+    action: &str,
+) -> Result<String> {
+    if !crate::remote::ensure_local(state, hash).await? {
+        return Err(Error::NotFound(format!("build {hash} is not in the store")));
+    }
+    let (id, _) = deploy_app_hash(state, app, hash).await?;
+    sqlx::query("UPDATE deployments SET resolved_version = ? WHERE id = ?")
+        .bind(label)
+        .bind(&id)
+        .execute(&state.pool)
+        .await?;
+    audit::record(
+        state,
+        Some(&app.org_id),
+        None,
+        Some(&app.id),
+        action,
+        Some("deployment"),
+        Some(&id),
+        Some(&serde_json::json!({"artifact": hash, "version": label, "via": "builds"}).to_string()),
+    )
+    .await?;
+    let mut status = String::new();
+    for _ in 0..REPORT_POLLS {
+        status = sqlx::query_scalar("SELECT status FROM deployments WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&state.pool)
+            .await?;
+        if status != "queued" {
+            break;
+        }
+        tokio::time::sleep(REPORT_EVERY).await;
+    }
+    Ok(status)
+}
+
+/// Make an app follow a build store, starting with its newest build.
+pub async fn set(state: &AppState, app: &Application, url: &str, token: &str) -> Result<()> {
+    if app.kind != "service" || app.command.is_some() {
+        return Err(Error::BadRequest(
+            "only apps that run a prebuilt binary can follow builds".into(),
+        ));
+    }
+    let url = url.trim_end_matches('/');
+    if !url.starts_with("https://") {
+        return Err(Error::BadRequest(
+            "the build store URL must start with https://".into(),
+        ));
+    }
+    if token.is_empty() {
+        return Err(Error::BadRequest("the token is empty".into()));
+    }
+    sqlx::query(
+        "INSERT INTO build_sources (application_id, url, token_enc) VALUES (?, ?, ?) \
+         ON CONFLICT(application_id) DO UPDATE SET url = excluded.url, \
+         token_enc = excluded.token_enc",
+    )
+    .bind(&app.id)
+    .bind(url)
+    .bind(state.secrets.seal(token)?)
+    .execute(&state.pool)
+    .await?;
+    Ok(())
+}

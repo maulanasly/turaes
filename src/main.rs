@@ -9,10 +9,12 @@ mod auth;
 mod authz;
 mod backup;
 mod bootstrap;
+mod builds;
 mod cli;
 mod commands;
 mod edge;
 mod exec_policy;
+mod follow;
 mod gc;
 mod grpc;
 mod grpc_tls;
@@ -54,6 +56,27 @@ async fn main() {
         return;
     }
 
+    // Runs on a public host without a database or any control-plane settings.
+    if let Some(Command::Builds {
+        dir,
+        bind,
+        url,
+        read_token_sha256,
+        sources,
+    }) = &cli.command
+    {
+        let sources = builds::parse_sources(sources).unwrap_or_else(|e| fatal(e));
+        let cfg = builds::BuildsConfig {
+            dir: dir.clone(),
+            url: url.trim_end_matches('/').to_string(),
+            read_token_sha256: read_token_sha256.to_ascii_lowercase(),
+            sources,
+            issuer: "https://token.actions.githubusercontent.com".into(),
+        };
+        builds::run(cfg, bind).await.unwrap_or_else(|e| fatal(e));
+        return;
+    }
+
     let load = match cli.command {
         Some(Command::Agent { .. } | Command::Edge { .. }) => Config::load_node,
         _ => Config::load,
@@ -65,7 +88,9 @@ async fn main() {
 
     match cli.command.unwrap_or(Command::Serve) {
         // Handled before Config::load above (config-free by design).
-        Command::ServeStatic { .. } => unreachable!("serve-static runs before config load"),
+        Command::ServeStatic { .. } | Command::Builds { .. } => {
+            unreachable!("runs before config load")
+        }
         Command::Migrate => {
             let pool = db::connect(&cfg.database.url)
                 .await
@@ -844,6 +869,7 @@ async fn serve(cfg: Arc<Config>) {
         });
     }
     tokio::spawn(monitor::run(state.clone()));
+    tokio::spawn(follow::run(state.clone()));
     if let Some(r2) = state.r2.clone() {
         tokio::spawn(remote::run(state.clone(), r2));
     }

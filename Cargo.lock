@@ -3900,6 +3900,7 @@ version = "0.1.0"
 dependencies = [
  "axum 0.8.9",
  "axum-extra",
+ "base64 0.22.1",
  "chrono",
  "clap",
  "cookie",

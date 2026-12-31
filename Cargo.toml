@@ -152,6 +152,7 @@ tonic-build = "0.12"
 protoc-bin-vendored = "3"
 
 [dev-dependencies]
+base64.workspace = true
 tower.workspace = true
 http-body-util = "0.1"
 tempfile = "3"

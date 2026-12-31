@@ -18,6 +18,10 @@ use turaes_runtime::{AppSpec, Deployer, RunState};
 use crate::grpc::pb;
 use crate::routes::apps::runtime_for;
 
+/// How long a deployed app may take to answer its health check. The agent does
+/// nothing else meanwhile.
+const HEALTHY_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 45 });
+
 /// Per-app sampling state (resource deltas + visitor counters).
 #[derive(Default)]
 struct MetricsMemo {
@@ -211,17 +215,19 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
                     let outcome = if deploying {
                         reconcile(&cfg, &store, &http, &http_base, &agent_token, app).await
                     } else {
-                        lifecycle(&cfg, &store, app).await
+                        lifecycle(&cfg, &store, app)
+                            .await
+                            .map(|state| (state, String::new()))
                     };
                     let (state, message) = match outcome {
-                        Ok(state) => {
+                        Ok(result) => {
                             if deploying {
                                 deployed.insert(app.name.clone(), wanted.deployment.clone());
                             }
                             applied.insert(app.name.clone(), wanted);
                             // Health is judged afresh after a stop or start.
                             memo.remove(&app.name);
-                            (state, String::new())
+                            result
                         }
                         Err(e) => ("failed".to_string(), e.to_string()),
                     };
@@ -487,7 +493,7 @@ async fn reconcile(
     http_base: &str,
     agent_token: &str,
     app: &pb::DesiredApp,
-) -> Result<String> {
+) -> Result<(String, String)> {
     let hash = &app.artifact_hash;
     if !store.has(hash) {
         fetch_artifact(store, http, http_base, agent_token, hash).await?;
@@ -498,7 +504,27 @@ async fn reconcile(
     let env: BTreeMap<String, String> = app.env.clone().into_iter().collect();
     let runtime = runtime_for(cfg, &app.runtime);
     let out = Deployer::new(runtime).deploy(&spec, &env).await?;
-    Ok(out.state.as_status().to_string())
+    if out.state != RunState::Running || app.port == 0 || app.health_path.is_empty() {
+        return Ok((out.state.as_status().to_string(), String::new()));
+    }
+    // A process that started is not yet an app that works.
+    let url = format!("http://127.0.0.1:{}{}", app.port, app.health_path);
+    let started = Instant::now();
+    loop {
+        let outcome = health::probe(http, &url, Duration::from_secs(3)).await;
+        if outcome.is_healthy() {
+            return Ok(("running".into(), String::new()));
+        }
+        if started.elapsed() > HEALTHY_WITHIN {
+            let why = outcome.error_message.unwrap_or_default();
+            let limit = HEALTHY_WITHIN.as_secs();
+            return Ok((
+                "failed".into(),
+                format!("{} did not answer within {limit}s: {why}", app.health_path),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 /// Stop an installed app, or (re)start it without installing anything.

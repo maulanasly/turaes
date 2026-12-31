@@ -66,6 +66,12 @@ pub async fn run(state: &AppState, cmd: AppCommand, org: Option<&str>, json: boo
         }
         AppCommand::Deploy { name } => deploy(state, &org_id, &name).await,
         AppCommand::Rollback { name } => rollback(state, &org_id, &name).await,
+        AppCommand::Follow {
+            name,
+            url,
+            token_file,
+            off,
+        } => follow(state, &org_id, &name, url.zip(token_file), off).await,
         AppCommand::Remove { name } => remove(state, &org_id, &name).await,
         AppCommand::List => list(&state.pool, &org_id, json).await,
         AppCommand::Show { name } => show(state, &org_id, &name, json).await,
@@ -683,6 +689,64 @@ async fn rollback(state: &AppState, org_id: &str, name: &str) -> Result<()> {
         previous,
         out.state.as_status()
     );
+    Ok(())
+}
+
+async fn follow(
+    state: &AppState,
+    org_id: &str,
+    name: &str,
+    source: Option<(String, std::path::PathBuf)>,
+    off: bool,
+) -> Result<()> {
+    let app = secrets_app(state, org_id, name).await?;
+    let changed = match (&source, off) {
+        (Some((url, token_file)), _) => {
+            let token = tokio::fs::read_to_string(token_file).await?;
+            crate::follow::set(state, &app, url, token.trim()).await?;
+            Some(serde_json::json!({"url": url, "via": "cli"}))
+        }
+        (None, true) => {
+            sqlx::query("DELETE FROM build_sources WHERE application_id = ?")
+                .bind(&app.id)
+                .execute(&state.pool)
+                .await?;
+            Some(serde_json::json!({"off": true, "via": "cli"}))
+        }
+        (None, false) => None,
+    };
+    if let Some(meta) = changed {
+        audit::record(
+            state,
+            Some(org_id),
+            None,
+            Some(&app.id),
+            "app.follow",
+            Some("application"),
+            Some(&app.id),
+            Some(&meta.to_string()),
+        )
+        .await?;
+    }
+    let row: Option<(String, i64, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT url, last_number, last_result, checked_at FROM build_sources \
+         WHERE application_id = ?",
+    )
+    .bind(&app.id)
+    .fetch_optional(&state.pool)
+    .await?;
+    match row {
+        None => println!("{name} does not follow any builds"),
+        Some((url, number, result, checked)) => {
+            println!("{name} follows {url}");
+            println!("  newest build handled: {number}");
+            println!("  last result: {}", result.as_deref().unwrap_or("none yet"));
+            println!(
+                "  last check (UTC): {}",
+                checked.as_deref().unwrap_or("never")
+            );
+        }
+    }
     Ok(())
 }
 
