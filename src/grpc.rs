@@ -244,6 +244,21 @@ pub async fn push_metrics(
     let server = authenticate(state, &req.agent_token).await?;
     let minute = chrono::Utc::now().format("%Y-%m-%d %H:%M:00").to_string();
 
+    if let Some(host) = req.host {
+        if let Err(e) = crate::monitor::upsert_host_metrics(
+            &state.pool,
+            &server.id,
+            host.cpu_pct,
+            host.mem_bytes as i64,
+            host.mem_total_bytes as i64,
+            &minute,
+        )
+        .await
+        {
+            tracing::warn!(error = %e, "agent server_metrics upsert failed");
+        }
+    }
+
     for m in req.apps {
         let app_id: Option<String> =
             sqlx::query_scalar("SELECT id FROM applications WHERE name = ? AND server_id = ?")
