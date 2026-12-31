@@ -1,0 +1,9 @@
+---
+turaes_allow_http_https: false
+# Fleet traffic arrives through the tunnel, never from a shared subnet.
+turaes_vpc_subnet: ""
+
+turaes_vpn_port: 51820
+turaes_vpn_address: 10.77.0.2
+turaes_vpn_control_address: 10.77.0.1
+turaes_vpn_artifact_port: 8788

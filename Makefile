@@ -1,6 +1,6 @@
 .PHONY: help run dev test test-all lint fmt fmt-check build verify clean migrate proxy-check
 .PHONY: ansible-deps ansible-lint ansible-syntax ansible-check ansible-verify ansible-provision
-.PHONY: ansible-agent ansible-join ansible-edge ansible-first-app ansible-vault-edit ansible-vault-view
+.PHONY: ansible-agent ansible-join ansible-vpn-worker ansible-edge ansible-first-app ansible-vault-edit ansible-vault-view
 
 CARGO ?= cargo
 ANSIBLE_DIR ?= deploy/ansible
@@ -66,7 +66,7 @@ ansible-lint: ## Lint the playbooks/roles
 	cd $(ANSIBLE_DIR) && ansible-lint .
 
 ansible-syntax: ## Syntax-check all playbooks (against the example inventory)
-	cd $(ANSIBLE_DIR) && for pb in provision agent join edge; do ansible-playbook --syntax-check -i inventory/hosts.example.yml "playbooks/$$pb.yml"; done
+	cd $(ANSIBLE_DIR) && for pb in provision agent join edge vpn-worker; do ansible-playbook --syntax-check -i inventory/hosts.example.yml "playbooks/$$pb.yml"; done
 
 ansible-check: ## Dry-run against the host (connects, changes nothing)
 	cd $(ANSIBLE_DIR) && ansible-playbook --check playbooks/provision.yml
@@ -81,6 +81,9 @@ ansible-agent: ## Prep worker nodes for the agent (SSH key + hardening)
 
 ansible-join: ## Register + bootstrap workers from the control plane
 	cd $(ANSIBLE_DIR) && ansible-playbook playbooks/join.yml
+
+ansible-vpn-worker: ## Set up workers that join over WireGuard
+	cd $(ANSIBLE_DIR) && ansible-playbook playbooks/vpn-worker.yml
 
 ansible-edge: ## Provision edge nodes
 	cd $(ANSIBLE_DIR) && ansible-playbook playbooks/edge.yml

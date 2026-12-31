@@ -1,0 +1,84 @@
+---
+- name: Install WireGuard tools
+  ansible.builtin.apt:
+    name: wireguard-tools
+    state: present
+
+- name: Generate the WireGuard key
+  ansible.builtin.shell:
+    cmd: umask 077 && wg genkey > /etc/wireguard/turaes.key
+    creates: /etc/wireguard/turaes.key
+
+- name: Read the WireGuard public key
+  ansible.builtin.shell:
+    cmd: wg pubkey < /etc/wireguard/turaes.key
+  register: vpn_agent_pubkey
+  changed_when: false
+
+- name: Allow WireGuard through the firewall
+  community.general.ufw:
+    rule: allow
+    port: "{{ turaes_vpn_port }}"
+    proto: udp
+
+- name: Configure the tunnel
+  ansible.builtin.template:
+    src: wg-turaes.conf.j2
+    dest: /etc/wireguard/wg-turaes.conf
+    owner: root
+    group: root
+    mode: "0600"
+  notify: Restart the tunnel
+
+- name: Start the tunnel
+  ansible.builtin.systemd_service:
+    name: wg-quick@wg-turaes
+    enabled: true
+    state: started
+
+- name: Install the turaes binary
+  ansible.builtin.copy:
+    src: "{{ turaes_agent_binary_src }}"
+    dest: "{{ turaes_bin_dir }}/turaes"
+    owner: root
+    group: root
+    mode: "0755"
+  notify: Restart the agent
+
+- name: Create the config directory
+  ansible.builtin.file:
+    path: "{{ turaes_config_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Write the agent environment
+  ansible.builtin.template:
+    src: agent.env.j2
+    dest: "{{ turaes_config_dir }}/agent.env"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+  notify: Restart the agent
+
+- name: Install the agent service
+  ansible.builtin.template:
+    src: turaes-agent.service.j2
+    dest: /etc/systemd/system/turaes-agent.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart the agent
+
+- name: Start the agent
+  ansible.builtin.systemd_service:
+    name: turaes-agent
+    daemon_reload: true
+    enabled: true
+    state: started
+
+- name: Show the key for deploy/vpn-control.sh
+  ansible.builtin.debug:
+    msg: "WireGuard public key: {{ vpn_agent_pubkey.stdout }}"

@@ -54,7 +54,11 @@ async fn main() {
         return;
     }
 
-    let cfg = match Config::load(cli.config.as_deref()) {
+    let load = match cli.command {
+        Some(Command::Agent { .. } | Command::Edge { .. }) => Config::load_node,
+        _ => Config::load,
+    };
+    let cfg = match load(cli.config.as_deref()) {
         Ok(cfg) => Arc::new(cfg),
         Err(e) => fatal(e),
     };
