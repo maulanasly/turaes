@@ -18,6 +18,8 @@ pub struct AppState {
     pub pool: SqlitePool,
     /// Content-addressed artifact store.
     pub artifacts: ArtifactStore,
+    /// Cloudflare R2, when configured.
+    pub r2: Option<Arc<crate::r2::R2>>,
     /// Session token issuer.
     pub issuer: TokenIssuer,
     /// Secret sealer for app environment variables.
@@ -56,6 +58,11 @@ impl AppState {
         self.key_lock(&format!("create:{org_id}")).await
     }
 
+    /// Download a missing artifact once, however many requests want it.
+    pub async fn artifact_lock(&self, hex: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        self.key_lock(&format!("artifact:{hex}")).await
+    }
+
     /// Build state from configuration and a database pool.
     pub fn new(cfg: Arc<Config>, pool: SqlitePool) -> Self {
         let auth_disabled = cfg!(debug_assertions)
@@ -70,6 +77,7 @@ impl AppState {
         }
         Self {
             artifacts: ArtifactStore::new(&cfg.runtime.artifact_dir),
+            r2: crate::r2::R2::from_config(&cfg.r2).map(Arc::new),
             issuer: if cfg.auth.secret_previous.is_empty() {
                 TokenIssuer::new(&cfg.auth.jwt_secret, cfg.auth.session_ttl_days)
             } else {

@@ -75,10 +75,11 @@ clap = { version = "4", features = ["derive", "env"] }
 
 # auth / crypto
 jsonwebtoken = "9"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 rand = "0.8"
 sha2 = "0.10"
 hkdf = "0.12"
+hmac = "0.12"
 aes-gcm = "0.10"
 base64 = "0.22"
 urlencoding = "2"
@@ -114,6 +115,7 @@ futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+hmac.workspace = true
 
 sqlx.workspace = true
 

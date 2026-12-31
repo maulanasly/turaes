@@ -19,9 +19,6 @@ pub async fn download(
     Extension(user): Extension<CurrentUser>,
     Path(hash): Path<String>,
 ) -> Result<Response> {
-    if !state.artifacts.has(&hash) {
-        return Err(Error::NotFound(format!("artifact {hash}")));
-    }
     let orgs = user.org_ids();
     if orgs.is_empty() {
         return Err(Error::NotFound(format!("artifact {hash}")));
@@ -38,6 +35,9 @@ pub async fn download(
     }
     let hits: i64 = q.fetch_one(&state.pool).await?;
     if hits == 0 {
+        return Err(Error::NotFound(format!("artifact {hash}")));
+    }
+    if !crate::remote::ensure_local(&state, &hash).await? {
         return Err(Error::NotFound(format!("artifact {hash}")));
     }
     let path = state.artifacts.path_for(&hash)?;

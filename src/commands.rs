@@ -660,7 +660,7 @@ async fn rollback(state: &AppState, org_id: &str, name: &str) -> Result<()> {
     let previous = apps::select_previous_artifact(&hashes).ok_or_else(|| {
         Error::BadRequest("no previous build to roll back to (deploy at least twice first)".into())
     })?;
-    if !state.artifacts.has(&previous) {
+    if !crate::remote::ensure_local(state, &previous).await? {
         return Err(Error::NotFound(format!(
             "build {previous} is no longer in the store"
         )));

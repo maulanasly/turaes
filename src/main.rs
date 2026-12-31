@@ -17,6 +17,8 @@ mod gc;
 mod grpc;
 mod grpc_tls;
 mod monitor;
+mod r2;
+mod remote;
 mod routes;
 mod secrets;
 mod security;
@@ -135,7 +137,14 @@ async fn main() {
             .await
             .unwrap_or_else(|e| fatal(e));
         }
-        Command::Backup => {
+        Command::Backup { list_remote: true } => {
+            let r2 = r2::R2::from_config(&cfg.r2)
+                .unwrap_or_else(|| fatal("R2 is not configured (set TURAES_R2_*)"));
+            for name in remote::list_backups(&r2).await.unwrap_or_else(|e| fatal(e)) {
+                println!("{name}");
+            }
+        }
+        Command::Backup { list_remote: false } => {
             let pool = db::connect(&cfg.database.url)
                 .await
                 .unwrap_or_else(|e| fatal(e));
@@ -147,6 +156,14 @@ async fn main() {
                 "pruned {pruned} old snapshot(s), retaining {}",
                 cfg.backup.retain
             );
+            if let Some(r2) = r2::R2::from_config(&cfg.r2) {
+                match remote::sync_backups(&cfg, &r2, std::time::Duration::ZERO).await {
+                    Ok(n) => println!("copied {n} snapshot(s) to R2"),
+                    Err(e) => fatal(format!(
+                        "the local snapshot is fine, but copying it to R2 failed: {e}"
+                    )),
+                }
+            }
         }
         Command::Restore { file, force } => {
             if !force {
@@ -156,6 +173,16 @@ async fn main() {
                 );
             }
             let dest = backup::db_path(&cfg.database.url).unwrap_or_else(|e| fatal(e));
+            let file = match file.to_str().and_then(|f| f.strip_prefix("r2:")) {
+                Some(name) => {
+                    let r2 = r2::R2::from_config(&cfg.r2)
+                        .unwrap_or_else(|| fatal("R2 is not configured (set TURAES_R2_*)"));
+                    remote::fetch_backup(&cfg, &r2, name)
+                        .await
+                        .unwrap_or_else(|e| fatal(e))
+                }
+                None => file,
+            };
             backup::restore_file(&file, &dest).unwrap_or_else(|e| fatal(e));
             println!("restored {} from {}", dest.display(), file.display());
             println!("start turaes again: systemctl start turaes");
@@ -206,6 +233,9 @@ async fn main() {
                 report.blobs_kept,
                 report.rows_expired
             );
+            if state.r2.is_some() {
+                println!("R2: removed {} artifact(s)", report.remote_removed);
+            }
         }
         Command::Serve => serve(cfg).await,
     }
@@ -568,6 +598,13 @@ async fn doctor(cfg: &Config, json: bool) -> turaes_core::Result<()> {
         }
     }
 
+    if let Some(r2) = r2::R2::from_config(&cfg.r2) {
+        checks.push(match r2.check().await {
+            Ok(()) => check_ok("r2", format!("{} is readable and writable", cfg.r2.bucket)),
+            Err(e) => check_fail("r2", e.to_string()),
+        });
+    }
+
     let failed = checks.iter().filter(|c| !c.ok).count();
     if json {
         println!(
@@ -628,6 +665,14 @@ async fn doctor(cfg: &Config, json: bool) -> turaes_core::Result<()> {
     println!(
         "  artifacts         {artifact_files} file(s), {} in store",
         human_bytes(artifact_bytes)
+    );
+    println!(
+        "  r2                {}",
+        if cfg.r2.enabled() {
+            format!("{}/{}", cfg.r2.bucket, cfg.r2.prefix)
+        } else {
+            "(unset, artifacts and backups stay on this server)".into()
+        }
     );
     println!(
         "  seal              v1 HKDF-SHA256 (previous secret {})",
@@ -795,6 +840,9 @@ async fn serve(cfg: Arc<Config>) {
         });
     }
     tokio::spawn(monitor::run(state.clone()));
+    if let Some(r2) = state.r2.clone() {
+        tokio::spawn(remote::run(state.clone(), r2));
+    }
 
     if cfg.grpc.enabled {
         let grpc_state = state.clone();

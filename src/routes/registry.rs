@@ -1481,6 +1481,10 @@ pub async fn delete_artifact(
         if let Ok(path) = state.artifacts.path_for(&prefixed) {
             let _ = tokio::fs::remove_file(path).await;
         }
+        // The monthly gc retries a failed delete.
+        if let Err(e) = crate::remote::delete_artifact(&state, &bare).await {
+            tracing::warn!(hash = %bare, error = %e, "failed to delete artifact from R2");
+        }
     }
     audit::record(
         &state,

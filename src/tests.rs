@@ -8171,3 +8171,330 @@ async fn artifact_gc_keeps_recent_unreleased_pushes() {
     crate::gc::collect_artifacts(&state, false).await.unwrap();
     assert!(!state.artifacts.has(&hash));
 }
+
+/// In-memory stand-in for R2: path-style objects, listing, and the payload
+/// hash check that makes R2 refuse corrupted uploads.
+#[derive(Clone, Default)]
+struct FakeR2 {
+    objects: Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>,
+    down: Arc<std::sync::atomic::AtomicBool>,
+    gets: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl FakeR2 {
+    async fn start(&self) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let router = axum::Router::new()
+            .fallback(Self::handle)
+            .layer(axum::extract::DefaultBodyLimit::disable())
+            .with_state(self.clone());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        url
+    }
+
+    async fn handle(
+        axum::extract::State(fake): axum::extract::State<FakeR2>,
+        req: Request<Body>,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::Ordering;
+        let (parts, body) = req.into_parts();
+        let body = body.collect().await.unwrap().to_bytes();
+        let sha = parts.headers["x-amz-content-sha256"].to_str().unwrap();
+        assert!(parts.headers.contains_key("authorization"));
+        if fake.down.load(Ordering::SeqCst) {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        let key = parts.uri.path().trim_start_matches("/builds").to_string();
+        let key = key.trim_start_matches('/').to_string();
+        let mut objects = fake.objects.lock().unwrap();
+        match parts.method.as_str() {
+            "PUT" if sha256_hex(&body) != sha => (
+                StatusCode::BAD_REQUEST,
+                "<Error><Code>XAmzContentSHA256Mismatch</Code></Error>",
+            )
+                .into_response(),
+            "PUT" => {
+                objects.insert(key, body.to_vec());
+                StatusCode::OK.into_response()
+            }
+            "DELETE" => {
+                objects.remove(&key);
+                StatusCode::NO_CONTENT.into_response()
+            }
+            "GET" if key.is_empty() => {
+                // Two per page, to exercise paging.
+                let query = parts.uri.query().unwrap();
+                let arg = |name: &str| {
+                    query
+                        .split('&')
+                        .find_map(|p| p.strip_prefix(&format!("{name}=")))
+                        .map(|v| urlencoding::decode(v).unwrap().into_owned())
+                        .unwrap_or_default()
+                };
+                let (prefix, after) = (arg("prefix"), arg("start-after"));
+                let all: Vec<&String> = objects
+                    .keys()
+                    .filter(|k| k.starts_with(&prefix) && **k > after)
+                    .collect();
+                let keys: String = all
+                    .iter()
+                    .take(2)
+                    .map(|k| format!("<Contents><Key>{k}</Key></Contents>"))
+                    .collect();
+                format!(
+                    "<ListBucketResult><IsTruncated>{}</IsTruncated>{keys}</ListBucketResult>",
+                    all.len() > 2
+                )
+                .into_response()
+            }
+            _ => {
+                if parts.method == "GET" {
+                    fake.gets.fetch_add(1, Ordering::SeqCst);
+                }
+                match objects.get(&key) {
+                    Some(bytes) => bytes.clone().into_response(),
+                    None => (
+                        StatusCode::NOT_FOUND,
+                        "<Error><Code>NoSuchKey</Code></Error>",
+                    )
+                        .into_response(),
+                }
+            }
+        }
+    }
+
+    fn keys(&self) -> Vec<String> {
+        self.objects.lock().unwrap().keys().cloned().collect()
+    }
+}
+
+/// State whose artifacts and backups go to a fresh [`FakeR2`].
+async fn r2_state(dir: &std::path::Path) -> (AppState, FakeR2, Arc<crate::r2::R2>) {
+    let fake = FakeR2::default();
+    let mut state = test_state(dir).await;
+    let mut cfg = (*state.cfg).clone();
+    cfg.r2.endpoint = fake.start().await;
+    cfg.r2.bucket = "builds".into();
+    cfg.r2.access_key_id = "id".into();
+    cfg.r2.secret_access_key = "secret".into();
+    cfg.r2.backup_retain = 3;
+    cfg.validate().unwrap();
+    let r2 = Arc::new(crate::r2::R2::from_config(&cfg.r2).unwrap());
+    state.r2 = Some(r2.clone());
+    state.cfg = Arc::new(cfg);
+    (state, fake, r2)
+}
+
+/// Store bytes and register them as a recent push of the default org.
+async fn push_blob(state: &AppState, bytes: &[u8]) -> (String, std::path::PathBuf) {
+    let hash = format!("sha256:{}", sha256_hex(bytes));
+    let path = state.artifacts.store_bytes(&hash, bytes).await.unwrap();
+    sqlx::query("INSERT INTO artifacts (id, org_id, hash) VALUES (?, 'default', ?)")
+        .bind(&hash)
+        .bind(&hash)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    (hash, path)
+}
+
+#[tokio::test]
+async fn r2_round_trip_uploads_drops_and_restores_artifacts() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let (state, fake, r2) = r2_state(dir.path()).await;
+    r2.check().await.unwrap();
+    assert!(fake.keys().is_empty(), "the check cleans up after itself");
+
+    let (hash, path) = push_blob(&state, b"build one").await;
+    let (_, fresh) = push_blob(&state, b"build two").await;
+    let stray = format!("sha256:{}", sha256_hex(b"stray"));
+    state.artifacts.store_bytes(&stray, b"stray").await.unwrap();
+
+    // An outage reports an error, keeps every file, and the next pass recovers.
+    fake.down.store(true, Ordering::SeqCst);
+    assert!(crate::remote::upload_artifacts(&state, &r2).await.is_err());
+    age_file(&path, 31 * 24);
+    assert_eq!(
+        crate::remote::drop_unused_local(&state, &r2).await.unwrap(),
+        0
+    );
+    assert!(path.is_file(), "never dropped before R2 has it");
+    fake.down.store(false, Ordering::SeqCst);
+    assert_eq!(
+        crate::remote::upload_artifacts(&state, &r2).await.unwrap(),
+        2,
+        "unreferenced blobs are not uploaded"
+    );
+    assert_eq!(
+        crate::remote::upload_artifacts(&state, &r2).await.unwrap(),
+        0
+    );
+
+    // Only the copy unused for longer than cache_days goes.
+    assert_eq!(
+        crate::remote::drop_unused_local(&state, &r2).await.unwrap(),
+        1
+    );
+    assert!(!path.exists());
+    assert!(fresh.is_file());
+
+    // Concurrent requests share one download, and the file is runnable again.
+    let (a, b) = tokio::join!(
+        crate::remote::ensure_local(&state, &hash),
+        crate::remote::ensure_local(&state, &hash)
+    );
+    assert!(a.unwrap() && b.unwrap());
+    assert_eq!(fake.gets.load(Ordering::SeqCst), 1);
+    assert_eq!(std::fs::read(&path).unwrap(), b"build one");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o111, 0o111);
+    }
+
+    // Unknown and malformed hashes are "not found", not errors.
+    let missing = format!("sha256:{}", sha256_hex(b"never stored"));
+    assert!(!crate::remote::ensure_local(&state, &missing).await.unwrap());
+    assert!(!crate::remote::ensure_local(&state, "cmd:x").await.unwrap());
+}
+
+#[tokio::test]
+async fn r2_never_trusts_tampered_or_vanished_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, fake, r2) = r2_state(dir.path()).await;
+    let (hash, path) = push_blob(&state, b"genuine").await;
+    crate::remote::upload_artifacts(&state, &r2).await.unwrap();
+    let key = fake.keys()[0].clone();
+    assert_eq!(
+        key,
+        format!("turaes/artifacts/sha256/{}", sha256_hex(b"genuine"))
+    );
+
+    // Object gone from the bucket: keep the local copy and upload it again.
+    fake.objects.lock().unwrap().clear();
+    age_file(&path, 31 * 24);
+    assert_eq!(
+        crate::remote::drop_unused_local(&state, &r2).await.unwrap(),
+        0
+    );
+    assert!(path.is_file());
+    assert_eq!(
+        crate::remote::upload_artifacts(&state, &r2).await.unwrap(),
+        1
+    );
+
+    // Object swapped in the bucket: refused, nothing lands in the store.
+    std::fs::remove_file(&path).unwrap();
+    fake.objects
+        .lock()
+        .unwrap()
+        .insert(key, b"malware".to_vec());
+    assert!(crate::remote::ensure_local(&state, &hash).await.is_err());
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn r2_download_requires_access_and_gc_deletes_remote_copies() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let (state, fake, r2) = r2_state(dir.path()).await;
+    let (hash, path) = push_blob(&state, b"build").await;
+    crate::remote::upload_artifacts(&state, &r2).await.unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let router = app::build_router(state.clone());
+    let get = || {
+        let router = router.clone();
+        let uri = format!("/api/v1/artifacts/{hash}");
+        async move {
+            router
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+        }
+    };
+
+    // No deployment names it: 404 without contacting R2.
+    assert_eq!(get().await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(fake.gets.load(Ordering::SeqCst), 0);
+    sqlx::query(
+        "INSERT INTO applications (id, name, binary_path, port) VALUES ('ra', 'rapp', '/bin/true', 9620)",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO deployments (id, application_id, status, artifact_hash) VALUES ('rd', 'ra', 'running', ?)",
+    )
+    .bind(&hash)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let resp = get().await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"build");
+
+    // gc leaves R2 alone while something references the build...
+    sqlx::query("UPDATE remote_artifacts SET uploaded_at = datetime('now', '-2 hours')")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let report = crate::gc::collect_artifacts(&state, false).await.unwrap();
+    assert_eq!(report.remote_removed, 0);
+    // ...and deletes it afterwards, but not on a dry run.
+    for table in ["deployments", "artifacts"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table}")))
+            .execute(&state.pool)
+            .await
+            .unwrap();
+    }
+    let dry = crate::gc::collect_artifacts(&state, true).await.unwrap();
+    assert_eq!((dry.remote_removed, fake.keys().len()), (1, 1));
+    let report = crate::gc::collect_artifacts(&state, false).await.unwrap();
+    assert_eq!((report.remote_removed, fake.keys().len()), (1, 0));
+}
+
+#[tokio::test]
+async fn r2_keeps_the_newest_backups_and_restores_them() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let (state, fake, r2) = r2_state(dir.path()).await;
+    let backups = dir.path().join("backups");
+    std::fs::create_dir_all(&backups).unwrap();
+    let snap = |day: u32| format!("turaes-2026010{day}T000000Z.db");
+    for day in 1..=5 {
+        std::fs::write(backups.join(snap(day)), format!("day {day}")).unwrap();
+    }
+    std::fs::write(backups.join("pre-migration-20260109T000000Z.db"), b"x").unwrap();
+
+    // A file still being written is left for a later pass.
+    let settle = Duration::from_secs(600);
+    let sync = |settle| crate::remote::sync_backups(&state.cfg, &r2, settle);
+    assert_eq!(sync(settle).await.unwrap(), 0);
+    assert_eq!(sync(Duration::ZERO).await.unwrap(), 3);
+    let listed = crate::remote::list_backups(&r2).await.unwrap();
+    assert_eq!(listed, [snap(3), snap(4), snap(5)]);
+
+    // A new snapshot pushes out the oldest; losing local files deletes nothing.
+    std::fs::write(backups.join(snap(6)), b"day 6").unwrap();
+    assert_eq!(sync(Duration::ZERO).await.unwrap(), 1);
+    std::fs::remove_dir_all(&backups).unwrap();
+    assert_eq!(sync(Duration::ZERO).await.unwrap(), 0);
+    let listed = crate::remote::list_backups(&r2).await.unwrap();
+    assert_eq!(listed, [snap(4), snap(5), snap(6)]);
+    assert_eq!(fake.keys().len(), 3);
+
+    let path = crate::remote::fetch_backup(&state.cfg, &r2, "latest")
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"day 6");
+    for bad in ["../turaes.db", "turaes-20200101T000000Z.db"] {
+        assert!(crate::remote::fetch_backup(&state.cfg, &r2, bad)
+            .await
+            .is_err());
+    }
+}
