@@ -20,6 +20,7 @@
     rule: allow
     port: "{{ turaes_vpn_port }}"
     proto: udp
+  when: turaes_vpn_base
 
 - name: Configure the tunnel
   ansible.builtin.template:

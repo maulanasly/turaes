@@ -154,6 +154,11 @@ it copies the control plane's own binary over SSH.
 4. On the control plane, run `deploy/vpn-control.sh` with that key
    (`--help` lists the options). The worker then appears under Servers.
 
+Every further worker needs its own `turaes_vpn_address` (10.77.0.3 and up),
+passed to `vpn-control.sh` as `--peer-address`. For a server that already runs
+other things, set `turaes_vpn_base: false`: that skips updates, firewall and SSH
+hardening, which could lock out existing users or close ports in use.
+
 The worker can reach only the gRPC port and artifact downloads on the control
 plane, not the dashboard.
 
