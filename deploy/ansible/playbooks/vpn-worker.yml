@@ -20,5 +20,6 @@
           turaes_agent_binary_src, and export TURAES_AGENT_TOKEN.
 
   roles:
-    - base
-    - vpn_agent
+    - role: base
+      when: turaes_vpn_base
+    - role: vpn_agent
