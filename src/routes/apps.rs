@@ -21,6 +21,7 @@ use turaes_runtime::{AppSpec, DeployOutcome, Deployer, RunState, Runtime, Slot};
 
 use crate::audit;
 use crate::authz::{self, CurrentUser, Role};
+use crate::extract::OptionalJson;
 use crate::routes::app_validation::{self, CheckedDraft, PreflightReport};
 use crate::routes::quotas;
 use crate::routes::registry::{self, DeployBody};
@@ -1165,17 +1166,14 @@ pub async fn deploy(
     State(state): State<AppState>,
     Extension(user): Extension<CurrentUser>,
     Path((org, id)): Path<(String, String)>,
-    body: Option<Json<DeployBody>>,
+    OptionalJson(body): OptionalJson<DeployBody>,
 ) -> Result<Json<serde_json::Value>> {
     let org_id = authz::authorize_org(&state, &user, &org, Role::Developer).await?;
     let app = fetch_org_app(&state.pool, &org_id, &id).await?;
     // A body naming neither version nor channel is the classic redeploy.
-    let pinned = body.and_then(|b| {
-        let b = b.0;
-        match (b.version, b.channel) {
-            (None, None) => None,
-            (version, channel) => Some((version, channel)),
-        }
+    let pinned = body.and_then(|b| match (b.version, b.channel) {
+        (None, None) => None,
+        (version, channel) => Some((version, channel)),
     });
     let (dep_id, out, version) = match pinned {
         None => {
@@ -1866,7 +1864,7 @@ pub async fn rollback(
     State(state): State<AppState>,
     Extension(user): Extension<CurrentUser>,
     Path((org, id)): Path<(String, String)>,
-    body: Option<Json<RollbackBody>>,
+    OptionalJson(body): OptionalJson<RollbackBody>,
 ) -> Result<Json<serde_json::Value>> {
     let org_id = authz::authorize_org(&state, &user, &org, Role::Developer).await?;
     let app = fetch_org_app(&state.pool, &org_id, &id).await?;
@@ -1880,10 +1878,7 @@ pub async fn rollback(
     }
     // Static trees live in the slot directories, not the artifact store.
     if app.kind == "static" {
-        if body
-            .as_ref()
-            .is_some_and(|Json(b)| b.artifact_hash.is_some())
-        {
+        if body.as_ref().is_some_and(|b| b.artifact_hash.is_some()) {
             return Err(Error::FieldValidation {
                 field: "artifact_hash".into(),
                 detail: "static rollback switches to the previous retained slot; an explicit build target is not supported".into(),
@@ -1915,14 +1910,19 @@ pub async fn rollback(
             detail: "command apps do not retain previous argv configurations; restore the desired command in turaes.yaml, run turaes apply, then deploy".into(),
         });
     }
-    let target = body.as_ref().and_then(|Json(b)| b.artifact_hash.clone());
-    let force = body.as_ref().is_some_and(|Json(b)| b.force == Some(true));
+    let target = body.as_ref().and_then(|b| b.artifact_hash.clone());
+    let force = body.as_ref().is_some_and(|b| b.force == Some(true));
     let previous = match target {
         Some(hash) => hash,
         None => {
             let hashes: Vec<String> = sqlx::query_scalar(
+                // The newest is what to leave, so it counts even if it failed.
+                // Going back to an older one that failed helps nobody.
                 "SELECT artifact_hash FROM deployments \
-                 WHERE application_id = ? AND artifact_hash IS NOT NULL ORDER BY rowid DESC",
+                 WHERE application_id = ?1 AND artifact_hash IS NOT NULL \
+                   AND (status != 'failed' OR rowid = (SELECT max(rowid) FROM deployments \
+                        WHERE application_id = ?1 AND artifact_hash IS NOT NULL)) \
+                 ORDER BY rowid DESC",
             )
             .bind(&app.id)
             .fetch_all(&state.pool)

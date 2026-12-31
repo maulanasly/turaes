@@ -3,7 +3,10 @@ export async function api(path, options = {}) {
   const res = await fetch(path, {
     credentials: "same-origin",
     ...options,
-    headers: { "content-type": "application/json", ...options.headers },
+    headers: {
+      ...(options.body == null ? {} : { "content-type": "application/json" }),
+      ...options.headers,
+    },
   });
   if (res.status === 401) notifyUnauthorized();
   if (res.status === 204) return null;

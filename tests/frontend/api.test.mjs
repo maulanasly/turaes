@@ -72,7 +72,7 @@ test("api merges caller headers without dropping the JSON default", async () => 
     return new Response(JSON.stringify({ ok: true }), { status: 200 });
   };
   try {
-    await api("/api/v1/test", { headers: { "x-extra": "1" } });
+    await api("/api/v1/test", { method: "POST", body: "{}", headers: { "x-extra": "1" } });
     assert.equal(seen.headers["content-type"], "application/json");
     assert.equal(seen.headers["x-extra"], "1");
     assert.equal(seen.credentials, "same-origin");
@@ -100,4 +100,20 @@ test("api notifies unauthorized subscribers on 401 only", async () => {
   } finally {
     globalThis.fetch = previousFetch;
   }
+});
+
+test("only requests with a body are labelled as JSON", async () => {
+  const previousFetch = globalThis.fetch;
+  const sent = [];
+  globalThis.fetch = async (_path, options) => {
+    sent.push(options.headers["content-type"]);
+    return new Response("{}", { status: 200 });
+  };
+  try {
+    await api("/api/v1/test", { method: "POST" });
+    await api("/api/v1/test", { method: "POST", body: "{}" });
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+  assert.deepEqual(sent, [undefined, "application/json"]);
 });
