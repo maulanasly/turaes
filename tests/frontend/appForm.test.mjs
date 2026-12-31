@@ -212,3 +212,15 @@ test("applyTemplate ignores bad kinds and non-objects", () => {
   assert.equal(d2.server_id, "local");
   assert.equal(d2.port, "8000");
 });
+
+test("placement changes are detected, other edits are not", async () => {
+  const { placementChanged } = await import("../../static/js/lib/appForm.js");
+  const app = { kind: "service", port: 8000, server_id: "local", runtime: "systemd" };
+  const same = { port: 8000, server_id: "local", runtime: "systemd", domain: "new.test" };
+  assert.equal(placementChanged(app, same), false);
+  assert.equal(placementChanged(app, { ...same, port: 8001 }), true);
+  assert.equal(placementChanged(app, { ...same, server_id: "w1" }), true);
+  assert.equal(placementChanged(app, { ...same, runtime: "proc" }), true);
+  // Workers have no port field, so the form submits 0 for it.
+  assert.equal(placementChanged({ ...app, kind: "worker", port: 1 }, { ...same, port: 0 }), false);
+});

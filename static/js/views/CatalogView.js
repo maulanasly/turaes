@@ -1,6 +1,8 @@
 import { html } from "../lib/html.js";
 import { useEffect, useState, useCallback, useRef } from "preact/hooks";
-import { navigate } from "../lib/router.js";
+import { pathFor } from "../lib/router.js";
+import { roleAtLeast } from "../lib/access.js";
+import { hostOffline } from "../lib/status.js";
 import { oapi } from "../lib/api.js";
 import { toast } from "../lib/toast.js";
 import { serverName, fmtTime } from "../lib/format.js";
@@ -14,7 +16,7 @@ function matchesQuery(q, ...fields) {
   return fields.some((f) => String(f || "").toLowerCase().includes(needle));
 }
 
-export function CatalogView({ user, servers }) {
+export function CatalogView({ servers, role }) {
   const [catalog, setCatalog] = useState(null);
   const [apps, setApps] = useState(null);
   const [error, setError] = useState(null);
@@ -43,11 +45,6 @@ export function CatalogView({ user, servers }) {
   }, []);
 
   useEffect(() => { load(); }, [load]);
-
-  const useTemplate = (slug, name) => {
-    navigate(`#/apps?template=${encodeURIComponent(slug)}`);
-    toast.info(`Starting “${name}” from a template, review and create it below.`);
-  };
 
   const retry = () => { setError(null); load(); };
 
@@ -89,7 +86,7 @@ export function CatalogView({ user, servers }) {
                   <tbody>
                     ${shownApps.map((a) => html`
                       <tr>
-                        <td data-label="Status"><${StatusBadge} status=${a.status} /></td>
+                        <td data-label="Status"><${StatusBadge} status=${a.status} offline=${hostOffline(servers, a)} /></td>
                         <td data-label="Name"><a class="mono" href=${`#/apps/${a.id}/overview`}>${a.name}</a></td>
                         <td data-label="Server">${serverName(servers, a.server_id)}</td>
                         <td data-label="Updated" class="muted">${fmtTime(a.updated_at)}</td>
@@ -108,9 +105,9 @@ export function CatalogView({ user, servers }) {
                       <div class="stat"><span>Type</span><span>${(kindInfo(t.kind) || {}).label || t.kind}</span></div>
                       <div class="stat"><span>About</span><span>${t.description || "n/a"}</span></div>
                       <div class="controls" style="margin-top:8px">
-                        ${user
-                          ? html`<button class="btn small" onClick=${() => useTemplate(t.slug, t.name)}>Use template</button>`
-                          : html`<span class="muted small">Sign in to use this template.</span>`}
+                        ${roleAtLeast(role, "admin")
+                          ? html`<a class="btn small" href=${pathFor({ view: "newapp", template: t.slug })}>Use template</a>`
+                          : html`<span class="muted small">Needs the admin role.</span>`}
                       </div>
                     </div>`)}
                 </div>`}`}

@@ -24,7 +24,7 @@ test("frontend templates do not contain literal non-breaking-space entities", ()
 test("error-wired inputs carry names so errors can focus them", () => {
   // Every control that renders aria-invalid for a field error must be
   // reachable through form.elements.namedItem(name).
-  for (const file of ["views/AppsView.js", "views/AppDetailView.js"]) {
+  for (const file of ["views/NewAppView.js", "views/AppDetailView.js"]) {
     const src = readFileSync(new URL(`../../static/js/${file}`, import.meta.url), "utf8");
     for (const match of src.matchAll(/<(input|select|textarea)\b([^>]*?)>/g)) {
       const [tag, attrs] = [match[1], match[2]];
@@ -39,7 +39,7 @@ test("error-wired inputs carry names so errors can focus them", () => {
 
 test("topbar uses a flat primary nav with the account section in an avatar menu", () => {
   const src = readFileSync(new URL("../../static/js/app.js", import.meta.url), "utf8");
-  // No grouped clusters: primary nav is Applications + Catalog + Servers.
+  // No grouped clusters: primary nav is Applications + Catalog + Servers + Alerts.
   assert.ok(src.includes('class="nav-list"'), "primary nav renders a flat nav-list");
   assert.ok(!src.includes("nav-group"), "grouped nav clusters are gone");
   assert.ok(!src.includes("nav-label"), "nav section labels are gone");
@@ -52,8 +52,8 @@ test("topbar uses a flat primary nav with the account section in an avatar menu"
   // Single status signal: API reachability wins over fleet counts.
   assert.ok(src.includes("API unreachable"), "API-down has a distinct status");
   assert.ok(!src.includes("${health ? \"Healthy\""), "separate Healthy/Unreachable text is gone");
-  // Triage aid: firing alerts badge on Applications.
-  assert.ok(src.includes("nav-badge"), "Applications carries an attention badge");
+  // Triage aid: firing alerts badge on the Alerts entry it counts.
+  assert.ok(/view="alerts" label="Alerts" badge=/.test(src), "Alerts carries the badge");
   // Catalog is a first-class peer in the primary nav, not the account menu.
   assert.ok(src.includes('view="catalog"'), "Catalog is a primary nav entry");
   // Disclosures stay accessible.
@@ -63,7 +63,7 @@ test("topbar uses a flat primary nav with the account section in an avatar menu"
 
 test("app detail exposes the maintenance toggle and parked hint", () => {
   const src = readFileSync(new URL("../../static/js/views/AppDetailView.js", import.meta.url), "utf8");
-  assert.ok(src.includes("/maintenance"), "detail view calls the maintenance endpoint");
+  assert.ok(/"maintenance", \{ enabled: on \}/.test(src), "detail view calls the maintenance endpoint");
   assert.ok(src.includes("Maintenance on") && src.includes("Maintenance off"), "toggle labels both states");
   assert.ok(src.includes("Visitors see the maintenance page"), "parked hint explains visitor impact");
 });
@@ -134,4 +134,32 @@ test("views render inside an error boundary so nav survives a crash", () => {
     "utf8"
   );
   assert.ok(boundary.includes("getDerivedStateFromError"), "boundary catches render errors");
+});
+
+test("settings inputs are uncontrolled so polls cannot undo edits", () => {
+  // Preact writes `value`/`checked` back to the DOM on every render.
+  const src = readFileSync(new URL("../../static/js/views/AppDetailView.js", import.meta.url), "utf8");
+  const form = src.slice(src.indexOf("function EditForm("), src.indexOf("function Settings("));
+  assert.doesNotMatch(form, /<input[^>]*? (?:value|checked)=\$\{/);
+  assert.match(form, /name="port"[^>]*defaultValue=/);
+});
+
+test("a failed refresh never replaces a loaded page", () => {
+  const detail = readFileSync(new URL("../../static/js/views/AppDetailView.js", import.meta.url), "utf8");
+  assert.ok(detail.includes("if (error && !app)"), "app detail keeps the last data");
+  const server = readFileSync(new URL("../../static/js/views/ServerDetailView.js", import.meta.url), "utf8");
+  assert.ok(server.includes("if (error && !server)"), "server detail keeps the last data");
+});
+
+test("lists poll so status does not go stale", () => {
+  for (const file of ["AppsView", "ServersView", "ServerDetailView", "AlertsView"]) {
+    const src = readFileSync(new URL(`../../static/js/views/${file}.js`, import.meta.url), "utf8");
+    assert.match(src, /setInterval\(/, `${file} polls`);
+  }
+});
+
+test("app sections are links, not half-implemented ARIA tabs", () => {
+  const src = readFileSync(new URL("../../static/js/views/AppDetailView.js", import.meta.url), "utf8");
+  assert.doesNotMatch(src, /role="tab(?:list|panel)?"/);
+  assert.match(src, /<nav class="tabs" aria-label="Application sections">/);
 });

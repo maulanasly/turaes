@@ -7,6 +7,10 @@ const LABELS = {
   failed: "Failed",
   deploying: "Deploying",
   unknown: "Unknown",
+  queued: "Queued",
+  installing: "Installing",
+  starting: "Starting",
+  rolled_back: "Rolled back",
 };
 
 const GLYPHS = {
@@ -16,13 +20,21 @@ const GLYPHS = {
   failed: "✕",
   deploying: "◐",
   unknown: "?",
+  queued: "◌",
+  installing: "◐",
+  starting: "◐",
+  rolled_back: "↶",
 };
 
 export function statusLabel(status) {
   return LABELS[status] || status || "Unknown";
 }
 
-export function StatusBadge({ status }) {
+// `offline` marks a status last reported by a server that is now unreachable.
+export function StatusBadge({ status, offline }) {
+  if (offline) {
+    return html`<span class="badge unknown" title=${`Last reported: ${statusLabel(status)}`}><span aria-hidden="true" class="badge-glyph">?</span>Server offline</span>`;
+  }
   const key = LABELS[status] ? status : "unknown";
   return html`<span class=${"badge " + key}><span aria-hidden="true" class="badge-glyph">${GLYPHS[key]}</span>${statusLabel(status)}</span>`;
 }

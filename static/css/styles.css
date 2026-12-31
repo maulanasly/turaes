@@ -105,13 +105,17 @@ a.brand:hover { text-decoration: none; }
 @media (max-width: 760px) {
   .topbar { gap: 10px; padding: 10px 14px; }
   .menu-toggle { display: inline-block; }
-  .topbar .controls { margin-left: auto; }
+  /* Let the pill drop to its own row while theme and account stay on top. */
+  .topbar .controls { display: contents; }
+  .topbar .theme-toggle { margin-left: auto; }
+  .topbar .fleet-summary { order: 4; }
   .nav { display: none; width: 100%; margin-right: 0; order: 5; }
   .nav.open { display: flex; }
   .nav-list { flex-direction: column; align-items: stretch; width: 100%; gap: 4px; }
   .nav-list li { display: flex; }
   .nav a { padding: 10px 12px; width: 100%; }
-  .avatar-menu { position: fixed; left: 14px; right: 14px; top: auto; min-width: 0; }
+  /* Clears the avatar button, so a second tap can close the menu. */
+  .avatar-menu { position: fixed; left: 14px; right: 14px; top: auto; margin-top: 52px; min-width: 0; }
 }
 
 /* Coarse pointers (touch): meet the 44px minimum target size without
@@ -126,6 +130,7 @@ a.brand:hover { text-decoration: none; }
   .tabs a { padding: 10px 14px; }
   .seg button { padding: 8px 14px; }
   .wizard-steps button { min-height: 44px; }
+  .alert-banner a { display: inline-flex; align-items: center; min-height: 44px; }
   .toast-x { min-width: 44px; min-height: 44px; }
   input, select { min-height: 44px; }
 }
@@ -143,14 +148,11 @@ a.brand:hover { text-decoration: none; }
 .dot.ok { background: var(--ok); }
 .dot.bad { background: var(--bad); }
 .dot.muted { background: var(--muted); }
-.server-block { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px;
-  background: var(--panel-2); min-width: 0; }
-.server-block.offline { border-color: var(--bad); }
-.server-apps { display: grid; gap: 6px; margin-top: 8px; }
+.server-apps { display: grid; gap: 4px; }
 .server-app { display: flex; align-items: center; gap: 8px; font-size: 13px; min-width: 0; }
 .server-app a { overflow-wrap: anywhere; }
 
-.capacity { display: grid; gap: 4px; margin-top: 8px; }
+.capacity { display: grid; gap: 4px; min-width: 150px; }
 .cap-row { display: grid; grid-template-columns: 30px 1fr auto; align-items: center; gap: 6px; font-size: 11px; }
 .cap-track { height: 6px; border-radius: 999px; background: var(--border); overflow: hidden; }
 .cap-fill { height: 100%; background: var(--cpu); border-radius: 999px; }
@@ -158,7 +160,9 @@ a.brand:hover { text-decoration: none; }
 .cap-fill.warn { background: var(--warn); }
 .cap-fill.bad { background: var(--bad); }
 
-main { max-width: 1180px; margin: 22px auto; padding: 0 20px; display: grid; gap: 18px; }
+main { max-width: 1180px; margin: 22px auto; padding: 0 20px; display: grid;
+  /* minmax(0, …) lets wide children scroll or wrap instead of widening the page. */
+  grid-template-columns: minmax(0, 1fr); gap: 18px; }
 
 .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px 18px; }
 .panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
@@ -186,9 +190,24 @@ h3 { font-size: 13px; margin: 0 0 8px; }
 .stat span:first-child { color: var(--muted); }
 
 .notice { border: 1px solid var(--warn); border-radius: 8px; padding: 10px 12px; margin: 0 0 12px; display: grid; gap: 8px; }
-.notice-warning { border-color: var(--warn); }
 .notice-critical { border-color: var(--bad); }
 .notice-critical .panel-head strong { color: var(--bad); }
+
+/* One-line alert banner: severity on the left edge, details on #/alerts. */
+.alert-banner { display: flex; align-items: center; gap: 4px 14px; flex-wrap: wrap;
+  background: var(--panel); border: 1px solid var(--border); border-left: 4px solid var(--warn);
+  border-radius: var(--radius); padding: 8px 14px; }
+.alert-banner strong { color: var(--warn); }
+.alert-banner.notice-critical { border-color: var(--border); border-left-color: var(--bad); }
+.alert-banner.notice-critical strong { color: var(--bad); }
+.alert-lead { min-width: 0; overflow-wrap: anywhere; }
+.alert-all { margin-left: auto; font-weight: 600; white-space: nowrap; }
+
+/* Inline notes: stale data after a failed refresh, and the next thing to do. */
+.stale-note, .next-step { display: flex; align-items: center; justify-content: space-between; gap: 8px 14px;
+  flex-wrap: wrap; border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--panel-2); padding: 10px 12px; margin: 0 0 12px; }
+.stale-note { border-color: var(--warn); }
 
 /* Control-room primitives: status strips, resource rows, timelines and
    section bands replace generic cards where runtime state is the subject. */
@@ -232,6 +251,8 @@ h3 { font-size: 13px; margin: 0 0 8px; }
 .badge.unhealthy, .badge.failed { color: var(--bad); border-color: var(--bad); }
 
 .btn { background: var(--signal); color: var(--signal-ink); border: 0; border-radius: 6px; padding: 7px 13px; font: inherit; font-weight: 700; cursor: pointer; }
+a.btn:not(.login-btn) { display: inline-flex; align-items: center; justify-content: center; }
+a.btn:hover { text-decoration: none; }
 .btn.ghost { background: transparent; color: var(--text); border: 1px solid var(--control-border); }
 .btn.small { padding: 4px 10px; font-size: 12px; }
 .btn.danger { background: var(--bad); }
@@ -290,6 +311,7 @@ input[aria-invalid="true"], select[aria-invalid="true"] { border-color: var(--ba
 
 .detail { display: grid; gap: 14px; }
 .range-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.range-bar + .charts { margin-top: 12px; }
 .seg { display: inline-flex; gap: 2px; border: 1px solid var(--control-border); border-radius: 8px; padding: 2px; background: var(--panel-2); }
 .seg button { border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 12px; font-weight: 600;
   padding: 4px 10px; border-radius: 6px; cursor: pointer; }
@@ -390,6 +412,10 @@ summary { cursor: pointer; color: var(--muted); }
 }
 @media (max-width: 720px) {
   .tabs { flex-wrap: nowrap; overflow-x: auto; }
+  /* Six tabs already scroll here; group captions only push them further off. */
+  .tab-label { display: none; }
+  .tab-group { flex-shrink: 0; }
+  .tab-group + .tab-group { margin-left: 0; padding-left: 4px; }
 }
 
 .menu { position: relative; display: inline-block; }

@@ -8,6 +8,11 @@ export function navigate(path) {
   if (location.hash !== path) location.hash = path;
 }
 
+// Rewrite the current entry (no extra Back step) and still fire hashchange.
+export function replaceRoute(path) {
+  if (location.hash !== path) location.replace(path);
+}
+
 export function useRoute() {
   const [route, setRoute] = useState(() => parseRoute(location.hash));
   useEffect(() => {

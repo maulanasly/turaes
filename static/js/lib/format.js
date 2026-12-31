@@ -84,6 +84,14 @@ export function serverName(servers, id) {
   return s ? s.name : id || "local";
 }
 
+// Options for a server picker. The fleet list is operator-only, so the current
+// placement is added when missing; otherwise the select would submit nothing.
+export function serverOptions(servers, currentId) {
+  const list = servers || [];
+  if (!currentId || list.some((s) => s.id === currentId)) return list;
+  return [{ id: currentId, name: currentId }, ...list];
+}
+
 // Human label for a runtime driver.
 export function runtimeLabel(runtime) {
   if (runtime === "proc") return "turaes (proc)";
