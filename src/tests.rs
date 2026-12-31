@@ -9041,6 +9041,50 @@ async fn followed_app_deploys_new_builds_and_rolls_back() {
     crate::follow::check(&state, "sh").await.unwrap();
     assert_eq!(deployments().await, 3);
 
+    // The Deploy button repeats the build in use instead of going back to the
+    // file the app was registered with, and the build keeps its name.
+    let router = app::build_router(state.clone());
+    let send = |method: &'static str, path: &'static str| {
+        let router = router.clone();
+        async move {
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("/api/v1/orgs/default/apps/sh{path}"))
+                .body(Body::empty())
+                .unwrap();
+            let resp = router.oneshot(request).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            body_json(resp).await
+        }
+    };
+    // Not even when a failed build is the newest, as after a restart of the
+    // control plane halfway through going back.
+    sqlx::query(
+        "INSERT INTO deployments (id, application_id, status, artifact_hash) \
+         VALUES ('bad', 'sh', 'failed', 'sha256:bad')",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let in_use = crate::follow::deployed(&state.pool, "sh").await.unwrap();
+    assert_eq!(in_use, Some(format!("sha256:{good_sum}")));
+    sqlx::query("DELETE FROM deployments WHERE id = 'bad'")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let redeployed = send("POST", "/deploy").await;
+    assert_eq!(redeployed["artifact_hash"], format!("sha256:{good_sum}"));
+    let list = send("GET", "/deployments").await;
+    let names: Vec<&str> = list["deployments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["resolved_version"].as_str().unwrap())
+        .collect();
+    let (one, two) = ("build 1 (0123456)", "build 2 (0123456)");
+    assert_eq!(names, [one, one, two, one]);
+    assert_eq!(send("GET", "").await["builds"]["last_number"], 2);
+
     // A build does not start an app that was stopped.
     sqlx::query("UPDATE applications SET status = 'stopped' WHERE id = 'sh'")
         .execute(&state.pool)
@@ -9052,7 +9096,7 @@ async fn followed_app_deploys_new_builds_and_rolls_back() {
         201
     );
     crate::follow::check(&state, "sh").await.unwrap();
-    assert_eq!(deployments().await, 3);
+    assert_eq!(deployments().await, 4);
 
     sqlx::query("DELETE FROM applications WHERE id = 'sh'")
         .execute(&state.pool)

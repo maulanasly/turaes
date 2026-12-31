@@ -728,22 +728,18 @@ async fn follow(
         )
         .await?;
     }
-    let row: Option<(String, i64, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT url, last_number, last_result, checked_at FROM build_sources \
-         WHERE application_id = ?",
-    )
-    .bind(&app.id)
-    .fetch_optional(&state.pool)
-    .await?;
-    match row {
+    match crate::follow::status(&state.pool, &app.id).await? {
         None => println!("{name} does not follow any builds"),
-        Some((url, number, result, checked)) => {
-            println!("{name} follows {url}");
-            println!("  newest build handled: {number}");
-            println!("  last result: {}", result.as_deref().unwrap_or("none yet"));
+        Some(f) => {
+            println!("{name} follows {}", f.url);
+            println!("  newest build handled: {}", f.last_number);
+            println!(
+                "  last result: {}",
+                f.last_result.as_deref().unwrap_or("none yet")
+            );
             println!(
                 "  last check (UTC): {}",
-                checked.as_deref().unwrap_or("never")
+                f.checked_at.as_deref().unwrap_or("never")
             );
         }
     }

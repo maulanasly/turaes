@@ -1118,7 +1118,10 @@ pub async fn get(
 ) -> Result<Json<serde_json::Value>> {
     let org_id = authz::authorize_org(&state, &user, &org, Role::Viewer).await?;
     let app = fetch_org_app(&state.pool, &org_id, &id).await?;
-    Ok(Json(serde_json::json!({ "application": app })))
+    let builds = crate::follow::status(&state.pool, &app.id).await?;
+    Ok(Json(
+        serde_json::json!({ "application": app, "builds": builds }),
+    ))
 }
 
 /// `DELETE /api/v1/orgs/{org}/apps/{id}`
@@ -1291,6 +1294,25 @@ pub async fn deploy_app(state: &AppState, app: &Application) -> Result<(String, 
         )));
     }
 
+    // The registered binary is only where a followed app started from.
+    // Deploying it would undo every build since.
+    if crate::follow::status(&state.pool, &app.id).await?.is_some() {
+        let hash = crate::follow::deployed(&state.pool, &app.id)
+            .await?
+            .ok_or_else(|| {
+                Error::BadRequest(format!(
+                    "'{}' follows a build store and has no build yet; the first one deploys by itself",
+                    app.name
+                ))
+            })?;
+        if !crate::remote::ensure_local(state, &hash).await? {
+            return Err(Error::NotFound(format!(
+                "build {hash} is no longer in the store"
+            )));
+        }
+        return deploy_app_hash(state, app, &hash).await;
+    }
+
     crate::exec_policy::ensure_source_still_managed(
         &state.cfg.runtime,
         &app.name,
@@ -1309,6 +1331,27 @@ pub async fn deploy_app(state: &AppState, app: &Application) -> Result<(String, 
 /// pins (hash resolved from a release). Callers must ensure the blob is in
 /// the store.
 pub async fn deploy_app_hash(
+    state: &AppState,
+    app: &Application,
+    hash: &str,
+) -> Result<(String, DeployOutcome)> {
+    let (id, out) = deploy_hash(state, app, hash).await?;
+    // The same build keeps its name when it is deployed again or rolled back to.
+    sqlx::query(
+        "UPDATE deployments SET resolved_version = (SELECT resolved_version FROM deployments \
+          WHERE application_id = ?1 AND artifact_hash = ?2 AND resolved_version IS NOT NULL \
+          ORDER BY rowid DESC LIMIT 1) \
+         WHERE id = ?3 AND resolved_version IS NULL",
+    )
+    .bind(&app.id)
+    .bind(hash)
+    .bind(&id)
+    .execute(&state.pool)
+    .await?;
+    Ok((id, out))
+}
+
+async fn deploy_hash(
     state: &AppState,
     app: &Application,
     hash: &str,

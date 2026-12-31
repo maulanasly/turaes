@@ -3,7 +3,7 @@ import { useEffect, useState, useCallback, useMemo, useRef } from "preact/hooks"
 import { oapi } from "../lib/api.js";
 import { toast } from "../lib/toast.js";
 import { confirmAction } from "../lib/confirm.js";
-import { deployConsequences, restartConsequences, stopConsequences, startConsequences, rollbackConsequences, lifecycleSummary, resourceLimitErrors, validateCommandLines, parseCommandArgv, textPatch, argvPatch, hasPendingDeployment, placementChanged } from "../lib/appForm.js";
+import { buildsSummary, deployConsequences, restartConsequences, stopConsequences, startConsequences, rollbackConsequences, lifecycleSummary, resourceLimitErrors, validateCommandLines, parseCommandArgv, textPatch, argvPatch, hasPendingDeployment, placementChanged } from "../lib/appForm.js";
 import { fmtBytes, parseTs, fmtTime, fmtRangeLabel, timeAgo, shortHash, serverName, serverOptions, runtimeLabel } from "../lib/format.js";
 import { APP_TABS, navigate, replaceRoute } from "../lib/router.js";
 import { canSeeTab, roleAtLeast } from "../lib/access.js";
@@ -170,6 +170,7 @@ function Deployments({ deployments, onRollbackTo, rollbackNote }) {
           <tr>
             <td data-label="Status"><${StatusBadge} status=${d.status} /></td>
             <td data-label="Version">
+              ${d.resolved_version && html`<div>${d.resolved_version}</div>`}
               <span class="mono">${shortHash(d.artifact_hash)}</span>
               ${d.artifact_hash && html`<button class="btn small ghost" onClick=${async () => {
                 try {
@@ -601,11 +602,13 @@ export function AppDetailView({ id, tab, range: routeRange, role, servers, isOpe
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const [builds, setBuilds] = useState(null);
   const loadApp = useCallback(async () => {
     try {
       const r = await oapi(`/apps/${encodeURIComponent(id)}`);
       if (id !== routeIdRef.current) return;
       setApp(r.application);
+      setBuilds(r.builds || null);
       setError(null);
     } catch (e) {
       if (id !== routeIdRef.current) return;
@@ -735,8 +738,10 @@ export function AppDetailView({ id, tab, range: routeRange, role, servers, isOpe
 
   const deploy = () => run("deploy", {
     title: `Deploy ${app.name}?`,
-    body: "Applies the current app version using its workload-specific deployment process.",
-    consequences: deployConsequences(app),
+    body: builds
+      ? "Deploys the build in use again, with the current variables and limits."
+      : "Applies the current app version using its workload-specific deployment process.",
+    consequences: deployConsequences(app, builds),
     confirmLabel: "Deploy",
   }, "deploy", null, (result) => {
     if (result.state === "unknown") {
@@ -849,10 +854,11 @@ export function AppDetailView({ id, tab, range: routeRange, role, servers, isOpe
                 <div class="stat"><span>Port</span><span class="mono">:${app.port}</span></div>`}
             <div class="stat"><span>Managed by</span><span>${runtimeLabel(app.runtime)}</span></div>
             <div class="stat"><span>Last deploy</span><span>${latest
-              ? html`<span class="mono" title=${latest.artifact_hash || ""}>${shortHash(latest.artifact_hash)} · ${timeAgo(Date.now() - parseTs(latest.started_at))}</span>`
+              ? html`<span class="mono" title=${latest.artifact_hash || ""}>${latest.resolved_version || shortHash(latest.artifact_hash)} · ${timeAgo(Date.now() - parseTs(latest.started_at))}</span>`
               : html`<span class="muted">${neverDeployed ? "never" : "…"}</span>`}</span></div>
           </div>
           ${offline && html`<p class="muted small">${serverName(servers, app.server_id)} is offline. Last reported status: ${statusLabel(app.status)}.</p>`}
+          ${builds && html`<p class="muted small">${buildsSummary(builds)}</p>`}
           ${app.kind !== "worker" && !neverDeployed && (["stopped", "failed", "unhealthy"].includes(app.status) || app.maintenance)
             && html`<p class="muted small">Visitors see the maintenance page while this app isn't running.</p>`}
         </div>

@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+use turaes_core::db::Pool;
 use turaes_core::models::Application;
 use turaes_core::{Error, Result};
 
@@ -22,6 +23,40 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// build when it is back, so silence is not a failure.
 const REPORT_POLLS: u32 = 150;
 const REPORT_EVERY: Duration = Duration::from_secs(2);
+
+/// What an app follows and how the last check went.
+#[derive(Debug, sqlx::FromRow, serde::Serialize)]
+pub struct Follows {
+    pub url: String,
+    /// Newest build already handled, whether or not it worked.
+    pub last_number: i64,
+    pub last_result: Option<String>,
+    pub checked_at: Option<String>,
+}
+
+/// `None` when the app does not follow a build store.
+pub async fn status(pool: &Pool, app_id: &str) -> Result<Option<Follows>> {
+    Ok(sqlx::query_as(
+        "SELECT url, last_number, last_result, checked_at FROM build_sources \
+         WHERE application_id = ?",
+    )
+    .bind(app_id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Hash of the build in use: the newest that did not fail, or the newest at
+/// all if every one did.
+pub async fn deployed(pool: &Pool, app_id: &str) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT artifact_hash FROM deployments \
+         WHERE application_id = ? AND artifact_hash IS NOT NULL \
+         ORDER BY status = 'failed', rowid DESC LIMIT 1",
+    )
+    .bind(app_id)
+    .fetch_optional(pool)
+    .await?)
+}
 
 /// Check every followed app about once a minute, forever.
 pub async fn run(state: AppState) {
@@ -78,13 +113,7 @@ pub async fn check(state: &AppState, app_id: &str) -> Result<()> {
         .bind(app_id)
         .fetch_one(&state.pool)
         .await?;
-    let current: Option<String> = sqlx::query_scalar(
-        "SELECT artifact_hash FROM deployments \
-         WHERE application_id = ? AND artifact_hash IS NOT NULL ORDER BY rowid DESC LIMIT 1",
-    )
-    .bind(app_id)
-    .fetch_optional(&state.pool)
-    .await?;
+    let current = deployed(&state.pool, app_id).await?;
     // A build must not start an app someone stopped. It waits for the start.
     if app.status == "stopped" && current.is_some() {
         return Ok(());
@@ -155,7 +184,7 @@ pub async fn check(state: &AppState, app_id: &str) -> Result<()> {
         return Ok(());
     }
     tracing::info!(app = %app.name, build = build.number, commit = %build.commit, "deploying a new build");
-    let status = match deploy(state, &app, &hash, &label, "app.deploy").await {
+    let status = match deploy(state, &app, &hash, Some(&label), "app.deploy").await {
         Ok(status) => status,
         Err(e) => {
             note(state, app_id, &format!("{label} failed: {e}")).await;
@@ -165,7 +194,7 @@ pub async fn check(state: &AppState, app_id: &str) -> Result<()> {
     let result = match (status.as_str(), &current) {
         ("failed", Some(previous)) if app.server_id != "local" => {
             tracing::warn!(app = %app.name, build = build.number, "build did not come up; rolling back");
-            let back = deploy(state, &app, previous, "previous build", "app.rollback").await?;
+            let back = deploy(state, &app, previous, None, "app.rollback").await?;
             format!("{label} did not come up; went back to the previous build ({back})")
         }
         (status, _) => format!("{label}: {status}"),
@@ -184,18 +213,20 @@ async fn deploy(
     state: &AppState,
     app: &Application,
     hash: &str,
-    label: &str,
+    label: Option<&str>,
     action: &str,
 ) -> Result<String> {
     if !crate::remote::ensure_local(state, hash).await? {
         return Err(Error::NotFound(format!("build {hash} is not in the store")));
     }
     let (id, _) = deploy_app_hash(state, app, hash).await?;
-    sqlx::query("UPDATE deployments SET resolved_version = ? WHERE id = ?")
-        .bind(label)
-        .bind(&id)
-        .execute(&state.pool)
-        .await?;
+    if let Some(label) = label {
+        sqlx::query("UPDATE deployments SET resolved_version = ? WHERE id = ?")
+            .bind(label)
+            .bind(&id)
+            .execute(&state.pool)
+            .await?;
+    }
     audit::record(
         state,
         Some(&app.org_id),

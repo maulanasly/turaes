@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   KINDS, STEPS, FIELD_STEPS, emptyDraft, applyTemplate, kindInfo, stepError, stepErrors, buildPayload, reviewGroups,
-  createConsequences, deployConsequences, restartConsequences, stopConsequences,
+  buildsSummary, createConsequences, deployConsequences, restartConsequences, stopConsequences,
   startConsequences, rollbackConsequences, lifecycleSummary, mapIssuesToFields,
   validateCommandLines, parseCommandArgv, textPatch, argvPatch,
 } from "../../static/js/lib/appForm.js";
@@ -188,6 +188,14 @@ test("lifecycle consequences are always explained", () => {
   assert.ok(rollbackConsequences({ kind: "service" }, "deadbeef").join(" ").includes("deadbeef"));
   assert.match(rollbackConsequences({ kind: "worker" }).join(" "), /no HTTP health check/);
   assert.match(lifecycleSummary({ kind: "worker" }), /no HTTP route/);
+});
+
+test("an app that follows builds says so", () => {
+  const builds = { url: "https://builds.example.com", last_result: "build 4 (abc1234): running", checked_at: "2026-01-01 00:00:00" };
+  assert.equal(buildsSummary(builds),
+    "New builds from builds.example.com deploy by themselves. Last result: build 4 (abc1234): running.");
+  assert.match(buildsSummary({ ...builds, checked_at: null }), /Not checked yet/);
+  assert.match(deployConsequences({ kind: "service" }, builds).join(" "), /still deploy by themselves/);
 });
 
 test("applyTemplate overlays known draft fields and validates kind", () => {
