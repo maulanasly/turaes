@@ -86,3 +86,16 @@ test("pathFor serializes only non-default ranges", () => {
   // Round-trip: pathFor(parseRoute(h)) == h for non-default ranges.
   assert.equal(pathFor(parseRoute("#/apps/x/overview?range=30d")), "#/apps/x/overview?range=30d");
 });
+
+test("create wizard and alerts are routes", () => {
+  assert.deepEqual(parseRoute("#/apps/new"), { view: "newapp" });
+  assert.deepEqual(parseRoute("#/apps/new?template=web"), { view: "newapp", template: "web" });
+  assert.deepEqual(parseRoute("#/alerts"), { view: "alerts" });
+  for (const r of [{ view: "newapp" }, { view: "newapp", template: "a b" }, { view: "alerts" }]) {
+    assert.deepEqual(parseRoute(pathFor(r)), r);
+  }
+});
+
+test("old catalog links still open the wizard", () => {
+  assert.deepEqual(parseRoute("#/apps?template=web"), { view: "newapp", template: "web" });
+});

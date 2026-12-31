@@ -11,6 +11,7 @@ export function OrgView({ user, onOrgChange }) {
   const [me, setMe] = useState(null);
   const [members, setMembers] = useState(null);
   const [quota, setQuota] = useState(null);
+  const [quotaError, setQuotaError] = useState(null);
   const active = getOrg();
   const mine = (me?.orgs || []).find((o) => o.slug === active || o.org_id === active);
   const isOwner = mine?.role === "owner";
@@ -43,7 +44,8 @@ export function OrgView({ user, onOrgChange }) {
     try {
       const r = await oapi("/quota");
       setQuota(r);
-    } catch { setQuota(null); }
+      setQuotaError(null);
+    } catch (e) { if (e.status !== 401) setQuotaError(e.message); }
   }, []);
 
   useEffect(() => { loadMe(); loadMembers(); loadQuota(); }, [loadMe, loadMembers, loadQuota]);
@@ -129,7 +131,9 @@ export function OrgView({ user, onOrgChange }) {
         </label>
       </div>
       <h3>Quota usage</h3>
-      ${quota === null
+      ${quota === null && quotaError
+        ? html`<p class="muted">Could not load quota: ${quotaError}</p>`
+        : quota === null
         ? html`<p class="muted">Loading…</p>`
         : html`<div class="kpis">
             <div class="kpi"><div class="kpi-label">Apps</div><div class="kpi-value">${quota.usage.apps}/${quota.quota.max_apps}</div></div>

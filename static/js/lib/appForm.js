@@ -400,3 +400,11 @@ export function rollbackConsequences(app, hash) {
     "Keeps the currently active slot serving if the replacement fails its health check.",
   ];
 }
+
+// Changing port, server or runtime makes the API drop the live slot
+// (src/routes/apps.rs `update`), so the app is down until it is redeployed.
+export function placementChanged(app, payload) {
+  return (app.kind !== "worker" && Number(payload.port) !== app.port)
+    || payload.server_id !== app.server_id
+    || payload.runtime !== app.runtime;
+}
