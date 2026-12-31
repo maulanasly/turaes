@@ -215,6 +215,13 @@ in `/var/lib/turaes/agent.token` (`TURAES_AGENT_TOKEN_FILE`).
 node by hand run `turaes server reset-agent <name>` first. An agent whose token
 is rejected exits, and systemd restarts it to register again.
 
+An agent records the apps it installed in `agent.apps.json` next to the token.
+When an app is deleted or moved to another server, the agent stops it and
+removes its unit, binary and env file at the next poll; the app's state
+directory stays. An agent that registers as a new server, for example after the
+control plane was rebuilt, leaves earlier apps running and no longer manages
+them.
+
 #### Transport security
 
 gRPC binds `0.0.0.0` by default so existing fleets keep working, but it then

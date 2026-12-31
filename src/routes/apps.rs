@@ -469,7 +469,7 @@ pub fn installed_paths(cfg: &Config, name: &str) -> [String; 3] {
 /// Drop a deleted local app's installed binaries (both slots and the legacy
 /// path). Leaving one behind would make the create-time install-path guard
 /// treat the name as foreign forever.
-pub async fn remove_installed_binary(cfg: &Config, app: &Application) {
+async fn remove_installed_binary(cfg: &Config, app: &Application) {
     if app.server_id != "local" {
         return;
     }
@@ -479,6 +479,23 @@ pub async fn remove_installed_binary(cfg: &Config, app: &Application) {
             let _ = tokio::fs::remove_file(&path).await;
         }
     }
+}
+
+/// Stop an app on this host and drop its units and binaries. Does nothing for
+/// an app placed on a worker: its agent removes it there, and a unit of the
+/// same name on this host belongs to something else.
+pub async fn remove_local_install(cfg: &Config, app: &Application) {
+    if app.server_id != "local" {
+        return;
+    }
+    let runtime = runtime_for(cfg, &app.runtime);
+    let offset = cfg.runtime.slot_offset as i64;
+    let _ = runtime.remove(&spec_for(cfg, app)).await;
+    for (slot, port) in [(Slot::A, app.port), (Slot::B, app.port + offset)] {
+        let spec = spec_for_slot(cfg, app, Some(slot), port as u16);
+        let _ = runtime.remove(&spec).await;
+    }
+    remove_installed_binary(cfg, app).await;
 }
 
 /// Assemble a slot-scoped runtime spec (blue/green).
@@ -1127,14 +1144,7 @@ pub async fn delete(
     // Never tear units down under an in-flight deploy, which would then
     // reinstall a slot for a deleted app.
     let _deploy_guard = state.deploy_lock(&app.id).await;
-    let runtime = runtime_for(&state.cfg, &app.runtime);
-    let offset = state.cfg.runtime.slot_offset as i64;
-    let _ = runtime.remove(&spec_for(&state.cfg, &app)).await;
-    for (slot, port) in [(Slot::A, app.port), (Slot::B, app.port + offset)] {
-        let spec = spec_for_slot(&state.cfg, &app, Some(slot), port as u16);
-        let _ = runtime.remove(&spec).await;
-    }
-    remove_installed_binary(&state.cfg, &app).await;
+    remove_local_install(&state.cfg, &app).await;
     sqlx::query("DELETE FROM applications WHERE id = ?")
         .bind(&id)
         .execute(&state.pool)
@@ -2354,8 +2364,9 @@ pub async fn update(
 
     // A moved app must cut over fresh: reset the slot pointer so lifecycle
     // and monitor never address the previous ports, stop the previous local
-    // slots best-effort, and tell the caller to redeploy. Remote orphans
-    // converge on the next deploy via the agent.
+    // slots best-effort, and tell the caller to redeploy. An app that leaves
+    // this host is removed, since a stopped unit would return on reboot; a
+    // worker's agent does the same when an app leaves it.
     let mut note = None;
     let (prev_port, prev_server, prev_runtime) = prev_placement;
     if updated.port != prev_port || server_id != prev_server || runtime != prev_runtime {
@@ -2366,7 +2377,13 @@ pub async fn update(
         .execute(&state.pool)
         .await?;
         updated.active_port = None;
-        if prev_server == "local" {
+        if prev_server == "local" && server_id != "local" {
+            let mut prev_app = updated.clone();
+            prev_app.port = prev_port;
+            prev_app.server_id = prev_server;
+            prev_app.runtime = prev_runtime;
+            remove_local_install(&state.cfg, &prev_app).await;
+        } else if prev_server == "local" {
             let rt = runtime_for(&state.cfg, &prev_runtime);
             let offset = state.cfg.runtime.slot_offset as i64;
             // Unit names derive from the app name + slot; reuse the updated

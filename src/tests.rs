@@ -8061,6 +8061,125 @@ async fn agent_exits_when_its_binding_is_reset() {
     assert_eq!(again.as_deref(), Some(id.as_str()));
 }
 
+/// A worker must remove an app the control plane no longer lists, and deleting
+/// it must not touch something of the same name on the control plane's host.
+#[tokio::test]
+async fn agent_removes_a_deleted_app_and_the_control_plane_leaves_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let incoming = futures::stream::unfold(listener, |l| async move {
+        let conn = l.accept().await.map(|(tcp, _)| tcp);
+        Some((conn, l))
+    });
+    let service = crate::grpc::pb::control_server::ControlServer::new(
+        crate::grpc::ControlService::new(state.clone()),
+    );
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(service)
+            .serve_with_incoming(incoming),
+    );
+
+    // The worker shares the artifact store, so it has nothing to download.
+    let node = dir.path().join("node");
+    let mut cfg = (*state.cfg).clone();
+    cfg.runtime.bin_dir = node.join("bin").to_string_lossy().into();
+    cfg.runtime.state_dir = node.join("state").to_string_lossy().into();
+    cfg.runtime.env_dir = node.join("env").to_string_lossy().into();
+    let hash = state
+        .artifacts
+        .put_file(std::path::Path::new("/usr/bin/sleep"))
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO servers (id, name, address) VALUES ('w1', 'w1', '10.0.0.9')")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO applications (id, name, binary_path, port, args, runtime, server_id) \
+         VALUES ('ra', 'remoteapp', '/usr/bin/sleep', 9620, '60', 'proc', 'w1')",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO app_servers (id, application_id, server_id, port) \
+         VALUES ('ras', 'ra', 'w1', 9620)",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO deployments (id, application_id, status, artifact_hash) \
+         VALUES ('rad', 'ra', 'queued', ?)",
+    )
+    .bind(&hash)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    let agent = tokio::spawn(crate::agent::run(
+        Arc::new(cfg),
+        crate::agent::AgentArgs {
+            control: format!("http://{addr}"),
+            http: "http://127.0.0.1:9".into(),
+            token: state.cfg.agent.join_token.clone(),
+            name: "w1".into(),
+            address: "10.0.0.9".into(),
+            interval: 5,
+            token_file: node.join("agent.token").to_string_lossy().into(),
+            control_ca: None,
+        },
+    ));
+    let wait = |path: std::path::PathBuf, present: bool| async move {
+        for _ in 0..300 {
+            if path.exists() == present {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("{} present != {present}", path.display());
+    };
+    let pid_file = node.join("state/remoteapp/remoteapp.pid");
+    wait(pid_file.clone(), true).await;
+
+    let own = std::path::Path::new(&state.cfg.runtime.state_dir).join("remoteapp");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("remoteapp.log"), "unrelated").unwrap();
+    let resp = app::build_router(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/v1/orgs/default/apps/ra")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(own.join("remoteapp.log").exists());
+
+    wait(node.join("env/remoteapp.env"), false).await;
+    assert!(!pid_file.exists());
+    assert!(!node.join("bin/remoteapp").exists());
+    agent.abort();
+    server.abort();
+}
+
+/// A rebuilt control plane lists no apps; that must not wipe the worker.
+#[tokio::test]
+async fn agent_forgets_apps_of_an_earlier_registration() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.apps.json");
+    std::fs::write(&path, r#"{"server_id":"old","apps":{"keep":"systemd"}}"#).unwrap();
+    let same = crate::agent::Installed::load(&path, "old").await;
+    assert!(format!("{same:?}").contains("keep"));
+    let fresh = crate::agent::Installed::load(&path, "new").await;
+    assert!(!format!("{fresh:?}").contains("keep"), "{fresh:?}");
+}
+
 /// Two orgs pushed identical bytes: the store keeps one blob, so either org
 /// dropping its metadata must not take the file from the other.
 #[tokio::test]
