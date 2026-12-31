@@ -14,6 +14,7 @@ mod cli;
 mod commands;
 mod edge;
 mod exec_policy;
+mod extract;
 mod follow;
 mod gc;
 mod grpc;

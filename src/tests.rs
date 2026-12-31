@@ -9050,6 +9050,8 @@ async fn followed_app_deploys_new_builds_and_rolls_back() {
             let request = Request::builder()
                 .method(method)
                 .uri(format!("/api/v1/orgs/default/apps/sh{path}"))
+                // As the dashboard used to: labelled as JSON, but empty.
+                .header("content-type", "application/json")
                 .body(Body::empty())
                 .unwrap();
             let resp = router.oneshot(request).await.unwrap();
@@ -9084,6 +9086,18 @@ async fn followed_app_deploys_new_builds_and_rolls_back() {
     let (one, two) = ("build 1 (0123456)", "build 2 (0123456)");
     assert_eq!(names, [one, one, two, one]);
     assert_eq!(send("GET", "").await["builds"]["last_number"], 2);
+    // Roll back never picks the build that failed, and here no other is left.
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/orgs/default/apps/sh/rollback")
+        .header("content-type", "application/json")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app::build_router(state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
     // A build does not start an app that was stopped.
     sqlx::query("UPDATE applications SET status = 'stopped' WHERE id = 'sh'")
