@@ -412,7 +412,8 @@ organization; see [Identity](#identity)).
 
 SSH keys are sealed at rest and never returned. Capacity is the control plane
 sampling its own host (`cpu_pct` normalised 0–100, `mem_bytes`/`mem_total_bytes`);
-remote nodes report no host stats yet, so their capacity reads back as `null`.
+workers push the same sample through their agent. It is `null` until a node has
+reported once.
 See [PLAN-MULTINODE.md](./PLAN-MULTINODE.md).
 
 ## Conventions

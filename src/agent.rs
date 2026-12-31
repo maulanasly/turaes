@@ -152,6 +152,7 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
     // name -> deployment installed since this agent started
     let mut deployed: HashMap<String, String> = HashMap::new();
     let mut memo: HashMap<String, MetricsMemo> = HashMap::new();
+    let mut host_cpu: Option<(u64, u64)> = None;
     let installed_path = token_path.with_extension("apps.json");
     let mut installed = Installed::load(&installed_path, &registered.server_id).await;
 
@@ -283,13 +284,18 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
                         metrics.push(m);
                     }
                 }
-                if !metrics.is_empty() {
-                    let _ = client
+                let host = sample_host(&mut host_cpu).await;
+                if host.is_some() || !metrics.is_empty() {
+                    let pushed = client
                         .push_metrics(pb::MetricsRequest {
                             agent_token: agent_token.clone(),
                             apps: metrics,
+                            host,
                         })
                         .await;
+                    if let Err(e) = pushed {
+                        tracing::warn!(error = %e.message(), "metrics push failed");
+                    }
                 }
             }
             // The binding was reset or taken by another agent. This token never
@@ -347,6 +353,18 @@ async fn write_private(path: &Path, body: &str) -> std::io::Result<()> {
     file.sync_all().await?;
     drop(file);
     tokio::fs::rename(&tmp, path).await
+}
+
+/// Sample this machine. CPU use needs two readings, so the first one yields
+/// nothing rather than a false 0%.
+async fn sample_host(prev: &mut Option<(u64, u64)>) -> Option<pb::HostMetrics> {
+    let now = stats::read_host().await?;
+    let (idle, total) = prev.replace((now.cpu_idle_ticks, now.cpu_total_ticks))?;
+    Some(pb::HostMetrics {
+        cpu_pct: stats::host_cpu_percent(idle, total, now.cpu_idle_ticks, now.cpu_total_ticks),
+        mem_bytes: now.mem_bytes,
+        mem_total_bytes: now.mem_total_bytes,
+    })
 }
 
 /// Sample cgroup/proc resources and the app's `/metrics` into an AppMetrics.

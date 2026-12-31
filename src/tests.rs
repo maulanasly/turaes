@@ -634,6 +634,11 @@ async fn agent_push_metrics_rolls_up() {
         &state,
         MetricsRequest {
             agent_token: reg.agent_token,
+            host: Some(crate::grpc::pb::HostMetrics {
+                cpu_pct: 25.0,
+                mem_bytes: 2048,
+                mem_total_bytes: 4096,
+            }),
             apps: vec![AppMetrics {
                 app_name: "mapp".into(),
                 cpu_pct: 12.5,
@@ -666,6 +671,28 @@ async fn agent_push_metrics_rolls_up() {
     .unwrap();
     assert_eq!(visits, 3);
     assert_eq!(uniques, 2);
+
+    let servers = body_json(
+        app::build_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/servers")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let worker = servers["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["is_local"] == false)
+        .unwrap()
+        .clone();
+    assert_eq!(worker["capacity"]["cpu_pct"], 25.0);
+    assert_eq!(worker["capacity"]["mem_total_bytes"], 4096);
 }
 
 #[tokio::test]
@@ -8254,6 +8281,13 @@ async fn agent_follows_the_whole_life_of_an_app() {
     .await
     .unwrap();
     settles(LATEST, "again running").await;
+    // By now the agent has polled more than twice.
+    settles(
+        "SELECT CASE WHEN count(*) > 0 AND min(mem_total_bytes) > 0 THEN 'sampled' ELSE 'none' END \
+         FROM server_metrics WHERE server_id = 'w1'",
+        "sampled",
+    )
+    .await;
 
     let own = std::path::Path::new(&state.cfg.runtime.state_dir).join("remoteapp");
     std::fs::create_dir_all(&own).unwrap();
