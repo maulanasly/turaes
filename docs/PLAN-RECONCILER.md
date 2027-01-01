@@ -3,7 +3,7 @@
 Make the control plane's own host work the way workers already do: the database
 says what should run, and one loop makes it so.
 
-Status: **steps 1 to 3 done**, step 4 proposed.
+Status: **done**.
 
 ## Why
 
@@ -68,11 +68,16 @@ by a timer, does per app:
 Apps run in parallel, one job per app. A deploy that fails or is superseded
 loses its `artifact_hash`, so that rollback never picks a build that did not run.
 
-**4. Move stop, start and restart into the loop.** It then starts or stops the
-active slot when that does not match `desired_state`, which today the handlers
-and the monitor do. This removes `deploy_lock`, `try_deploy_lock`,
-`auto_restart` and `stop_inactive_slots`. Until then the CLI's `app remove` is
-not kept apart from a deploy the server is running.
+**4. Move stop, start, restart and remove into the loop (done).** Migration 027:
+handlers and CLI note the request on the app, the loop carries it out. An
+interrupted one is done after the restart. They run in the order asked relative
+to deploys.
+
+Kept, unlike first planned:
+
+- `deploy_lock` and `auto_restart`. Within the server, the lock keeps the
+  monitor and edits of an app apart from the loop, and that is all they need.
+- `stop_inactive_slots`, which cleans up once after each start.
 
 ## Verification
 
@@ -94,6 +99,5 @@ not kept apart from a deploy the server is running.
   needs its own change. Step 3 helps, because a stored `drain_at` can wait until
   the edge has confirmed the new routes.
 - **Blue/green on workers.** The agent still restarts in place.
-- **`proc` apps after a reboot.** Only the monitor's restart brings them back, and
-  only with `auto_restart`. Step 4 would always do it, which is new behaviour to
-  mention in the release note.
+- **`proc` apps after a reboot.** The monitor's restart brings them back, and
+  only with `auto_restart`. Enabled systemd units start by themselves.

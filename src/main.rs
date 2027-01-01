@@ -905,6 +905,7 @@ async fn serve(cfg: Arc<Config>) {
         });
     }
 
+    let stopping = state.stopping.clone();
     let router = app::build_router(state);
 
     let addr = format!("{}:{}", cfg.server.host, cfg.server.port);
@@ -917,13 +918,13 @@ async fn serve(cfg: Arc<Config>) {
         listener,
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(shutdown_signal(stopping))
     .await
     .unwrap_or_else(|e| fatal(e));
 }
 
 /// Resolve on SIGTERM/SIGINT so the API drains in-flight requests on restart.
-async fn shutdown_signal() {
+async fn shutdown_signal(stopping: Arc<std::sync::atomic::AtomicBool>) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -944,5 +945,6 @@ async fn shutdown_signal() {
         _ = ctrl_c => {}
         _ = term => {}
     }
+    stopping.store(true, std::sync::atomic::Ordering::Relaxed);
     tracing::info!("shutdown signal received; draining in-flight requests");
 }

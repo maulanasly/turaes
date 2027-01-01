@@ -77,6 +77,9 @@ The server normally holds the lock. Without one, `turaes app deploy` takes it
 and exits once the replaced slot is stopped. A deploy that was cut off goes back
 to `queued` once and fails the second time.
 
+Stop, start, restart and remove take the same path: the request is noted in
+`applications.action`, and the reconciler carries it out and clears it.
+
 `AppSpec` is the only contract between the control plane and the runtime. A
 deploy is idempotent: re-running it re-installs and restarts.
 

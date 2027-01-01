@@ -1,6 +1,7 @@
 //! Shared application state handed to every request handler.
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use sqlx::SqlitePool;
@@ -35,6 +36,10 @@ pub struct AppState {
     keyed_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     /// Wakes the reconciler for a deploy queued in this process.
     pub queue_changed: Arc<tokio::sync::Notify>,
+    /// Set when the server is asked to shut down.
+    pub stopping: Arc<AtomicBool>,
+    /// Set when the shutdown cut off a job, which the next start finishes.
+    pub cut_off: Arc<AtomicBool>,
     /// Held while a waiting request or command does the reconciler's work.
     pub reconciling: Arc<tokio::sync::Mutex<()>>,
     /// When true (debug builds + `AUTH_DISABLED=1`), requests run as a dev user.
@@ -116,6 +121,8 @@ impl AppState {
             logs: Default::default(),
             keyed_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             queue_changed: Arc::default(),
+            stopping: Arc::default(),
+            cut_off: Arc::default(),
             reconciling: Arc::default(),
             auth_disabled,
             cfg,

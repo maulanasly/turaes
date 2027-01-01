@@ -6,7 +6,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use axum::Json;
 use sha2::{Digest, Sha256};
 
 use turaes_core::config::Config;
@@ -17,7 +16,7 @@ use turaes_runtime::proc::ProcRuntime;
 use turaes_runtime::systemd::SystemdRuntime;
 use turaes_runtime::{AppSpec, DeployOutcome, Deployer, RunState, Runtime, Slot};
 
-use crate::reconcile::Job;
+use crate::reconcile::{is_shutdown, Job};
 use crate::routing::refresh_proxy_routes;
 use crate::state::AppState;
 
@@ -439,6 +438,7 @@ pub(crate) async fn carry_out(state: &AppState, app_id: &str, job: &Job) -> Resu
     let app = reload_app(state, app_id).await?;
     match bring_up(state, &app, job).await {
         Ok(ready) => cut_over(state, &app, job, ready).await,
+        Err(e) if is_shutdown(state).await => Err(e),
         Err(e) => {
             tracing::warn!(app = %app.name, deployment = %job.id, error = %e, "deploy failed");
             fail_deployment(state, &app, &job.id, e).await
@@ -582,6 +582,9 @@ pub(crate) async fn drain(state: &AppState, app_id: &str) -> Result<()> {
         Ok(())
     };
     if let Err(e) = stopped {
+        if is_shutdown(state).await {
+            return Err(e);
+        }
         tracing::warn!(app = %app.name, %slot, error = %e, "cannot stop the replaced slot; the next start of turaes tries again");
     }
     sqlx::query("UPDATE applications SET drain_slot = NULL, drain_at = NULL WHERE id = ?")
@@ -660,12 +663,7 @@ async fn fail_deployment(
 ) -> Result<()> {
     // The waiter rebuilds the error from the row, possibly in another process.
     let refused = matches!(error, Error::BadRequest(_) | Error::FieldValidation { .. });
-    let reason = match error {
-        Error::BadRequest(detail)
-        | Error::FieldValidation { detail, .. }
-        | Error::Internal(detail) => detail,
-        other => other.to_string(),
-    };
+    let reason = detail(error);
     // A failed replacement changes nothing about the previous slot: it still
     // serves, or is still stopped.
     let app_status = match app.status.as_str() {
@@ -697,12 +695,8 @@ pub(crate) fn select_previous_artifact(hashes: &[String]) -> Option<String> {
 }
 
 /// Ask a worker's agent to stop, start or restart an app. It acts at its next
-/// poll and reports the resulting status, so the state here is `unknown`.
-async fn queue_lifecycle(
-    state: &AppState,
-    app: &Application,
-    action: &str,
-) -> Result<Json<serde_json::Value>> {
+/// poll and reports the resulting status.
+async fn queue_lifecycle(state: &AppState, app: &Application, action: &str) -> Result<()> {
     let deployed: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM deployments WHERE application_id = ? AND artifact_hash IS NOT NULL",
     )
@@ -731,7 +725,7 @@ async fn queue_lifecycle(
     .bind(&app.id)
     .execute(&state.pool)
     .await?;
-    Ok(Json(serde_json::json!({ "state": RunState::Unknown })))
+    Ok(())
 }
 
 /// Restart an app the monitor found down. Returns false, leaving it alone, if
@@ -790,30 +784,78 @@ fn inactive_slot_spec(cfg: &Config, app: &Application) -> Option<AppSpec> {
     Some(spec_for_slot(cfg, app, Some(slot), port as u16))
 }
 
-/// Run a lifecycle action (`stop`/`start`/`restart`) and persist the state.
-pub(crate) async fn lifecycle(
+/// Ask for a `stop`, `start`, `restart` or `remove` of an app on this host and
+/// return the request's number, or ask the agent of its server (`None`).
+pub(crate) async fn request_action(
     state: &AppState,
     app: &Application,
     action: &str,
-) -> Result<Json<serde_json::Value>> {
+) -> Result<Option<i64>> {
     if app.server_id != "local" {
-        return queue_lifecycle(state, app, action).await;
+        queue_lifecycle(state, app, action).await?;
+        return Ok(None);
     }
-    // A deploy or drain may be switching slots: act on the slot that is live
-    // once it is done, and keep the monitor from restarting it in between.
-    let _guard = state.deploy_lock(&app.id).await;
-    let app = &reload_app(state, &app.id).await?;
-    let spec = active_spec(&state.cfg, app);
+    // Asking twice for the same thing is one request.
+    let seq = sqlx::query_scalar(
+        "UPDATE applications SET action = ?2, \
+         action_seq = action_seq + (action IS NOT ?2), action_error = NULL, \
+         action_after = (SELECT coalesce(max(rowid), 0) FROM deployments WHERE application_id = ?1) \
+         WHERE id = ?1 AND (action IS NOT 'remove' OR ?2 = 'remove') RETURNING action_seq",
+    )
+    .bind(&app.id)
+    .bind(action)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| Error::Conflict("the app is being removed".into()))?;
+    state.queue_changed.notify_one();
+    Ok(Some(seq))
+}
+
+/// Carry out the action asked for, if it is its turn. Needs the app's deploy
+/// lock. Repeating one that was cut off does no harm.
+pub(crate) async fn act(state: &AppState, app_id: &str) -> Result<()> {
+    // A deploy asked for earlier goes first, unless a newer one replaces it.
+    let asked: Option<(String, i64)> = sqlx::query_as(
+        "SELECT action, action_seq FROM applications \
+         WHERE id = ?1 AND server_id = 'local' AND action IS NOT NULL \
+           AND (action = 'remove' OR coalesce((SELECT max(rowid) FROM deployments \
+                WHERE application_id = ?1 AND status = 'queued') > action_after, 1))",
+    )
+    .bind(app_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some((action, seq)) = asked else {
+        return Ok(());
+    };
+    let app = reload_app(state, app_id).await?;
+    if action == "remove" {
+        remove_local_install(&state.cfg, &app).await;
+        sqlx::query("DELETE FROM applications WHERE id = ?")
+            .bind(app_id)
+            .execute(&state.pool)
+            .await?;
+        let _ = refresh_proxy_routes(state).await;
+        return Ok(());
+    }
+    let spec = active_spec(&state.cfg, &app);
     let runtime = runtime_for(&state.cfg, &app.runtime);
-    match action {
-        "stop" => runtime.stop(&spec).await?,
-        "start" => runtime.start(&spec).await?,
-        _ => runtime.restart(&spec).await?,
+    let done = match action.as_str() {
+        "stop" => runtime.stop(&spec).await,
+        "start" => runtime.start(&spec).await,
+        _ => runtime.restart(&spec).await,
+    };
+    if let Err(e) = done {
+        if is_shutdown(state).await {
+            return Err(e);
+        }
+        tracing::warn!(app = %app.name, %action, error = %e, "action failed");
+        finish_action(state, app_id, seq, Some(&detail(e))).await?;
+        return Ok(());
     }
     let observed = runtime.status(&spec).await.unwrap_or(RunState::Unknown);
     // systemd calls a unit failed when it exits non-zero on SIGTERM, but an
     // app that ends after a stop has done what it was asked.
-    let (desired, st) = match (action, observed) {
+    let (desired, st) = match (action.as_str(), observed) {
         ("stop", RunState::Failed) => ("stopped", RunState::Stopped),
         ("stop", other) => ("stopped", other),
         (_, other) => ("running", other),
@@ -824,13 +866,42 @@ pub(crate) async fn lifecycle(
     )
     .bind(st.as_status())
     .bind(desired)
-    .bind(&app.id)
+    .bind(app_id)
     .execute(&state.pool)
     .await?;
+    finish_action(state, app_id, seq, None).await?;
     // Republish so stop parks the hostnames (maintenance page) and start
     // restores them. Change-detected: restarts are a no-op publish.
     let _ = refresh_proxy_routes(state).await;
-    Ok(Json(serde_json::json!({ "state": st })))
+    Ok(())
+}
+
+/// Clear the action, unless another was asked for meanwhile.
+async fn finish_action(
+    state: &AppState,
+    app_id: &str,
+    seq: i64,
+    error: Option<&str>,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE applications SET action = NULL, action_error = ? WHERE id = ? AND action_seq = ?",
+    )
+    .bind(error)
+    .bind(app_id)
+    .bind(seq)
+    .execute(&state.pool)
+    .await?;
+    Ok(())
+}
+
+/// The message without its kind, which the response adds again.
+fn detail(error: Error) -> String {
+    match error {
+        Error::BadRequest(detail)
+        | Error::FieldValidation { detail, .. }
+        | Error::Internal(detail) => detail,
+        other => other.to_string(),
+    }
 }
 
 /// Queue a deploy and wait for it, as the handlers and the CLI do.

@@ -830,12 +830,9 @@ async fn remove(state: &AppState, org_id: &str, name: &str) -> Result<()> {
         Some(&serde_json::json!({"name": app.name, "via": "cli"}).to_string()),
     )
     .await?;
-    crate::deploy::remove_local_install(&state.cfg, &app).await;
-    sqlx::query("DELETE FROM applications WHERE id = ?")
-        .bind(&app.id)
-        .execute(&state.pool)
-        .await?;
-    let _ = crate::routing::refresh_proxy_routes(state).await;
+    let removed = crate::routes::apps::remove_app(state, &app).await;
+    crate::reconcile::finish(state).await;
+    removed?;
     println!("removed {}", app.name);
     Ok(())
 }

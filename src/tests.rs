@@ -7892,6 +7892,160 @@ async fn deploy_queued_for_another_server_does_not_start_here() {
     assert_eq!(deploy_statuses(&state, &id).await, ["superseded"]);
 }
 
+/// An app deployed with nobody left working on the queue.
+async fn deployed_app(
+    state: &AppState,
+    dir: &std::path::Path,
+    name: &str,
+    port: u16,
+) -> (String, ProcAppGuard) {
+    let procs = ProcAppGuard::new(state, name);
+    let source = write_health_server(dir);
+    let id = create_app(&app::build_router(state.clone()), name, &source, port).await;
+    crate::deploy::deploy_app(state, &load_app(state, &id).await)
+        .await
+        .unwrap();
+    crate::reconcile::finish(state).await;
+    (id, procs)
+}
+
+async fn ask(state: &AppState, id: &str, action: &str) -> Option<i64> {
+    crate::deploy::request_action(state, &load_app(state, id).await, action)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn stop_is_carried_out_after_a_restart_of_turaes() {
+    use turaes_runtime::{RunState, Slot};
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let (id, _procs) = deployed_app(&state, dir.path(), "latestop", free_port()).await;
+    // Whoever asked is gone, and so is the server.
+    ask(&other_process(&state), &id, "stop").await;
+
+    let server = tokio::spawn(crate::reconcile::run(other_process(&state)));
+    let app = load_app(&state, &id).await;
+    wait_until_stopped(&state, &app, Slot::A).await;
+    for _ in 0..100 {
+        if desired_state(&state, &id).await == "stopped" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let mut memo = crate::monitor::AppMemo::default();
+    monitor_passes(&state, &id, &mut memo).await;
+    assert_eq!(slot_state(&state, &app, Slot::A).await, RunState::Stopped);
+    assert_eq!(load_app(&state, &id).await.status, "stopped");
+    kill(server).await;
+}
+
+#[tokio::test]
+async fn actions_and_deploys_run_in_the_order_asked() {
+    use turaes_runtime::RunState;
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let (id, _procs) = deployed_app(&state, dir.path(), "inorder", free_port()).await;
+    let app = load_app(&state, &id).await;
+
+    // Deploy, then stop: ends stopped.
+    let deploy = crate::deploy::queue_app(&state, &app).await.unwrap();
+    let stop = ask(&state, &id, "stop").await;
+    crate::reconcile::wait(&state, &deploy).await.unwrap();
+    let st = crate::reconcile::wait_for_action(&state, &id, stop).await;
+    assert_eq!(st.unwrap(), RunState::Stopped);
+    crate::reconcile::finish(&state).await;
+    assert_eq!(desired_state(&state, &id).await, "stopped");
+
+    // Stop, then deploy: ends running.
+    ask(&state, &id, "start").await;
+    ask(&state, &id, "stop").await;
+    let deploy = crate::deploy::queue_app(&state, &app).await.unwrap();
+    crate::reconcile::wait(&state, &deploy).await.unwrap();
+    crate::reconcile::finish(&state).await;
+    assert_eq!(desired_state(&state, &id).await, "running");
+}
+
+#[tokio::test]
+async fn newer_request_replaces_a_waiting_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let (id, _procs) = deployed_app(&state, dir.path(), "changed", free_port()).await;
+    let stop = ask(&state, &id, "stop").await;
+    assert_eq!(ask(&state, &id, "stop").await, stop, "a double click");
+    let restart = ask(&state, &id, "restart").await;
+    assert!(matches!(
+        crate::reconcile::wait_for_action(&state, &id, stop).await,
+        Err(turaes_core::Error::Conflict(_))
+    ));
+    crate::reconcile::wait_for_action(&state, &id, restart)
+        .await
+        .unwrap();
+    assert_eq!(desired_state(&state, &id).await, "running");
+}
+
+#[tokio::test]
+async fn command_removes_an_app_the_server_is_deploying() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let (id, procs) = deployed_app(&state, dir.path(), "goner", free_port()).await;
+    let server = tokio::spawn(crate::reconcile::run(other_process(&state)));
+    let hanging = state
+        .artifacts
+        .put_file(std::path::Path::new(&write_hanging_build(dir.path())))
+        .await
+        .unwrap();
+    let app = load_app(&state, &id).await;
+    crate::deploy::queue_hash(&state, &app, &hanging, Default::default())
+        .await
+        .unwrap();
+    wait_for_statuses(&state, &id, &["running", "installing"]).await;
+
+    let remove = crate::cli::AppCommand::Remove {
+        name: "goner".into(),
+    };
+    crate::commands::run(&other_process(&state), remove, None, false)
+        .await
+        .unwrap();
+    for file in ["goner-a.pid", "goner-b.pid"] {
+        assert!(!procs.state_dir.join(file).exists(), "{file}");
+    }
+    for bin in ["goner.a", "goner.b"] {
+        assert!(!dir.path().join("bin").join(bin).exists(), "{bin}");
+    }
+    kill(server).await;
+}
+
+#[tokio::test]
+async fn failure_during_a_shutdown_is_not_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let (id, _procs) = deployed_app(&state, dir.path(), "goingdown", free_port()).await;
+    let app = load_app(&state, &id).await;
+    // Fails right away: there is no such build.
+    let missing = format!("sha256:{}", "0".repeat(64));
+    let deploy = crate::deploy::queue_hash(&state, &app, &missing, Default::default())
+        .await
+        .unwrap();
+
+    let first = other_process(&state);
+    first
+        .stopping
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let server = tokio::spawn(crate::reconcile::run(first.clone()));
+    let err = crate::reconcile::wait(&first, &deploy).await.unwrap_err();
+    assert!(err.to_string().contains("restarting"), "{err}");
+    assert_eq!(
+        deploy_statuses(&state, &id).await,
+        ["running", "installing"]
+    );
+    kill(server).await;
+
+    let server = tokio::spawn(crate::reconcile::run(other_process(&state)));
+    wait_for_statuses(&state, &id, &["running", "failed"]).await;
+    kill(server).await;
+}
+
 #[tokio::test]
 async fn refused_settings_stay_a_client_error() {
     let dir = tempfile::tempdir().unwrap();
