@@ -13,7 +13,7 @@ use turaes_core::{Error, Result};
 
 use crate::audit;
 use crate::builds::Build;
-use crate::routes::apps::deploy_app_hash;
+use crate::deploy::deploy_app_hash;
 use crate::state::AppState;
 use crate::store_admin::Admin;
 

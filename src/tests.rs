@@ -1346,9 +1346,9 @@ async fn failed_redeploy_preserves_the_serving_slot_status() {
             .fetch_one(&state.pool)
             .await
             .unwrap();
-    let runtime = crate::routes::apps::runtime_for(&state.cfg, &app.runtime);
+    let runtime = crate::deploy::runtime_for(&state.cfg, &app.runtime);
     runtime
-        .stop(&crate::routes::apps::active_spec(&state.cfg, &app))
+        .stop(&crate::deploy::active_spec(&state.cfg, &app))
         .await
         .unwrap();
 }
@@ -3699,7 +3699,7 @@ command: [/bin/sleep, "60"]
     assert_eq!(app.port, 0);
 
     // Deploy: no health gate, slot cut over on clean start.
-    let (dep_id, out) = crate::routes::apps::deploy_app(&state, &app).await.unwrap();
+    let (dep_id, out) = crate::deploy::deploy_app(&state, &app).await.unwrap();
     assert_eq!(out.state, turaes_runtime::RunState::Running);
     let active: Option<i64> =
         sqlx::query_scalar("SELECT active_port FROM applications WHERE name = 'sleeper'")
@@ -3714,8 +3714,8 @@ command: [/bin/sleep, "60"]
             .fetch_one(&state.pool)
             .await
             .unwrap();
-    let rt = crate::routes::apps::runtime_for(&state.cfg, "proc");
-    let spec = crate::routes::apps::active_spec(&state.cfg, &app);
+    let rt = crate::deploy::runtime_for(&state.cfg, "proc");
+    let spec = crate::deploy::active_spec(&state.cfg, &app);
     rt.stop(&spec).await.unwrap();
     let _ = dep_id;
 }
@@ -3747,7 +3747,7 @@ async fn command_service_deploys_and_serves() {
             .await
             .unwrap();
     assert_eq!(app.binary_path, python);
-    let (_dep_id, out) = crate::routes::apps::deploy_app(&state, &app).await.unwrap();
+    let (_dep_id, out) = crate::deploy::deploy_app(&state, &app).await.unwrap();
     assert_eq!(out.state, turaes_runtime::RunState::Running);
 
     // stop it again so the test process tree stays clean.
@@ -3756,8 +3756,8 @@ async fn command_service_deploys_and_serves() {
             .fetch_one(&state.pool)
             .await
             .unwrap();
-    let rt = crate::routes::apps::runtime_for(&state.cfg, "proc");
-    let spec = crate::routes::apps::active_spec(&state.cfg, &app);
+    let rt = crate::deploy::runtime_for(&state.cfg, "proc");
+    let spec = crate::deploy::active_spec(&state.cfg, &app);
     rt.stop(&spec).await.unwrap();
 }
 
@@ -3784,9 +3784,8 @@ async fn static_apply_syncs_on_proc_apply() {
     assert_eq!(app.kind, "static");
 
     // Applying the spec syncs the slot public dir (no process spawned).
-    let rt = crate::routes::apps::runtime_for(&state.cfg, "proc");
-    let spec =
-        crate::routes::apps::spec_for_slot(&state.cfg, &app, Some(turaes_runtime::Slot::A), 9960);
+    let rt = crate::deploy::runtime_for(&state.cfg, "proc");
+    let spec = crate::deploy::spec_for_slot(&state.cfg, &app, Some(turaes_runtime::Slot::A), 9960);
     rt.apply(&spec, &std::collections::BTreeMap::new())
         .await
         .unwrap();
@@ -3814,7 +3813,7 @@ async fn static_rollback_needs_a_previous_slot() {
             .unwrap();
 
     // Never deployed: nothing to cut back to.
-    let err = crate::routes::apps::rollback_static(&state, &app)
+    let err = crate::deploy::rollback_static(&state, &app)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("never deployed"));
@@ -3926,9 +3925,7 @@ async fn maintenance_toggle_parks_hostnames_in_router() {
     let id = created["application"]["id"].as_str().unwrap().to_string();
 
     // Fresh (never deployed, status stopped) parks as Stopped, not routed.
-    crate::routes::apps::refresh_proxy_routes(&state)
-        .await
-        .unwrap();
+    crate::routing::refresh_proxy_routes(&state).await.unwrap();
     let parked = router_handle.is_parked("held.test").expect("host parked");
     assert_eq!(parked.app, "held");
     assert_eq!(parked.reason, ParkedReason::Stopped);
@@ -3976,9 +3973,7 @@ async fn maintenance_toggle_parks_hostnames_in_router() {
     .execute(&state.pool)
     .await
     .unwrap();
-    crate::routes::apps::refresh_proxy_routes(&state)
-        .await
-        .unwrap();
+    crate::routing::refresh_proxy_routes(&state).await.unwrap();
     assert!(router_handle.is_parked("held.test").is_none());
     assert_eq!(router_handle.resolve("held.test").unwrap().port, 8400);
 }
@@ -7423,7 +7418,7 @@ async fn slot_deploy_keeps_the_previous_slot_build_installed() {
     let id = create_app(&router, "twobuilds", &source, 9470).await;
 
     let build1 = std::fs::read(&source).unwrap();
-    let (_, out) = crate::routes::apps::deploy_app(&state, &load_app(&state, &id).await)
+    let (_, out) = crate::deploy::deploy_app(&state, &load_app(&state, &id).await)
         .await
         .unwrap();
     assert_eq!(out.state, turaes_runtime::RunState::Running);
@@ -7432,7 +7427,7 @@ async fn slot_deploy_keeps_the_previous_slot_build_installed() {
     let mut build2 = build1.clone();
     build2.extend_from_slice(b"# build2\n");
     std::fs::write(&source, &build2).unwrap();
-    crate::routes::apps::deploy_app(&state, &load_app(&state, &id).await)
+    crate::deploy::deploy_app(&state, &load_app(&state, &id).await)
         .await
         .unwrap();
     assert_eq!(load_app(&state, &id).await.active_port, Some(10470));
@@ -7517,8 +7512,8 @@ async fn slot_state(
         turaes_runtime::Slot::A => app.port,
         turaes_runtime::Slot::B => app.port + offset,
     };
-    let spec = crate::routes::apps::spec_for_slot(&state.cfg, app, Some(slot), port as u16);
-    crate::routes::apps::runtime_for(&state.cfg, &app.runtime)
+    let spec = crate::deploy::spec_for_slot(&state.cfg, app, Some(slot), port as u16);
+    crate::deploy::runtime_for(&state.cfg, &app.runtime)
         .status(&spec)
         .await
         .unwrap()
@@ -7558,7 +7553,7 @@ async fn deploy_rereads_the_slot_pointer_under_the_lock() {
     let _procs = ProcAppGuard::new(&state, "stalerow");
     let source = write_health_server(dir.path());
     let id = create_app(&router, "stalerow", &source, 9480).await;
-    crate::routes::apps::deploy_app(&state, &load_app(&state, &id).await)
+    crate::deploy::deploy_app(&state, &load_app(&state, &id).await)
         .await
         .unwrap();
 
@@ -7567,13 +7562,9 @@ async fn deploy_rereads_the_slot_pointer_under_the_lock() {
     // not restart the live slot B in place.
     let stale = load_app(&state, &id).await;
     assert_eq!(stale.active_port, Some(9480));
-    crate::routes::apps::deploy_app(&state, &stale)
-        .await
-        .unwrap();
+    crate::deploy::deploy_app(&state, &stale).await.unwrap();
     assert_eq!(load_app(&state, &id).await.active_port, Some(10480));
-    crate::routes::apps::deploy_app(&state, &stale)
-        .await
-        .unwrap();
+    crate::deploy::deploy_app(&state, &stale).await.unwrap();
     let app = load_app(&state, &id).await;
     assert_eq!(app.active_port, Some(9480));
 
@@ -7603,7 +7594,7 @@ async fn drain_never_stops_the_slot_a_later_deploy_made_active() {
     let id = create_app(&router, "draincheck", &source, 9481).await;
 
     let deploy = || async {
-        crate::routes::apps::deploy_app(&state, &load_app(&state, &id).await)
+        crate::deploy::deploy_app(&state, &load_app(&state, &id).await)
             .await
             .unwrap()
     };
@@ -7641,7 +7632,7 @@ async fn monitor_leaves_a_stopped_app_stopped() {
     let _procs = ProcAppGuard::new(&state, "staysdown");
     let source = write_health_server(dir.path());
     let id = create_app(&router, "staysdown", &source, 9483).await;
-    crate::routes::apps::deploy_app(&state, &load_app(&state, &id).await)
+    crate::deploy::deploy_app(&state, &load_app(&state, &id).await)
         .await
         .unwrap();
     // The monitor has seen the app healthy, as it has for any running app.
@@ -7690,8 +7681,7 @@ async fn local_apps_record_what_was_asked_for() {
     let id = create_app(&router, "intent", &source, 9484).await;
     assert_eq!(desired_state(&state, &id).await, "stopped");
 
-    let deploy =
-        || async { crate::routes::apps::deploy_app(&state, &load_app(&state, &id).await).await };
+    let deploy = || async { crate::deploy::deploy_app(&state, &load_app(&state, &id).await).await };
     deploy().await.unwrap();
     assert_eq!(desired_state(&state, &id).await, "running");
     app_action(&router, &id, "stop").await;
@@ -7715,7 +7705,7 @@ async fn a_started_app_is_not_judged_by_checks_from_before() {
     let _procs = ProcAppGuard::new(&state, "comeback");
     let source = write_health_server(dir.path());
     let id = create_app(&router, "comeback", &source, 9485).await;
-    crate::routes::apps::deploy_app(&state, &load_app(&state, &id).await)
+    crate::deploy::deploy_app(&state, &load_app(&state, &id).await)
         .await
         .unwrap();
     // It went down by itself and the monitor noticed.
@@ -7725,8 +7715,8 @@ async fn a_started_app_is_not_judged_by_checks_from_before() {
         .await
         .unwrap();
     let app = load_app(&state, &id).await;
-    crate::routes::apps::runtime_for(&state.cfg, "proc")
-        .stop(&crate::routes::apps::active_spec(&state.cfg, &app))
+    crate::deploy::runtime_for(&state.cfg, "proc")
+        .stop(&crate::deploy::active_spec(&state.cfg, &app))
         .await
         .unwrap();
     let mut memo = crate::monitor::AppMemo::default();
@@ -7766,13 +7756,13 @@ async fn monitor_restarts_a_worker_that_died() {
     .execute(&state.pool)
     .await
     .unwrap();
-    crate::routes::apps::deploy_app(&state, &load_app(&state, "w1").await)
+    crate::deploy::deploy_app(&state, &load_app(&state, "w1").await)
         .await
         .unwrap();
     let app = load_app(&state, "w1").await;
-    let spec = crate::routes::apps::active_spec(&state.cfg, &app);
+    let spec = crate::deploy::active_spec(&state.cfg, &app);
     // Gone without anyone asking for a stop.
-    crate::routes::apps::runtime_for(&state.cfg, "proc")
+    crate::deploy::runtime_for(&state.cfg, "proc")
         .stop(&spec)
         .await
         .unwrap();
@@ -9410,7 +9400,7 @@ async fn app_following_builds_is_created_from_the_dashboard() {
     let (status, created) = send("POST", "/apps".into(), draft(json!({}))).await;
     assert_eq!(status, 201, "{created}");
     let id = created["application"]["id"].as_str().unwrap().to_string();
-    let env = crate::routes::apps::load_env(&state, &id).await.unwrap();
+    let env = crate::deploy::load_env(&state, &id).await.unwrap();
     assert_eq!(env["RUST_LOG"], "info");
     let (_, shown) = send("GET", format!("/apps/{id}"), json!(null)).await;
     assert_eq!(shown["builds"]["url"], "https://builds.example.com");

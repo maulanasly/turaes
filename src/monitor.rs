@@ -15,7 +15,8 @@ use turaes_core::models::Application;
 use turaes_monitor::{health, scrape, stats};
 use turaes_runtime::RunState;
 
-use crate::routes::apps::{active_spec, auto_restart, refresh_proxy_routes, runtime_for};
+use crate::deploy::{active_spec, auto_restart, runtime_for};
+use crate::routing::refresh_proxy_routes;
 use crate::state::AppState;
 
 /// Running aggregate for one app's current minute.

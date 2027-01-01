@@ -13,6 +13,7 @@ mod bootstrap;
 mod builds;
 mod cli;
 mod commands;
+mod deploy;
 mod edge;
 mod exec_policy;
 mod extract;
@@ -24,6 +25,7 @@ mod monitor;
 mod r2;
 mod remote;
 mod routes;
+mod routing;
 mod schedule;
 mod secrets;
 mod security;
@@ -865,7 +867,7 @@ async fn serve(cfg: Arc<Config>) {
             Default::default(),
         ));
         state.proxy_router = Some(proxy_router.clone());
-        if let Err(e) = routes::apps::refresh_proxy_routes(&state).await {
+        if let Err(e) = crate::routing::refresh_proxy_routes(&state).await {
             tracing::warn!(error = %e, "failed to build initial proxy routes");
         }
         let proxy_state = turaes_proxy::state(&cfg.proxy, proxy_router, cfg.dashboard_host());
@@ -879,7 +881,7 @@ async fn serve(cfg: Arc<Config>) {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
-                if let Err(e) = routes::apps::refresh_proxy_routes(&refresh_state).await {
+                if let Err(e) = crate::routing::refresh_proxy_routes(&refresh_state).await {
                     tracing::warn!(error = %e, "periodic proxy route refresh failed");
                 }
             }
@@ -887,7 +889,7 @@ async fn serve(cfg: Arc<Config>) {
     }
     let sweep_state = state.clone();
     tokio::spawn(async move {
-        if let Err(e) = routes::apps::stop_inactive_slots(&sweep_state).await {
+        if let Err(e) = crate::deploy::stop_inactive_slots(&sweep_state).await {
             tracing::warn!(error = %e, "stopping inactive slots failed");
         }
     });

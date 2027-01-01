@@ -10,8 +10,9 @@ use turaes_core::{Error, Result};
 
 use crate::audit;
 use crate::authz::{self, CurrentUser, Role};
-use crate::routes::apps::{fetch_org_app, refresh_proxy_routes};
+use crate::routes::apps::fetch_org_app;
 use crate::routes::{quotas, web};
+use crate::routing::refresh_proxy_routes;
 use crate::state::AppState;
 
 /// Body for adding an alias.

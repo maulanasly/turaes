@@ -15,8 +15,8 @@ use turaes_core::Result;
 use turaes_monitor::{health, scrape, stats};
 use turaes_runtime::{AppSpec, Deployer, RunState};
 
+use crate::deploy::runtime_for;
 use crate::grpc::pb;
-use crate::routes::apps::runtime_for;
 
 /// How long a deployed app may take to answer its health check. The agent does
 /// nothing else meanwhile.
