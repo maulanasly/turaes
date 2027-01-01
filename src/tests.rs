@@ -10432,3 +10432,25 @@ async fn backup_settings_are_checked_and_late_backups_alert() {
     let resp = send_as(&state, Some(&tenant), "POST", uri, Some(body)).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_sign_in_survives_other_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let pool = state.pool.clone();
+    let writer = tokio::spawn(async move {
+        loop {
+            sqlx::query("UPDATE organizations SET name = name")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    });
+    for n in 0..200 {
+        let user = crate::authz::resolve(&state, 990_000 + n, &format!("user{n}"), None)
+            .await
+            .unwrap();
+        assert_eq!(user.orgs.len(), 1);
+    }
+    writer.abort();
+}
