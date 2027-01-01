@@ -1,5 +1,7 @@
 //! Per-application environment variables (values sealed at rest, never returned).
 
+use std::collections::BTreeMap;
+
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -34,6 +36,19 @@ pub(crate) fn validate_key(key: &str) -> Result<()> {
             "key must match [A-Za-z_][A-Za-z0-9_]*".into(),
         ))
     }
+}
+
+/// Check the variables of a new app. Errors name the variable, never its value.
+pub(crate) fn check_all(env: &BTreeMap<String, String>) -> Result<()> {
+    for (key, value) in env {
+        validate_key(key)
+            .and_then(|()| turaes_core::unitsafe::check_env_value("value", value))
+            .map_err(|e| Error::FieldValidation {
+                field: "env".into(),
+                detail: format!("'{key}': {e}"),
+            })?;
+    }
+    Ok(())
 }
 
 /// `GET /api/v1/orgs/{org}/apps/{id}/env` — list keys only (values are never returned).

@@ -505,6 +505,8 @@ async fn add(
         auto_restart: None,
         mem_limit_mb: None,
         cpu_quota_pct: None,
+        env: None,
+        builds: None,
     };
     let (kind, port, binary_path) = apps::resolve_kind_shape(&shape).await?;
     if port != 0 {
@@ -703,14 +705,15 @@ async fn follow(
     let changed = match (&source, off) {
         (Some((url, token_file)), _) => {
             let token = tokio::fs::read_to_string(token_file).await?;
-            crate::follow::set(state, &app, url, token.trim()).await?;
+            let source = crate::follow::Source {
+                url: url.clone(),
+                token: Some(token),
+            };
+            crate::follow::set(state, &app, &source).await?;
             Some(serde_json::json!({"url": url, "via": "cli"}))
         }
         (None, true) => {
-            sqlx::query("DELETE FROM build_sources WHERE application_id = ?")
-                .bind(&app.id)
-                .execute(&state.pool)
-                .await?;
+            crate::follow::unset(state, &app.id).await?;
             Some(serde_json::json!({"off": true, "via": "cli"}))
         }
         (None, false) => None,

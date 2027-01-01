@@ -67,6 +67,54 @@ pub struct CreateApp {
     pub mem_limit_mb: Option<i64>,
     /// CPU ceiling in percent of one core (systemd only).
     pub cpu_quota_pct: Option<i64>,
+    /// Variables, stored together with the app so that a build cannot start
+    /// without them.
+    pub env: Option<BTreeMap<String, String>>,
+    /// Build store to follow instead of a binary on this host.
+    pub builds: Option<crate::follow::Source>,
+}
+
+impl CreateApp {
+    /// An app that follows builds never reads its binary path, but the column
+    /// is required.
+    fn fill_binary_path(&mut self, cfg: &Config) {
+        let missing = self
+            .binary_path
+            .as_deref()
+            .is_none_or(|b| b.trim().is_empty());
+        if self.builds.is_some() && missing {
+            self.binary_path = Some(format!("{}/{}", cfg.runtime.bin_dir, self.name));
+        }
+    }
+
+    /// Check the parts only creation has: variables and build store.
+    async fn check_extras(
+        &self,
+        state: &AppState,
+        user: &CurrentUser,
+    ) -> Vec<Result<Option<crate::follow::Checked>>> {
+        let mut results = Vec::new();
+        if let Some(env) = &self.env {
+            results.push(crate::routes::env::check_all(env).map(|()| None));
+        }
+        if let Some(source) = &self.builds {
+            let kind = self.kind.as_deref().unwrap_or("service");
+            results.push(
+                if let Err(e) = crate::routes::builds::require_operator(user) {
+                    Err(e)
+                } else if kind != "service" || self.command.is_some() {
+                    Err(Error::FieldValidation {
+                        field: "builds_url".into(),
+                        detail: "only web services without an explicit command can follow builds"
+                            .into(),
+                    })
+                } else {
+                    crate::follow::resolve(state, source).await.map(Some)
+                },
+            );
+        }
+        results
+    }
 }
 
 /// Query for historical stats.
@@ -222,6 +270,7 @@ fn draft_from_create(
         mem_limit_mb: input.mem_limit_mb,
         cpu_quota_pct: input.cpu_quota_pct,
         metrics_path: input.metrics_path.clone(),
+        follows_builds: input.builds.is_some(),
         except_app_id: String::new(),
         operator,
         is_create: true,
@@ -279,6 +328,7 @@ fn draft_from_update(app: &Application, org_id: &str, input: &UpdateApp) -> Chec
         mem_limit_mb: input.mem_limit_mb.clone().apply(app.mem_limit_mb),
         cpu_quota_pct: input.cpu_quota_pct.clone().apply(app.cpu_quota_pct),
         metrics_path: input.metrics_path.clone().or(app.metrics_path.clone()),
+        follows_builds: false,
         except_app_id: app.id.clone(),
         // Create-only checks read this; updates never consult it.
         operator: false,
@@ -834,6 +884,8 @@ pub struct PreflightBody {
     pub mem_limit_mb: Option<i64>,
     pub cpu_quota_pct: Option<i64>,
     pub metrics_path: Option<String>,
+    pub env: Option<BTreeMap<String, String>>,
+    pub builds: Option<crate::follow::Source>,
 }
 
 /// `POST /api/v1/orgs/{org}/apps/preflight` — validate a draft without
@@ -900,10 +952,8 @@ pub async fn preflight(
                 },
             )
         }
-        None => draft_from_create(
-            &state,
-            &org_id,
-            &CreateApp {
+        None => {
+            let mut create = CreateApp {
                 name: input.name.clone().unwrap_or_default(),
                 description: None,
                 binary_path: input.binary_path.clone(),
@@ -921,9 +971,17 @@ pub async fn preflight(
                 auto_restart: None,
                 mem_limit_mb: input.mem_limit_mb,
                 cpu_quota_pct: input.cpu_quota_pct,
-            },
-            user.is_operator(),
-        ),
+                env: input.env.clone(),
+                builds: input.builds.clone(),
+            };
+            create.fill_binary_path(&state.cfg);
+            for result in create.check_extras(&state, &user).await {
+                if let Err(e) = result {
+                    extra.push(app_validation::error_to_issue(e, "builds_url"));
+                }
+            }
+            draft_from_create(&state, &org_id, &create, user.is_operator())
+        }
     };
     let (mut errors, warnings, checks) = app_validation::validate_draft(&state, &draft).await;
     errors.extend(extra);
@@ -940,13 +998,18 @@ pub async fn create(
     State(state): State<AppState>,
     Extension(user): Extension<CurrentUser>,
     Path(org): Path<String>,
-    Json(input): Json<CreateApp>,
+    Json(mut input): Json<CreateApp>,
 ) -> Result<(StatusCode, Json<serde_json::Value>)> {
     let org_id = authz::authorize_org(&state, &user, &org, Role::Admin).await?;
     // Hold across quota check and INSERT so concurrent creates cannot
     // over-admit past the org budgets.
     let _org_guard = state.org_create_lock(&org_id).await;
     validate_name(&input.name).map_err(|error| at_field(error, "name"))?;
+    input.fill_binary_path(&state.cfg);
+    let mut builds = None;
+    for result in input.check_extras(&state, &user).await {
+        builds = result?;
+    }
     app_validation::check_unit_fields(&app_validation::UnitFields {
         args: input.args.as_deref(),
         command: input.command.as_deref(),
@@ -998,6 +1061,7 @@ pub async fn create(
             detail: format!("server '{server_id}' does not exist"),
         });
     }
+    app_validation::require_server_can_run(&kind, input.command.is_some(), &server_id)?;
     if port != 0 {
         ensure_port_free(&state.pool, port, state.cfg.runtime.slot_offset as i64, "")
             .await
@@ -1033,6 +1097,9 @@ pub async fn create(
         .map(serde_json::to_string)
         .transpose()
         .map_err(|e| Error::BadRequest(format!("invalid command argv: {e}")))?;
+    // One transaction: the follower must never see the app without its variables.
+    let env = input.env.unwrap_or_default();
+    let mut tx = state.pool.begin().await?;
     let inserted = sqlx::query_as::<_, Application>(
         "INSERT INTO applications \
          (id, org_id, name, description, binary_path, args, port, health_path, metrics_path, domain, \
@@ -1063,7 +1130,7 @@ pub async fn create(
     .bind(&command_json)
     .bind(&input.workdir)
     .bind(&input.publish_dir)
-    .fetch_one(&state.pool)
+    .fetch_one(&mut *tx)
     .await
     .map_err(map_unique_name)
     .map_err(|error| at_field(error, "name"))?;
@@ -1077,8 +1144,23 @@ pub async fn create(
     .bind(&inserted.id)
     .bind(&inserted.server_id)
     .bind(inserted.port)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
+    for (key, value) in &env {
+        sqlx::query(
+            "INSERT INTO env_vars (id, application_id, key, value_enc) VALUES (?, ?, ?, ?)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&inserted.id)
+        .bind(key)
+        .bind(state.secrets.seal(value)?)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if let Some(source) = &builds {
+        crate::follow::save(&mut tx, &inserted.id, source).await?;
+    }
+    tx.commit().await?;
 
     audit::record(
         &state,
@@ -1088,7 +1170,15 @@ pub async fn create(
         "app.create",
         Some("application"),
         Some(&inserted.id),
-        Some(&serde_json::json!({"name": inserted.name, "port": inserted.port}).to_string()),
+        Some(
+            &serde_json::json!({
+                "name": inserted.name,
+                "port": inserted.port,
+                "env": env.keys().collect::<Vec<_>>(),
+                "builds": builds.map(|b| b.url),
+            })
+            .to_string(),
+        ),
     )
     .await?;
 
@@ -2331,6 +2421,16 @@ pub async fn update(
             detail: "static sites serve files and cannot run a command".into(),
         });
     }
+    if command_was_set && crate::follow::status(&state.pool, &id).await?.is_some() {
+        return Err(Error::FieldValidation {
+            field: "command".into(),
+            detail: "this app follows a build store; stop following it first".into(),
+        });
+    }
+    // Only when this request causes it, so older rows stay editable.
+    if command_was_set || server_id != app.server_id {
+        app_validation::require_server_can_run(&app.kind, command.is_some(), &server_id)?;
+    }
     let workdir = input.workdir.apply(app.workdir);
     let publish_dir_was_set = matches!(&input.publish_dir, PatchValue::Value(_));
     let publish_dir = input.publish_dir.apply(app.publish_dir);
@@ -2365,7 +2465,8 @@ pub async fn update(
     let args = if command_was_set {
         None
     } else {
-        input.args.or(app.args)
+        // An empty value clears them.
+        input.args.or(app.args).filter(|a| !a.trim().is_empty())
     };
     let binary_path = match &command {
         Some(argv) => argv[0].clone(),
