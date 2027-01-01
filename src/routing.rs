@@ -100,6 +100,7 @@ pub async fn refresh_proxy_routes(state: &AppState) -> Result<()> {
     let Some(router) = &state.proxy_router else {
         return Ok(());
     };
+    let _guard = state.routes_lock().await;
     let mut hosts = host_routes(&state.pool).await?;
     if let Some(host) = state.cfg.dashboard_host() {
         let host = host.to_lowercase();

@@ -79,6 +79,12 @@ impl AppState {
         self.key_lock(&format!("create:{org_id}")).await
     }
 
+    /// Serialize route refreshes: one that read the apps earlier must not
+    /// publish over one that read them later.
+    pub async fn routes_lock(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.key_lock("routes").await
+    }
+
     /// Download a missing artifact once, however many requests want it.
     pub async fn artifact_lock(&self, hex: &str) -> tokio::sync::OwnedMutexGuard<()> {
         self.key_lock(&format!("artifact:{hex}")).await
