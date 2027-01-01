@@ -543,8 +543,8 @@ async fn add(
     let app = sqlx::query_as::<_, Application>(
         "INSERT INTO applications \
          (id, org_id, name, binary_path, args, port, health_path, metrics_path, domain, runtime, \
-          auto_restart, kind, command, workdir, publish_dir, status) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 'stopped') RETURNING *",
+          auto_restart, kind, command, workdir, publish_dir, status, desired_state) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 'stopped', 'stopped') RETURNING *",
     )
     .bind(&id)
     .bind(org_id)

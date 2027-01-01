@@ -315,6 +315,7 @@ Response (`201`):
     "runtime": "systemd",
     "auto_restart": true,
     "status": "stopped",
+    "desired_state": "stopped",
     "created_at": "2026-10-01 15:54:24",
     "updated_at": "2026-10-01 15:54:24"
   }

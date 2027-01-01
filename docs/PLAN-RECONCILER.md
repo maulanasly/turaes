@@ -3,7 +3,7 @@
 Make the control plane's own host work the way workers already do: the database
 says what should run, and one loop makes it so.
 
-Status: **proposed**, nothing below is implemented.
+Status: **step 1 done**, steps 2 to 4 proposed.
 
 ## Why
 
@@ -20,8 +20,8 @@ itself and holds the progress in memory, so:
   run. For a worker app that means both do work.
 - **The CLI and the server do not share a lock.** `deploy_lock` lives in one
   process, so both can pick the same slot.
-- **`status` means two things.** `stopped` is an instruction, every other value
-  is an observation. `desired_state` exists but only remote apps use it.
+- **`status` meant two things** (fixed by step 1). `stopped` was an instruction,
+  every other value an observation.
 
 ## Decisions
 
@@ -44,12 +44,11 @@ server keeps working. The kernel frees the lock if the holder dies.
 
 Each step is one PR and leaves `main` working.
 
-**1. Record local intent.** Stop, start, restart and deploy write
+**1. Record local intent (done).** Stop, start, restart and deploy write
 `desired_state` for local apps. The monitor, `follow.rs` and the proxy read it
-instead of `status = 'stopped'`. The migration sets `desired_state = 'stopped'`
-for local apps that were deployed and have `status = 'stopped'`. Before the
-monitor was fixed, a worker app that died could be recorded as `stopped` too, so
-list the affected apps in the release note.
+instead of `status = 'stopped'`. New apps start as `stopped`. Migration 024 takes
+the intent of existing apps from their status. Before the monitor was fixed, a
+worker app that died could be recorded as `stopped` too; it needs one Start.
 
 **2. Move deploys out of the handlers.** Slot choice, install, health gate,
 cutover, drain and rollback move from `src/routes/apps.rs` to `src/deploy.rs`.
@@ -82,7 +81,8 @@ deployment status has to know `superseded`, including the dashboard and alerts.
 - CLI and API deploy of one app at once: one slot runs, the newest row wins.
 - Stop an app and reboot a VM: it stays stopped. Deploy twice and reboot: one
   slot runs. Use a VM, never a privileged container (see `AGENTS.md`).
-- Roll the binary back to the previous release on a migrated database.
+- Roll back a release: an older binary refuses a newer schema, so this means
+  restoring the snapshot taken before the migration. Jobs queued since are lost.
 
 ## Not included
 
