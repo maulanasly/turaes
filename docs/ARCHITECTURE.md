@@ -169,6 +169,8 @@ ProtectSystem=strict
 ReadWritePaths=/var/lib/{app}
 MemoryMax={mem_limit_mb}M    # only when the app sets a limit
 CPUQuota={cpu_quota_pct}%    # only when the app sets a limit
+IPAddressDeny=any            # only with "No internet access"
+IPAddressAllow=localhost
 TasksMax=512
 ```
 

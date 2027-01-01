@@ -62,6 +62,9 @@ pub struct AppSpec {
     /// CPU ceiling in percent of one core (`CPUQuota=`); unset = unlimited.
     #[serde(default)]
     pub cpu_quota_pct: Option<u32>,
+    /// No network beyond the server itself (`IPAddressDeny=`).
+    #[serde(default)]
+    pub local_only: bool,
     /// Application kind: `service` (default), `static` (serve a directory),
     /// or `worker` (background process, no HTTP surface).
     #[serde(default = "default_kind")]

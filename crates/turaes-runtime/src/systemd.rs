@@ -238,6 +238,16 @@ fn exec_line(spec: &AppSpec) -> Result<String> {
     }
 }
 
+/// The kernel drops everything that is not loopback, in both directions, so the
+/// app needs nginx (or another app) on the same server to be reached.
+fn network_limits(spec: &AppSpec) -> &'static str {
+    if spec.local_only {
+        "IPAddressDeny=any\nIPAddressAllow=localhost\n"
+    } else {
+        ""
+    }
+}
+
 /// Render a hardened systemd unit for an app. Pure so it is trivially testable.
 pub fn render_unit(spec: &AppSpec) -> Result<String> {
     let env_file = match spec.env_file.as_deref() {
@@ -253,6 +263,7 @@ pub fn render_unit(spec: &AppSpec) -> Result<String> {
         .cpu_quota_pct
         .map(|c| format!("CPUQuota={c}%\n"))
         .unwrap_or_default();
+    let network = network_limits(spec);
     Ok(format!(
         "[Unit]\n\
          Description=turaes-managed application ({name})\n\
@@ -274,6 +285,7 @@ pub fn render_unit(spec: &AppSpec) -> Result<String> {
          ReadWritePaths={state_dir}\n\
          {memory}\
          {cpu}\
+         {network}\
          TasksMax=512\n\
          \n\
          [Install]\n\
@@ -287,6 +299,7 @@ pub fn render_unit(spec: &AppSpec) -> Result<String> {
         exec = exec_line(spec)?,
         memory = memory,
         cpu = cpu,
+        network = network,
     ))
 }
 
@@ -302,6 +315,7 @@ pub fn render_static_unit(spec: &AppSpec, server_bin: &str) -> Result<String> {
         .cpu_quota_pct
         .map(|c| format!("CPUQuota={c}%\n"))
         .unwrap_or_default();
+    let network = network_limits(spec);
     unitsafe::check_executable("server_bin", server_bin)?;
     let public_dir = spec.public_dir();
     unitsafe::reject_control_chars("publish_dir", &public_dir)?;
@@ -325,6 +339,7 @@ pub fn render_static_unit(spec: &AppSpec, server_bin: &str) -> Result<String> {
          ReadWritePaths={state_dir}\n\
          {memory}\
          {cpu}\
+         {network}\
          TasksMax=512\n\
          \n\
          [Install]\n\
@@ -338,6 +353,7 @@ pub fn render_static_unit(spec: &AppSpec, server_bin: &str) -> Result<String> {
         state_dir = directive("state_dir", &spec.state_dir)?,
         memory = memory,
         cpu = cpu,
+        network = network,
     ))
 }
 
@@ -686,6 +702,7 @@ mod tests {
             user: None,
             mem_limit_mb: None,
             cpu_quota_pct: None,
+            local_only: false,
             kind: "service".into(),
             command: None,
             workdir: None,
@@ -719,6 +736,18 @@ mod tests {
         assert!(!bare.contains("MemoryMax="));
         assert!(!bare.contains("CPUQuota="));
         assert!(bare.contains("TasksMax=512"));
+    }
+
+    #[test]
+    fn local_only_apps_get_no_network_beyond_the_server() {
+        let limits = "IPAddressDeny=any\nIPAddressAllow=localhost\n";
+        let mut s = spec();
+        assert!(!render_unit(&s).unwrap().contains("IPAddress"));
+        s.local_only = true;
+        assert!(render_unit(&s).unwrap().contains(limits));
+        s.kind = "static".into();
+        let unit = render_static_unit(&s, "/usr/local/bin/turaes").unwrap();
+        assert!(unit.contains(limits));
     }
 
     #[test]

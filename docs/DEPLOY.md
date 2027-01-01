@@ -361,6 +361,12 @@ Notes:
 - Optional fields: `server_id` (default `local`), `runtime` (`systemd` default,
   `proc` fallback), `mem_limit_mb` / `cpu_quota_pct` (systemd only), `args`,
   `description`, `auto_restart`.
+- **No internet access** (`local_only`, systemd only) is for a helper that only
+  other programs on its server need. systemd drops all its traffic except
+  loopback, in both directions, so it also cannot be reached from another
+  server. Name lookups through a resolver on the server itself still work. It
+  takes effect on the next deploy. A manifest does not set it, and applying one
+  keeps it. Agents from before this setting ignore it, so update them first.
 - Deploys are blue/green with a health gate: the new slot must answer its
   health path before traffic cuts over.
 
