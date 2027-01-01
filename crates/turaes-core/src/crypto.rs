@@ -14,7 +14,7 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use rand::RngCore;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -164,7 +164,7 @@ impl SecretBox {
     /// blob using the primary cipher.
     pub fn seal(&self, plaintext: &str) -> Result<String> {
         let mut nonce_bytes = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut nonce_bytes);
+        rand::rng().fill_bytes(&mut nonce_bytes);
         let nonce = Nonce::from_slice(&nonce_bytes);
         let ciphertext = self.primary[0]
             .encrypt(nonce, plaintext.as_bytes())
@@ -182,7 +182,7 @@ impl SecretBox {
     /// tests only — everything else must use [`SecretBox::seal`].
     pub fn seal_legacy(&self, plaintext: &str) -> Result<String> {
         let mut nonce_bytes = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut nonce_bytes);
+        rand::rng().fill_bytes(&mut nonce_bytes);
         let nonce = Nonce::from_slice(&nonce_bytes);
         let ciphertext = self.legacy[0]
             .encrypt(nonce, plaintext.as_bytes())
@@ -225,7 +225,7 @@ impl SecretBox {
 /// Generate a URL-safe random token of `bytes` entropy (CSRF/OAuth state).
 pub fn random_token(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
-    rand::thread_rng().fill_bytes(&mut buf);
+    rand::rng().fill_bytes(&mut buf);
     URL_SAFE_NO_PAD.encode(buf)
 }
 
