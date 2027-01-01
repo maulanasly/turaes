@@ -139,6 +139,7 @@ a.brand:hover { text-decoration: none; }
   .avatar-menu a[role="menuitem"], .avatar-menu button[role="menuitem"] { min-height: 44px; }
   .tabs a { padding: 10px 14px; }
   .seg button { padding: 8px 14px; }
+  .subnav a { min-height: 44px; }
   .wizard-steps button { min-height: 44px; }
   .alert-banner a { display: inline-flex; align-items: center; min-height: 44px; }
   .toast-x { min-width: 44px; min-height: 44px; }
@@ -353,6 +354,12 @@ input[aria-invalid="true"], select[aria-invalid="true"] { border-color: var(--ba
 .tabs a { padding: 7px 12px; color: var(--muted); border-bottom: 2px solid transparent; }
 .tabs a.active { color: var(--text); border-bottom-color: var(--signal); }
 .tabs a:hover { text-decoration: none; }
+
+/* Second level under the app tabs: quieter than .tabs, and it wraps. */
+.subnav { display: flex; flex-wrap: wrap; gap: 4px; margin: 0 0 14px; }
+.subnav a { display: inline-flex; align-items: center; padding: 5px 12px; border-radius: 6px; color: var(--muted); font-size: 13px; font-weight: 600; }
+.subnav a:hover { color: var(--text); background: var(--panel-2); text-decoration: none; }
+.subnav a.active { color: var(--text); background: var(--border); box-shadow: inset 0 0 0 1px var(--control-border); }
 
 table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); font-size: 13px; vertical-align: top; }

@@ -82,8 +82,8 @@ export function WebSettings({ app, web, onSaved }) {
           <p class="muted small mono">/etc/nginx/sites-enabled/turaes-app-${app.name}.conf</p>
           <pre class="mono small">${web.config}</pre></details>`}`
         : html`<p class="muted small">${app.domain
-          ? "Off. Turn it on to let turaes set up nginx and the HTTPS certificate on this app's server, and renew it."
-          : "Save a primary domain above first. Then turaes can set up nginx and the HTTPS certificate for it."}</p>`}
+          ? "Not set up. turaes can set up nginx and the HTTPS certificate on this app's server, and renew it."
+          : "Save a primary domain under General first. Then turaes can set up nginx and the HTTPS certificate for it."}</p>`}
       ${(web || app.domain) && html`
         <label>Largest upload (MB)
           <input name="max_body_mb" type="number" min="1" max="1024" defaultValue=${web ? web.max_body_mb : 10}
@@ -91,7 +91,7 @@ export function WebSettings({ app, web, onSaved }) {
           ${error && html`<span class="form-error" id="web-error" role="alert">${error}</span>`}
         </label>
         <div class="controls">
-          <button class="btn" type="submit" disabled=${busy}>${busy ? "Saving…" : web ? "Save" : "Turn on"}</button>
+          <button class="btn" type="submit" disabled=${busy}>${busy ? "Saving…" : web ? "Save" : "Set up HTTPS"}</button>
           ${web && html`
             <button class="btn ghost" type="button" disabled=${busy} onClick=${() => retry(app, web, onSaved)}>${retryLabel(web)}</button>
             <button class="btn ghost" type="button" disabled=${busy} onClick=${stop}>Stop managing</button>`}

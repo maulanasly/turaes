@@ -166,7 +166,7 @@ export function BuildsSettings({ app, builds, onSaved }) {
       ${here && entry === undefined && html`<p class="muted small">${entryError ? `Could not ask the store which repository it accepts: ${entryError}` : "Asking the store which repository it accepts…"}</p>`}
       <${BuildsHelp} name=${app.name} draft=${draft} managed=${managesStore(draft, managed)} />
       <div class="controls">
-        <button class="btn" type="submit" disabled=${busy}>${busy ? "Saving…" : builds ? "Save" : "Turn on"}</button>
+        <button class="btn" type="submit" disabled=${busy}>${busy ? "Saving…" : builds ? "Save" : "Turn on builds"}</button>
         ${builds && html`<button class="btn ghost" type="button" disabled=${busy} onClick=${stop}>Stop taking builds</button>`}
       </div>
     </form>`;

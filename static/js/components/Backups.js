@@ -267,7 +267,7 @@ export function BackupSettings({ app }) {
         </div>
       </details>
       <div class="controls">
-        <button class="btn" type="submit" disabled=${busy}>${busy ? "Saving…" : data.on ? "Save" : "Turn on"}</button>
+        <button class="btn" type="submit" disabled=${busy}>${busy ? "Saving…" : data.on ? "Save" : "Turn on backups"}</button>
         ${data.on && html`
           <button class="btn ghost" type="button" disabled=${busy || data.pending} onClick=${run}>Back up now</button>
           <button class="btn ghost" type="button" disabled=${busy} onClick=${stop}>Stop backups</button>`}

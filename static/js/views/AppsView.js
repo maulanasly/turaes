@@ -150,8 +150,7 @@ export function AppsView({ servers, role }) {
         ? html`<${Skeleton} lines={4} height=${64} />`
         : apps.length === 0
           ? html`<p class="muted">No applications yet.</p>
-            ${canCreate && html`<div class="controls"><a class="btn" href="#/apps/new">Create your first app</a>
-              <a class="btn ghost" href="#/catalog">Start from a template</a></div>`}`
+            ${canCreate && html`<div class="controls"><a class="btn" href="#/apps/new">Create your first app</a></div>`}`
           : filtered.length === 0
           ? html`<p class="muted">No applications match this filter.</p>`
           : view === "list"

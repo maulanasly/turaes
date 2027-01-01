@@ -39,7 +39,7 @@ test("error-wired inputs carry names so errors can focus them", () => {
 
 test("topbar uses a flat primary nav with the account section in an avatar menu", () => {
   const src = readFileSync(new URL("../../static/js/app.js", import.meta.url), "utf8");
-  // No grouped clusters: primary nav is Applications + Catalog + Servers + Alerts.
+  // No grouped clusters: primary nav is Applications + Servers + Alerts.
   assert.ok(src.includes('class="nav-list"'), "primary nav renders a flat nav-list");
   assert.ok(!src.includes("nav-group"), "grouped nav clusters are gone");
   assert.ok(!src.includes("nav-label"), "nav section labels are gone");
@@ -54,8 +54,6 @@ test("topbar uses a flat primary nav with the account section in an avatar menu"
   assert.ok(!src.includes("${health ? \"Healthy\""), "separate Healthy/Unreachable text is gone");
   // Triage aid: firing alerts badge on the Alerts entry it counts.
   assert.ok(/view="alerts" label="Alerts" badge=/.test(src), "Alerts carries the badge");
-  // Catalog is a first-class peer in the primary nav, not the account menu.
-  assert.ok(src.includes('view="catalog"'), "Catalog is a primary nav entry");
   // Disclosures stay accessible.
   assert.ok(src.includes('aria-haspopup="menu"'), "avatar button exposes the menu");
   assert.ok(src.includes('aria-expanded=${userMenuOpen}'), "avatar menu reports expanded state");
@@ -69,7 +67,7 @@ test("app detail exposes the maintenance toggle and parked hint", () => {
 });
 
 test("expired sessions never render as empty data", () => {
-  for (const file of ["views/AppsView.js", "views/ServersView.js", "views/CatalogView.js"]) {
+  for (const file of ["views/AppsView.js", "views/ServersView.js"]) {
     const src = readFileSync(new URL(`../../static/js/${file}`, import.meta.url), "utf8");
     assert.ok(!src.includes("setApps([]); setError(null)"), `${file} must not fake empty data on 401`);
     assert.ok(!src.includes("setServers([]); setError(null)"), `${file} must not fake empty data on 401`);
