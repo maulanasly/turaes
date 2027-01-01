@@ -8879,7 +8879,7 @@ async fn build_store_checks_who_uploads_and_who_reads() {
     let forged = jsonwebtoken::encode(
         &head,
         &json!({"repository": "me/shop"}),
-        &jsonwebtoken::EncodingKey::from_secret(b"x"),
+        &jsonwebtoken::EncodingKey::from_secret(b"x").unwrap(),
     )
     .unwrap();
     assert_eq!(put_build(&url, &forged, body, &sum).await, 401);

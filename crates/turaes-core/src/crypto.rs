@@ -71,12 +71,9 @@ impl TokenIssuer {
             iat: now.timestamp(),
             exp: (now + chrono::Duration::days(self.ttl_days)).timestamp(),
         };
-        jsonwebtoken::encode(
-            &jsonwebtoken::Header::default(),
-            &claims,
-            &jsonwebtoken::EncodingKey::from_secret(&self.key),
-        )
-        .map_err(|e| Error::Internal(format!("failed to mint token: {e}")))
+        jsonwebtoken::EncodingKey::from_secret(&self.key)
+            .and_then(|key| jsonwebtoken::encode(&jsonwebtoken::Header::default(), &claims, &key))
+            .map_err(|e| Error::Internal(format!("failed to mint token: {e}")))
     }
 
     /// Verify a token and return its claims. During rotation, the previous
@@ -84,11 +81,10 @@ impl TokenIssuer {
     pub fn verify(&self, token: &str) -> Result<Claims> {
         let keys = std::iter::once(&self.key).chain(self.previous.iter());
         for key in keys {
-            if let Ok(data) = jsonwebtoken::decode::<Claims>(
-                token,
-                &jsonwebtoken::DecodingKey::from_secret(key),
-                &jsonwebtoken::Validation::default(),
-            ) {
+            let data = jsonwebtoken::DecodingKey::from_secret(key).and_then(|key| {
+                jsonwebtoken::decode::<Claims>(token, &key, &jsonwebtoken::Validation::default())
+            });
+            if let Ok(data) = data {
                 return Ok(data.claims);
             }
         }
