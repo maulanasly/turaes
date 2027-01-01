@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseRoute, pathFor, APP_TABS, RANGES, DEFAULT_RANGE, normalizeRange, rangeToHours } from "../../static/js/lib/route.js";
+import { pageTitle, parseRoute, pathFor, APP_TABS, RANGES, DEFAULT_RANGE, normalizeRange, rangeToHours } from "../../static/js/lib/route.js";
 
 test("default and empty hash -> apps", () => {
   assert.deepEqual(parseRoute(""), { view: "apps" });
@@ -98,4 +98,9 @@ test("create wizard and alerts are routes", () => {
 
 test("old catalog links still open the wizard", () => {
   assert.deepEqual(parseRoute("#/apps?template=web"), { view: "newapp", template: "web" });
+});
+
+test("page titles start with the name", () => {
+  assert.equal(pageTitle("beruang", "Settings"), "beruang · Settings · turaes");
+  assert.equal(pageTitle("Servers"), "Servers · turaes");
 });

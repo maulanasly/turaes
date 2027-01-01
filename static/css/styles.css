@@ -443,11 +443,14 @@ summary { cursor: pointer; color: var(--muted); }
   table.app-list td[data-label="Name"] a::after { content: ""; position: absolute; inset: 0; }
 }
 @media (max-width: 720px) {
-  .tabs { flex-wrap: nowrap; overflow-x: auto; }
-  /* Six tabs already scroll here; group captions only push them further off. */
+  /* Two rows of three: a scrolling strip hid Environment and Settings. */
+  .tabs { display: grid; grid-template-columns: repeat(3, auto); gap: 0; }
   .tab-label { display: none; }
-  .tab-group { flex-shrink: 0; }
-  .tab-group + .tab-group { margin-left: 0; padding-left: 4px; }
+  .tab-group { display: contents; }
+  .tabs a { padding: 12px 2px; text-align: center; font-size: 13px; }
+  /* Port and process manager are in Settings; keep the page content close. */
+  .status-strip { display: grid; gap: 4px; padding: 8px 2px; margin-bottom: 0; }
+  .stat-minor { display: none; }
 }
 
 .menu { position: relative; display: inline-block; }

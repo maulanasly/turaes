@@ -3,6 +3,7 @@ import { useEffect, useState } from "preact/hooks";
 import { oapi } from "../lib/api.js";
 import { toast } from "../lib/toast.js";
 import { confirmAction } from "../lib/confirm.js";
+import { markSaved } from "../lib/unsaved.js";
 import {
   buildsPayload, buildsSummary, managesStore, repoErrors, storeSource, storeUrl, unfollowConsequences, workflowExample,
 } from "../lib/appForm.js";
@@ -125,6 +126,7 @@ export function BuildsSettings({ app, builds, onSaved }) {
       await oapi(path, { method: "PUT", body: JSON.stringify(buildsPayload(draft, editable)) });
       toast.success(`${app.name} now takes builds from GitHub`);
       set({ builds_token: "", builds_admin_token: "" });
+      markSaved(e.target);
       const r = await oapi("/build-stores").catch(() => null);
       if (r) { setStores(r.stores || []); setManaged(r.managed || []); }
       onSaved();
@@ -149,7 +151,7 @@ export function BuildsSettings({ app, builds, onSaved }) {
   };
   const fields = { draft, set, errors };
   return html`
-    <form class="form" noValidate onSubmit=${save}>
+    <form class="form" data-unsaved noValidate onSubmit=${save}>
       <h2>Builds from GitHub</h2>
       <p class="muted small">${builds ? buildsSummary(builds) : "Off. Turn it on to deploy each new build by itself, starting with the newest."}</p>
       <div class="row">

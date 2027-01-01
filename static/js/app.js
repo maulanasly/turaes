@@ -4,7 +4,8 @@ import { useEffect, useState, useCallback, useRef } from "preact/hooks";
 import { html } from "./lib/html.js";
 import { api, setOrg, getOrg, oapi, onUnauthorized } from "./lib/api.js";
 import { toast } from "./lib/toast.js";
-import { useRoute, pathFor, navigate } from "./lib/router.js";
+import { confirmLeave } from "./lib/unsaved.js";
+import { useRoute, pathFor, navigate, pageTitle } from "./lib/router.js";
 import { Toasts } from "./components/Toasts.js";
 import { ConfirmHost } from "./components/ConfirmHost.js";
 import { ErrorBoundary } from "./components/ErrorBoundary.js";
@@ -51,12 +52,10 @@ function ThemeIcon({ theme }) {
 
 const VIEW_TITLES = {
   apps: "Applications",
-  app: "Application",
   newapp: "New application",
   alerts: "Alerts",
   catalog: "Catalog",
   servers: "Servers",
-  server: "Server",
   tokens: "API tokens",
   org: "Organization",
   about: "About",
@@ -92,7 +91,10 @@ function Shell() {
   // scrolling) so keyboard/SR users land on fresh content. Keyed on id/tab as
   // well as view so app→app and tab→tab moves are announced too.
   useEffect(() => {
-    document.title = `turaes: ${VIEW_TITLES[route.view] || "Applications"}`;
+    // App and server pages put their own name in the title once it is known.
+    if (route.view !== "app" && route.view !== "server") {
+      document.title = pageTitle(VIEW_TITLES[route.view] || "Applications");
+    }
     setMenuOpen(false);
     setUserMenuOpen(false);
     if (mainRef.current) {
@@ -120,11 +122,22 @@ function Shell() {
   // dismiss it, and focus returns to the avatar button.
   useEffect(() => {
     if (!userMenuOpen) return undefined;
+    const items = () => [...userMenuRef.current.querySelectorAll('[role="menuitem"]')];
+    if (userMenuRef.current) items()[0].focus();
     const onKey = (e) => {
       if (e.key === "Escape") {
         setUserMenuOpen(false);
         if (userMenuBtnRef.current) userMenuBtnRef.current.focus();
+        return;
       }
+      // Arrows inside the organization select belong to the select.
+      const list = userMenuRef.current ? items() : [];
+      const at = list.indexOf(document.activeElement);
+      if (at < 0) return;
+      const to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: list.length - 1 }[e.key];
+      if (to === undefined) return;
+      e.preventDefault();
+      list[(to + list.length) % list.length].focus();
     };
     const onPointer = (e) => {
       const el = userMenuRef.current;
@@ -207,13 +220,14 @@ function Shell() {
     return () => clearInterval(t);
   }, [user, org, loadServers, loadHealth, loadAlerts]);
 
-  const changeOrg = useCallback((slug) => {
+  const changeOrg = useCallback(async (slug) => {
+    if (!(await confirmLeave())) return;
     try { localStorage.setItem("turaes-org", slug); } catch (e) {}
     setOrg(slug);
     setOrgState(slug);
     setAlerts([]);
     // An app belongs to one org, so its page cannot follow the switch.
-    if (/^#\/apps\/(?!new\b)/.test(location.hash)) navigate("#/apps");
+    if (/^#\/apps\/(?!new\b)/.test(location.hash)) navigate("#/apps", { force: true });
   }, []);
 
   // Remember the intended route across a full-page sign-in redirect.

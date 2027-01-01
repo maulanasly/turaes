@@ -111,6 +111,7 @@ Hand-rolled hash router (`lib/router.js`), deep-link/back/refresh safe.
 | **UX-7 nav flattening** | flat primary nav (Applications + Servers, alert badge) with Organization/Tokens/About in an avatar account menu; single fleet status pill (API-down wins); org switcher with labeled `slug — role`; SVG theme icon with `aria-pressed`; explicit nav hover/active; controls stay on the top row on mobile | 🔄 |
 | **UX-8 flow & navigation** | settings edits survive polls and validation errors; failed refreshes keep the last data with a note; app/server/alert lists poll; URL-driven time range; `#/apps/new` and `#/alerts` routes; one-line alert banner; controls follow role and app state; next-step prompts (first deploy, env change, new server); server actions moved to server detail; no page overflow at 390px | ✅ |
 | **UX-9 dusk and dawn** | palette from the turaes, one accent per screen, severity-coloured alert count, quiet healthy badges, neutral filters and row actions, sign-in horizon, icon halo and Deployments row lines fixed | ✅ |
+| **UX-10 navigation fixes** | forms on an app's page ask before unsaved edits are lost (`data-unsaved`, `lib/unsaved.js`), all six app tabs visible on phones, shorter app header, routes as links, names first in page titles, attention filter kept, arrow keys in the account menu, server load above its apps | ✅ |
 
 ## Parked backlog (deferred deliberately, not forgotten)
 

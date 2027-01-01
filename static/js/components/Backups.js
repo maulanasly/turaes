@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from "preact/hooks";
 import { oapi } from "../lib/api.js";
 import { toast } from "../lib/toast.js";
 import { confirmAction } from "../lib/confirm.js";
+import { markSaved } from "../lib/unsaved.js";
 import { fmtBytes } from "../lib/format.js";
 import {
   HOURS, MODES, REASONS, WEEKDAYS, backupSummary, emptySchedule, fromCron, runTime, toCron, zoneLabel,
@@ -59,7 +60,7 @@ function ScheduleFields({ form, set, error, zone }) {
     ${form.mode === "weekly" && html`
       <div class="controls" role="group" aria-label="Days">
         ${WEEKDAYS.map((name, day) => html`<label class="inline">
-          <input type="checkbox" checked=${form.weekdays.includes(day)} onChange=${() => toggle(day)} /> ${name}</label>`)}
+          <input type="checkbox" name="weekday" value=${day} checked=${form.weekdays.includes(day)} onChange=${() => toggle(day)} /> ${name}</label>`)}
       </div>
       ${times("One or more, separated by commas")}`}
     ${form.mode === "monthly" && html`<div class="row">
@@ -203,6 +204,7 @@ export function BackupSettings({ app }) {
     try {
       const wasOn = data.on;
       show(await oapi(path, { method: "PUT", body: JSON.stringify(body) }));
+      markSaved(e.target);
       toast.success(wasOn ? "Saved" : "Backups are on. The first copy is made now");
     } catch (err) {
       const field = err.field || "schedules";
@@ -229,7 +231,7 @@ export function BackupSettings({ app }) {
   const summary = data.on && backupSummary(data);
   const scheduleError = errors.schedules || cron.error || next.error;
   return html`
-    <form class="form" noValidate onSubmit=${save}>
+    <form class="form" data-unsaved noValidate onSubmit=${save}>
       <h2>Backups</h2>
       ${loadError && html`<p class="muted small">Could not refresh: ${loadError}</p>`}
       ${summary ? html`<p class=${summary.problem ? "form-error" : "muted small"} role="status">${summary.text}</p>`

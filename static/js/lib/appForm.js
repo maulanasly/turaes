@@ -597,18 +597,6 @@ export function startConsequences(app) {
   ];
 }
 
-export function lifecycleSummary(app) {
-  if (app.kind === "worker") return "Deploy starts a replacement worker; restart pauses background work briefly. Workers have no HTTP route.";
-  if (app.kind === "static") {
-    const route = app.domain
-      ? "switches the configured route after the file server is ready"
-      : "starts a new slot without a public route";
-    return `Deploy syncs files into a new slot and ${route}. Restart briefly interrupts the active file server.`;
-  }
-  const route = app.domain ? "switching the configured route" : "replacing the active slot";
-  return `Deploy health-checks a new process before ${route}. Restart briefly interrupts the active process; Stop leaves the route configured but requests fail until Start.`;
-}
-
 export function rollbackConsequences(app, hash) {
   if (app && app.kind === "static") {
     return [app.domain

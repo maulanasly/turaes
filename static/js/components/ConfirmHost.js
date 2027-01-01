@@ -52,7 +52,7 @@ export function ConfirmHost() {
             <ul>${c.consequences.map((n) => html`<li>${n}</li>`)}</ul>
           </div>`}
         <div class="modal-actions">
-          <button ref=${cancelRef} class="btn ghost" onClick=${() => settleConfirm(false)}>Cancel</button>
+          <button ref=${cancelRef} class="btn ghost" onClick=${() => settleConfirm(false)}>${c.cancelLabel || "Cancel"}</button>
           <button class=${"btn" + (c.danger ? " danger" : "")} onClick=${() => settleConfirm(true)}>
             ${c.confirmLabel || "Confirm"}
           </button>
