@@ -21,6 +21,11 @@ service Control {
   rpc ReportWeb(WebReport) returns (ReportResponse);
   // Report every nginx site on the node, whoever set it up.
   rpc ReportSites(SitesReport) returns (ReportResponse);
+  // Report the backups of an app.
+  rpc ReportBackups(BackupReport) returns (ReportResponse);
+  // Hand over one backup for off-site storage. The first message describes it,
+  // the rest carry data. FAILED_PRECONDITION: a newer one is already there.
+  rpc StoreBackup(stream BackupPart) returns (ReportResponse);
   // Push per-app resource + visitor metrics.
   rpc PushMetrics(MetricsRequest) returns (MetricsResponse);
   // Edge role: fetch the current route table (host -> backend).
@@ -106,6 +111,57 @@ message DesiredApp {
   uint32 cpu_quota_pct = 13;
   // Set when the node should serve the app's domains (nginx + certificate).
   WebAddress web = 14;
+  // Set when the node should back up the app's SQLite database.
+  BackupPlan backup = 15;
+}
+
+message BackupPlan {
+  // Path inside the app's directory; empty means the only database there.
+  string database = 1;
+  // Cron lines with 5 parts, read in `time_zone`.
+  repeated string schedules = 2;
+  string time_zone = 3;
+  uint32 keep_hours = 4;
+  uint32 keep_days = 5;
+  bool offsite = 6;
+  // age public key to encrypt off-site copies with; may be empty.
+  string recipient = 7;
+  bool before_deploy = 8;
+  // Goes up once per "Back up now".
+  uint64 attempt = 9;
+}
+
+message BackupCopy {
+  string name = 1;
+  // Unix seconds, as all times here.
+  int64 taken_at = 2;
+  // "schedule" | "manual" | "deploy"
+  string reason = 3;
+  uint64 size = 4;
+  bool sent = 5;
+  bool skipped = 6;
+}
+
+message BackupReport {
+  string agent_token = 1;
+  string app_name = 2;
+  repeated BackupCopy copies = 3;
+  int64 last_ok_at = 4;
+  // Why the last try failed; empty after a success.
+  string error = 5;
+  int64 error_at = 6;
+  string upload_error = 7;
+  // The last "Back up now" that was carried out.
+  uint64 attempt = 8;
+}
+
+message BackupPart {
+  string agent_token = 1;
+  string app_name = 2;
+  string name = 3;
+  uint64 size = 4;
+  string sha256 = 5;
+  bytes data = 6;
 }
 
 message WebAddress {

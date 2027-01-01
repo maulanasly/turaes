@@ -106,6 +106,32 @@ impl Control for ControlService {
         Ok(Response::new(ReportResponse { ok: true }))
     }
 
+    async fn report_backups(
+        &self,
+        req: Request<pb::BackupReport>,
+    ) -> Result<Response<ReportResponse>, Status> {
+        let req = req.into_inner();
+        let server = authenticate(&self.state, &req.agent_token).await?;
+        let ok = crate::routes::backups::record(&self.state.pool, &server.id, req)
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(ReportResponse { ok }))
+    }
+
+    async fn store_backup(
+        &self,
+        req: Request<tonic::Streaming<pb::BackupPart>>,
+    ) -> Result<Response<ReportResponse>, Status> {
+        let mut parts = req.into_inner();
+        let first = parts
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("nothing was sent"))?;
+        let server = authenticate(&self.state, &first.agent_token).await?;
+        crate::routes::backups::store(&self.state, &server.id, first, parts).await?;
+        Ok(Response::new(ReportResponse { ok: true }))
+    }
+
     async fn push_metrics(
         &self,
         req: Request<MetricsRequest>,
@@ -380,8 +406,12 @@ pub async fn poll(state: &AppState, req: PollRequest) -> Result<PollResponse, St
         let web = crate::routes::web::wanted(&state.pool, &id, &server.id)
             .await
             .map_err(internal)?;
+        let backup = crate::routes::backups::wanted(&state.pool, &id, &server.id)
+            .await
+            .map_err(internal)?;
         apps.push(DesiredApp {
             web,
+            backup,
             name: row.try_get("name").map_err(internal)?,
             artifact_hash: row
                 .try_get::<Option<String>, _>("artifact_hash")

@@ -148,6 +148,13 @@ rust-embed.workspace = true
 flate2.workspace = true
 tar.workspace = true
 
+# app backups: cron lines, time zones, optional encryption of the R2 copies
+# jiff only reads the calendar in a zone here; times stay chrono elsewhere
+croner = { version = "5", default-features = false, features = ["std", "jiff"] }
+jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+# legacy: also keys made by the age-keygen that distributions ship today
+age = { version = "0.13", default-features = false, features = ["legacy"] }
+
 [build-dependencies]
 tonic-prost-build = "0.14"
 protoc-bin-vendored = "3"
