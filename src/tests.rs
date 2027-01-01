@@ -8254,6 +8254,7 @@ async fn agent_follows_the_whole_life_of_an_app() {
     };
     let pid = || std::fs::read_to_string(&pid_file).unwrap_or_default();
     settles(LATEST, "rad running").await;
+    settles(APP, "running").await;
 
     post("stop").await;
     settles(APP, "stopped").await;
@@ -9774,5 +9775,571 @@ async fn the_control_plane_manages_who_uploads() {
         None,
     )
     .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+/// Everything needed to run an agent against `state` over real gRPC.
+async fn control_plane(state: &AppState) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let incoming = futures::stream::unfold(listener, |l| async move {
+        let conn = l.accept().await.map(|(tcp, _)| tcp);
+        Some((conn, l))
+    });
+    let service = crate::grpc::pb::control_server::ControlServer::new(
+        crate::grpc::ControlService::new(state.clone()),
+    );
+    let server = tonic::transport::Server::builder()
+        .add_service(service)
+        .serve_with_incoming(incoming);
+    let handle = tokio::spawn(async move { server.await.unwrap() });
+    (url, handle)
+}
+
+fn agent_args(state: &AppState, control: &str, node: &std::path::Path) -> crate::agent::AgentArgs {
+    crate::agent::AgentArgs {
+        control: control.into(),
+        http: "http://127.0.0.1:9".into(),
+        token: state.cfg.agent.join_token.clone(),
+        name: "w1".into(),
+        address: "10.0.0.9".into(),
+        interval: 5,
+        token_file: node.join("agent.token").to_string_lossy().into(),
+        control_ca: None,
+        public_address: String::new(),
+    }
+}
+
+/// Rows of the `t` table in a compressed copy.
+async fn rows_in(copy: &[u8], dir: &std::path::Path) -> i64 {
+    use sqlx::ConnectOptions;
+    let path = dir.join(format!("restored-{}.db", uuid::Uuid::new_v4()));
+    let mut out = std::fs::File::create(&path).unwrap();
+    std::io::copy(&mut flate2::read::GzDecoder::new(copy), &mut out).unwrap();
+    let mut db = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&path)
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query_scalar("SELECT count(*) FROM t")
+        .fetch_one(&mut db)
+        .await
+        .unwrap()
+}
+
+/// The agent copies a database in use, hands it over for R2, makes a copy
+/// before a new build, and does not install that build when it cannot.
+#[tokio::test]
+async fn agent_backs_up_an_app_and_before_each_new_build() {
+    use age::secrecy::ExposeSecret;
+    let dir = tempfile::tempdir().unwrap();
+    let (state, fake, _) = r2_state(dir.path()).await;
+    let (url, _server) = control_plane(&state).await;
+    let node = dir.path().join("node");
+    let mut cfg = (*state.cfg).clone();
+    cfg.runtime.bin_dir = node.join("bin").to_string_lossy().into();
+    cfg.runtime.state_dir = node.join("state").to_string_lossy().into();
+    cfg.runtime.env_dir = node.join("env").to_string_lossy().into();
+    let script = write_health_server(dir.path());
+    let first = std::fs::read(&script).unwrap();
+    let hash = state.artifacts.put_file(script.as_ref()).await.unwrap();
+    for sql in [
+        "INSERT INTO servers (id, name, address) VALUES ('w1', 'w1', '10.0.0.9')",
+        "INSERT INTO applications (id, org_id, name, binary_path, port, args, runtime, server_id) \
+         VALUES ('k', 'default', 'kas', '/srv/kas', 9671, '60', 'proc', 'w1')",
+        "INSERT INTO app_servers (id, application_id, server_id, port) VALUES ('ks', 'k', 'w1', 9671)",
+    ] {
+        sqlx::query(sql).execute(&state.pool).await.unwrap();
+    }
+    let deploy = |id: &'static str, hash: String| {
+        let pool = state.pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO deployments (id, application_id, status, artifact_hash) \
+                 VALUES (?, 'k', 'queued', ?)",
+            )
+            .bind(id)
+            .bind(hash)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    deploy("d1", hash).await;
+
+    // A writer keeps the database open, with changes still in its log.
+    let home = node.join("state/kas");
+    std::fs::create_dir_all(&home).unwrap();
+    let live = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(home.join("data.db"))
+                .create_if_missing(true)
+                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal),
+        )
+        .await
+        .unwrap();
+    for sql in [
+        "CREATE TABLE t (n INTEGER)",
+        "INSERT INTO t VALUES (1), (2)",
+    ] {
+        sqlx::query(sql).execute(&live).await.unwrap();
+    }
+
+    let send = |method: &'static str, path: &'static str, body: serde_json::Value| {
+        let router = app::build_router(state.clone());
+        async move {
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("/api/v1/orgs/default/apps/k/backups{path}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let resp = router.oneshot(request).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{method} {path}");
+            body_json(resp).await
+        }
+    };
+    send("PUT", "", json!({})).await;
+    let agent = tokio::spawn(crate::agent::run(
+        Arc::new(cfg),
+        agent_args(&state, &url, &node),
+    ));
+
+    // Copies as (reason, in R2), once there are `count` and all are sent.
+    let copies = |count: usize| {
+        let send = &send;
+        async move {
+            let mut got = json!(null);
+            for _ in 0..400 {
+                got = send("GET", "", json!(null)).await;
+                let list = got["report"]["copies"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                if list.len() == count && list.iter().all(|c| c["sent"] == true) {
+                    return list
+                        .iter()
+                        .map(|c| c["reason"].as_str().unwrap().to_string())
+                        .collect::<Vec<_>>();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            panic!("no {count} copies: {got}");
+        }
+    };
+    // Turning it on makes the first copy.
+    assert_eq!(copies(1).await, ["manual"]);
+    let objects = || fake.objects.lock().unwrap().clone();
+    let (name, copy) = objects().into_iter().next_back().unwrap();
+    assert!(
+        name.contains("apps/kas/2") && name.ends_with(".db.gz"),
+        "{name}"
+    );
+    assert_eq!(rows_in(&copy, dir.path()).await, 2);
+    let settled = |want: &'static str| {
+        let pool = state.pool.clone();
+        async move {
+            let mut got = String::new();
+            for _ in 0..400 {
+                got = sqlx::query_scalar(
+                    "SELECT id || ' ' || status || ' ' || coalesce(log, '') FROM deployments \
+                     ORDER BY rowid DESC LIMIT 1",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if got.starts_with(want) {
+                    return got;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            panic!("{got}, not {want}");
+        }
+    };
+    settled("d1 running").await;
+
+    // A new build: the copy comes first.
+    let build = |extra: &str| [first.as_slice(), extra.as_bytes()].concat();
+    let second = build("\n# 2\n");
+    let (hash, _) = push_blob(&state, &second).await;
+    deploy("d2", hash).await;
+    settled("d2 running").await;
+    assert_eq!(copies(2).await, ["manual", "deploy"]);
+    let installed = || std::fs::read(node.join("bin/kas")).unwrap();
+    assert_eq!(installed(), second);
+
+    // Without a copy the build is not installed, and the app keeps running.
+    live.close().await;
+    std::fs::rename(home.join("data.db"), node.join("data.db")).unwrap();
+    let (hash, _) = push_blob(&state, &build("\n# 3\n")).await;
+    deploy("d3", hash).await;
+    let why = settled("d3 failed").await;
+    assert!(
+        why.contains("backup before it failed: no SQLite database"),
+        "{why}"
+    );
+    assert_eq!(installed(), second);
+    let health = reqwest::get("http://127.0.0.1:9671/health").await.unwrap();
+    assert_eq!(health.status(), 200);
+    std::fs::rename(node.join("data.db"), home.join("data.db")).unwrap();
+
+    // With a public key, only its owner can read what is in R2.
+    let key = age::pq::Identity::generate();
+    send(
+        "PUT",
+        "",
+        json!({ "recipient": key.to_public().to_string() }),
+    )
+    .await;
+    send("POST", "/run", json!(null)).await;
+    assert_eq!(copies(3).await, ["manual", "deploy", "manual"]);
+    let (name, sealed) = objects().into_iter().next_back().unwrap();
+    assert!(name.ends_with(".db.gz.age"), "{name}");
+    let opened = age::decrypt(&key, &sealed).unwrap();
+    assert_eq!(rows_in(&opened, dir.path()).await, 2);
+    assert!(key
+        .to_string()
+        .expose_secret()
+        .starts_with("AGE-SECRET-KEY"));
+    // The R2 list and download used for a restore. R2 keeps the last of a day.
+    let listed = send("GET", "/offsite", json!(null)).await;
+    // Two when the test runs over midnight.
+    assert!((1..=2).contains(&listed["copies"].as_array().unwrap().len()));
+    let to = dir.path().join("fetched");
+    crate::routes::backups::fetch(&state, "kas", "latest", Some(&to))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&to).unwrap(), sealed);
+
+    agent.abort();
+    let _ = std::process::Command::new("kill")
+        .arg(
+            std::fs::read_to_string(home.join("kas.pid"))
+                .unwrap()
+                .trim(),
+        )
+        .status();
+}
+
+/// With the control plane away, a restarted agent still makes the copy that is
+/// due: one, however many runs were missed.
+#[tokio::test]
+async fn backups_go_on_without_the_control_plane() {
+    use sqlx::ConnectOptions;
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let node = dir.path().join("node");
+    let home = node.join("state/kas");
+    std::fs::create_dir_all(&home).unwrap();
+    let mut db = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(home.join("data.db"))
+        .create_if_missing(true)
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE t (n)")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let days_ago = chrono::Utc::now().timestamp() - 5 * 86400;
+    let record = json!({
+        "server_id": "w1",
+        "plans": { "kas": {
+            "runtime": "proc", "database": "", "schedules": ["30 2 * * *"],
+            "time_zone": "Asia/Jakarta", "keep_hours": 24, "keep_days": 14, "offsite": true,
+            "recipient": "", "before_deploy": true, "attempt": 1,
+        }},
+        "apps": { "kas": {
+            "handled": days_ago, "attempt": 1, "last_ok_at": days_ago, "error": "",
+            "error_at": 0, "retry_at": 0, "upload_error": "", "upload_retry_at": 0, "copies": [],
+        }},
+    });
+    std::fs::write(node.join("agent.backups.json"), record.to_string()).unwrap();
+    let mut cfg = (*state.cfg).clone();
+    cfg.runtime.state_dir = node.join("state").to_string_lossy().into();
+    let agent = tokio::spawn(crate::agent::run(
+        Arc::new(cfg),
+        agent_args(&state, "http://127.0.0.1:9", &node),
+    ));
+    let count = || {
+        std::fs::read_dir(node.join("app-backups/kas")).map_or(0, |d| {
+            d.filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".db.gz")
+            })
+            .count()
+        })
+    };
+    for _ in 0..200 {
+        if count() > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert_eq!(count(), 1);
+    assert!(!agent.is_finished());
+    agent.abort();
+}
+
+/// A node can add newer copies and nothing else.
+#[tokio::test]
+async fn r2_copies_are_out_of_reach_for_the_node() {
+    use crate::grpc::pb;
+    let dir = tempfile::tempdir().unwrap();
+    let (state, fake, _) = r2_state(dir.path()).await;
+    let (url, _server) = control_plane(&state).await;
+    for sql in [
+        "INSERT INTO servers (id, name, address) VALUES ('w1', 'w1', '10.0.0.9'), ('w2', 'w2', '10.0.0.8')",
+        "INSERT INTO applications (id, org_id, name, binary_path, port, server_id) VALUES \
+         ('k', 'default', 'kas', '/x', 9000, 'w1'), ('o', 'default', 'other', '/x', 9001, 'w2')",
+    ] {
+        sqlx::query(sql).execute(&state.pool).await.unwrap();
+    }
+    sqlx::query("UPDATE servers SET agent_token_hash = ? WHERE id = 'w1'")
+        .bind(turaes_core::crypto::token_hash("node"))
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    for app in ["k", "o"] {
+        let request = Request::builder()
+            .method("PUT")
+            .uri(format!("/api/v1/orgs/default/apps/{app}/backups"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "offsite_days": 2, "offsite_months": 0 }).to_string(),
+            ))
+            .unwrap();
+        let resp = app::build_router(state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    let client = crate::grpc::connect(&url, None).await.unwrap();
+    let name = |hours: i64| {
+        let at = chrono::Utc::now() + chrono::Duration::hours(hours);
+        at.format("%Y%m%dT%H%M%SZ.db.gz").to_string()
+    };
+    let put = |token: &str, app: &str, name: String, size: u64, data: &[u8]| {
+        let first = pb::BackupPart {
+            agent_token: token.into(),
+            app_name: app.into(),
+            name,
+            size,
+            sha256: sha256_hex(b"copy"),
+            data: Vec::new(),
+        };
+        let rest = pb::BackupPart {
+            data: data.to_vec(),
+            ..Default::default()
+        };
+        let mut client = client.clone();
+        async move {
+            let sent = client
+                .store_backup(futures::stream::iter([first, rest]))
+                .await;
+            sent.map_or_else(|e| e.code(), |_| tonic::Code::Ok)
+        }
+    };
+    use tonic::Code;
+    assert_eq!(
+        put("nope", "kas", name(-90), 4, b"copy").await,
+        Code::Unauthenticated
+    );
+    assert_eq!(
+        put("node", "other", name(-90), 4, b"copy").await,
+        Code::NotFound
+    );
+    for (name, size, data) in [
+        (name(1), 4, &b"copy"[..]),
+        ("../../backups/x.db.gz".into(), 4, b"copy"),
+        (name(-90), 4, b"cop"),
+        (name(-90), 4, b"copy and more"),
+        (name(-90), 4, b"copx"),
+    ] {
+        assert_eq!(
+            put("node", "kas", name, size, data).await,
+            Code::InvalidArgument
+        );
+    }
+    assert!(fake.keys().is_empty());
+
+    let old = name(-90);
+    assert_eq!(put("node", "kas", old.clone(), 4, b"copy").await, Code::Ok);
+    // The answer got lost and it is sent again: fine. Different content: no.
+    let existing = || fake.keys().len();
+    assert_eq!(existing(), 1);
+    fake.objects
+        .lock()
+        .unwrap()
+        .values_mut()
+        .for_each(|v| *v = b"copy!".to_vec());
+    assert_eq!(
+        put("node", "kas", old, 4, b"copy").await,
+        Code::FailedPrecondition
+    );
+    assert_eq!(
+        put("node", "kas", name(-100), 4, b"copy").await,
+        Code::FailedPrecondition
+    );
+    // Past its time, it goes once a newer one is stored.
+    assert_eq!(put("node", "kas", name(-1), 4, b"copy").await, Code::Ok);
+    assert_eq!(existing(), 1);
+    // Nothing is left of uploads in between.
+    let left = std::fs::read_dir(&state.cfg.backup.dir).unwrap();
+    assert!(!left
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with("incoming-")));
+}
+
+/// Wrong settings are refused with the field to fix, and a backup that does
+/// not come raises an alert until one does.
+#[tokio::test]
+async fn backup_settings_are_checked_and_late_backups_alert() {
+    use crate::grpc::pb;
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    for sql in [
+        "INSERT INTO servers (id, name, address) VALUES ('w1', 'w1', '10.0.0.9')",
+        "INSERT INTO applications (id, org_id, name, binary_path, port, server_id) VALUES \
+         ('k', 'default', 'kas', '/x', 9000, 'w1'), ('l', 'default', 'here', '/x', 9001, 'local')",
+    ] {
+        sqlx::query(sql).execute(&state.pool).await.unwrap();
+    }
+    let send = |method: &'static str, path: &'static str, body: serde_json::Value| {
+        let router = app::build_router(state.clone());
+        async move {
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("/api/v1/orgs/default{path}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let resp = router.oneshot(request).await.unwrap();
+            let status = resp.status().as_u16();
+            (
+                status,
+                if status == 204 {
+                    json!(null)
+                } else {
+                    body_json(resp).await
+                },
+            )
+        }
+    };
+    let path = "/apps/k/backups";
+    for (body, field) in [
+        // R2 is not set up in this test.
+        (json!({}), "offsite"),
+        (
+            json!({"offsite": false, "schedules": ["* * * * *"]}),
+            "schedules",
+        ),
+        (json!({"offsite": false, "time_zone": "WIB"}), "time_zone"),
+        (
+            json!({"offsite": false, "database": "../turaes/turaes.db"}),
+            "database",
+        ),
+        (
+            json!({"offsite": false, "database": "/etc/passwd"}),
+            "database",
+        ),
+        (json!({"offsite": false, "keep_days": -1}), "keep_days"),
+        (json!({"offsite": false, "late_minutes": 1}), "late_minutes"),
+        (
+            json!({"offsite": false, "recipient": "hunter2"}),
+            "recipient",
+        ),
+    ] {
+        let (status, error) = send("PUT", path, body.clone()).await;
+        assert_eq!(
+            (status, &error["field"]),
+            (422, &json!(field)),
+            "{body}: {error}"
+        );
+    }
+    let secret = json!({"offsite": false, "recipient": "AGE-SECRET-KEY-1ABC"});
+    let (_, error) = send("PUT", path, secret).await;
+    assert!(error["detail"].as_str().unwrap().contains("private key"));
+    assert_eq!(
+        send("PUT", "/apps/l/backups", json!({"offsite": false}))
+            .await
+            .0,
+        422
+    );
+
+    let preview = json!({"schedules": ["30 2 * * *"], "time_zone": "Asia/Jakarta"});
+    let (_, next) = send("POST", "/backups/preview", preview).await;
+    assert_eq!(next["next_runs"].as_array().unwrap().len(), 3);
+    let (_, shown) = send("GET", path, json!(null)).await;
+    assert_eq!(
+        (&shown["on"], &shown["settings"]["keep_days"]),
+        (&json!(false), &json!(14))
+    );
+    assert_eq!(
+        send("POST", "/apps/k/backups/run", json!(null)).await.0,
+        404
+    );
+
+    let on = json!({"offsite": false, "schedules": ["0 * * * *"]});
+    let (status, shown) = send("PUT", path, on).await;
+    assert_eq!((status, &shown["pending"]), (200, &json!(true)));
+    let late = |hours: i64| {
+        let pool = state.pool.clone();
+        async move {
+            let now = chrono::Utc::now() + chrono::Duration::hours(hours);
+            let found = crate::routes::backups::problems(&pool, now).await.unwrap();
+            found
+                .iter()
+                .map(|p| format!("{} {}", p.kind, p.detail))
+                .collect::<Vec<_>>()
+        }
+    };
+    assert!(late(0).await.is_empty());
+    assert!(late(3).await[0].starts_with("backup.late the server did not report"));
+    let report = |ok_at: i64, error: &str| pb::BackupReport {
+        app_name: "kas".into(),
+        last_ok_at: ok_at,
+        error: error.into(),
+        attempt: 1,
+        ..Default::default()
+    };
+    let now = chrono::Utc::now().timestamp();
+    let record = |r| crate::routes::backups::record(&state.pool, "w1", r);
+    record(report(0, "disk is full")).await.unwrap();
+    assert_eq!(late(3).await, ["backup.late disk is full"]);
+    // Through the real rule: it fires, and a copy resolves it.
+    sqlx::query("UPDATE backup_plans SET updated_at = updated_at - 20000")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let firing = || async {
+        crate::alerts::evaluate(&state).await;
+        sqlx::query_scalar::<_, String>(
+            "SELECT subject FROM alerts WHERE kind LIKE 'backup.late' AND status = 'firing'",
+        )
+        .fetch_all(&state.pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(firing().await, ["no backup of kas since the one expected"]);
+    record(report(now, "")).await.unwrap();
+    assert!(firing().await.is_empty());
+    // Another server cannot speak for this app.
+    let foreign = crate::routes::backups::record(&state.pool, "w2", report(0, "x")).await;
+    assert!(!foreign.unwrap());
+
+    assert_eq!(send("DELETE", path, json!(null)).await.0, 204);
+    assert!(late(99).await.is_empty());
+    let tenant = seeded_token(&state, 880070, "tenant", "acme", "admin", "admin").await;
+    let uri = "/api/v1/orgs/acme/backups/preview";
+    let body = json!({"schedules": [], "time_zone": "UTC"});
+    let resp = send_as(&state, Some(&tenant), "POST", uri, Some(body)).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
