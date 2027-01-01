@@ -56,7 +56,7 @@ reuse_port = false
 [monitor]
 # Seconds between health checks and /metrics scrapes.
 interval_secs = 15
-# How long raw + rolled-up samples are kept.
+# How long samples, health results and events are kept.
 retention_days = 30
 # Skip counting /metrics, /health and /__dev_version as visits (mirrors tonggeret).
 visitor_skip_paths = ["/metrics", "/health", "/__dev_version"]
