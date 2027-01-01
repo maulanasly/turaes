@@ -69,6 +69,8 @@ pub struct CreateApp {
     pub cpu_quota_pct: Option<i64>,
     /// No network beyond the server itself (systemd only, default false).
     pub local_only: Option<bool>,
+    /// Stricter systemd sandbox (systemd only, default false).
+    pub strict: Option<bool>,
     /// Variables, stored together with the app so that a build cannot start
     /// without them.
     pub env: Option<BTreeMap<String, String>>,
@@ -189,6 +191,8 @@ pub struct UpdateApp {
     pub cpu_quota_pct: PatchValue<i64>,
     /// No network beyond the server itself (systemd only).
     pub local_only: Option<bool>,
+    /// Stricter systemd sandbox (systemd only, default false).
+    pub strict: Option<bool>,
     /// Exec argv for interpreted apps (absent keeps, `null` clears).
     #[serde(default, deserialize_with = "deserialize_patch_value")]
     pub command: PatchValue<Vec<String>>,
@@ -293,6 +297,7 @@ fn draft_from_create(
         mem_limit_mb: input.mem_limit_mb,
         cpu_quota_pct: input.cpu_quota_pct,
         local_only: input.local_only.unwrap_or(false),
+        strict: input.strict.unwrap_or(false),
         metrics_path: input.metrics_path.clone(),
         follows_builds: input.builds.is_some(),
         web_managed: input.web.is_some(),
@@ -353,6 +358,7 @@ fn draft_from_update(app: &Application, org_id: &str, input: &UpdateApp) -> Chec
         mem_limit_mb: input.mem_limit_mb.clone().apply(app.mem_limit_mb),
         cpu_quota_pct: input.cpu_quota_pct.clone().apply(app.cpu_quota_pct),
         local_only: input.local_only.unwrap_or(app.local_only),
+        strict: input.strict.unwrap_or(app.strict),
         metrics_path: input.metrics_path.clone().or(app.metrics_path.clone()),
         follows_builds: false,
         web_managed: false,
@@ -393,6 +399,17 @@ pub(crate) fn validate_name(name: &str) -> Result<()> {
 
 /// The `proc` runtime cannot confine, so the setting would promise a protection
 /// that is not there.
+pub(crate) fn validate_strict(strict: bool, runtime: &str) -> Result<()> {
+    if strict && runtime == "proc" {
+        return Err(Error::FieldValidation {
+            field: "strict".into(),
+            detail: "requires systemd; choose systemd or turn off stricter protection".into(),
+        });
+    }
+    Ok(())
+}
+
+/// As [`validate_strict`], for the network.
 pub(crate) fn validate_local_only(local_only: bool, runtime: &str) -> Result<()> {
     if local_only && runtime == "proc" {
         return Err(Error::FieldValidation {
@@ -649,6 +666,8 @@ pub struct PreflightBody {
     pub cpu_quota_pct: Option<i64>,
     /// No network beyond the server itself.
     pub local_only: Option<bool>,
+    /// Stricter systemd sandbox (systemd only, default false).
+    pub strict: Option<bool>,
     pub metrics_path: Option<String>,
     pub env: Option<BTreeMap<String, String>>,
     pub builds: Option<crate::follow::Source>,
@@ -706,6 +725,7 @@ pub async fn preflight(
                         .map(PatchValue::Value)
                         .unwrap_or(PatchValue::Missing),
                     local_only: input.local_only,
+                    strict: input.strict,
                     command: input
                         .command
                         .clone()
@@ -740,6 +760,7 @@ pub async fn preflight(
                 mem_limit_mb: input.mem_limit_mb,
                 cpu_quota_pct: input.cpu_quota_pct,
                 local_only: input.local_only,
+                strict: input.strict,
                 env: input.env.clone(),
                 builds: input.builds.clone(),
                 web: input.web.clone(),
@@ -843,6 +864,8 @@ pub async fn create(
     }
     validate_limits(input.mem_limit_mb, input.cpu_quota_pct, &runtime)?;
     let local_only = input.local_only.unwrap_or(false);
+    let strict = input.strict.unwrap_or(false);
+    validate_strict(strict, &runtime)?;
     validate_local_only(local_only, &runtime)?;
     quotas::ensure_capacity(
         &state.pool,
@@ -884,9 +907,9 @@ pub async fn create(
     let inserted = sqlx::query_as::<_, Application>(
         "INSERT INTO applications \
          (id, org_id, name, description, binary_path, args, port, health_path, metrics_path, domain, \
-          server_id, runtime, auto_restart, mem_limit_mb, cpu_quota_pct, local_only, kind, command, workdir, \
+          server_id, runtime, auto_restart, mem_limit_mb, cpu_quota_pct, local_only, strict, kind, command, workdir, \
           publish_dir, status, desired_state, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'stopped', 'stopped', datetime('now'), datetime('now')) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'stopped', 'stopped', datetime('now'), datetime('now')) \
          RETURNING *",
     )
     .bind(&id)
@@ -908,6 +931,7 @@ pub async fn create(
     .bind(input.mem_limit_mb)
     .bind(input.cpu_quota_pct)
     .bind(local_only)
+    .bind(strict)
     .bind(&kind)
     .bind(&command_json)
     .bind(&input.workdir)
@@ -1477,6 +1501,8 @@ pub async fn update(
     let cpu_quota_pct = input.cpu_quota_pct.apply(app.cpu_quota_pct);
     validate_limits(mem_limit_mb, cpu_quota_pct, &runtime)?;
     let local_only = input.local_only.unwrap_or(app.local_only);
+    let strict = input.strict.unwrap_or(app.strict);
+    validate_strict(strict, &runtime)?;
     validate_local_only(local_only, &runtime)?;
     quotas::ensure_capacity(&state.pool, &org_id, &id, mem_limit_mb, cpu_quota_pct)
         .await
@@ -1634,7 +1660,7 @@ pub async fn update(
     let mut updated = sqlx::query_as::<_, Application>(
         "UPDATE applications SET description = ?, args = ?, port = ?, health_path = ?, \
           metrics_path = ?, domain = ?, runtime = ?, auto_restart = ?, server_id = ?, \
-         mem_limit_mb = ?, cpu_quota_pct = ?, local_only = ?, binary_path = ?, command = ?, workdir = ?, \
+         mem_limit_mb = ?, cpu_quota_pct = ?, local_only = ?, strict = ?, binary_path = ?, command = ?, workdir = ?, \
          publish_dir = ?, \
          updated_at = datetime('now') WHERE id = ? RETURNING *",
     )
@@ -1650,6 +1676,7 @@ pub async fn update(
     .bind(mem_limit_mb)
     .bind(cpu_quota_pct)
     .bind(local_only)
+    .bind(strict)
     .bind(&binary_path)
     .bind(
         command

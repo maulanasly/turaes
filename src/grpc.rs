@@ -423,7 +423,7 @@ pub async fn poll(state: &AppState, req: PollRequest) -> Result<PollResponse, St
     let server = authenticate(state, &req.agent_token).await?;
     let rows = sqlx::query(
         "SELECT a.id, a.name, a.args, p.port AS port, a.runtime, a.health_path, a.metrics_path, \
-         a.desired_state, a.restart_seq, a.mem_limit_mb, a.cpu_quota_pct, a.local_only, \
+         a.desired_state, a.restart_seq, a.mem_limit_mb, a.cpu_quota_pct, a.local_only, a.strict, \
          d.id AS deployment_id, d.artifact_hash AS artifact_hash \
          FROM applications a JOIN app_servers p ON p.application_id = a.id \
          LEFT JOIN deployments d ON d.rowid = \
@@ -484,6 +484,7 @@ pub async fn poll(state: &AppState, req: PollRequest) -> Result<PollResponse, St
                 .map_err(internal)?
                 .unwrap_or_default() as u32,
             local_only: row.try_get("local_only").map_err(internal)?,
+            strict: row.try_get("strict").map_err(internal)?,
         });
     }
     Ok(PollResponse { apps })

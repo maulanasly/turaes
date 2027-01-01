@@ -355,6 +355,13 @@ Notes:
   server. Name lookups through a resolver on the server itself still work. It
   takes effect on the next deploy. A manifest does not set it, and applying one
   keeps it. Agents from before this setting ignore it, so update them first.
+- **Stricter protection** (`strict`, systemd only) limits what a broken-into app
+  can reach: no home folders or devices, no changes to kernel settings, only the
+  system calls an ordinary service makes, and new files readable only by the app.
+  Programs that compile code while running (Node.js, Java) do not start with it,
+  and neither does a command or working directory under `/home`. It follows the
+  same rules as the setting above. If an app does not come up with it, turn it
+  off and deploy again.
 - Deploys are blue/green with a health gate: the new slot must answer its
   health path before traffic cuts over.
 

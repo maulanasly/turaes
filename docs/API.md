@@ -231,6 +231,7 @@ curl -X POST localhost:8787/api/v1/orgs/default/apps \
 | `mem_limit_mb` | no | memory ceiling 16–65536 (`systemd` only; takes effect on next deploy/restart) |
 | `cpu_quota_pct` | no | CPU ceiling 1–6400 (% of one core; `systemd` only) |
 | `local_only` | no | `true`: no network beyond the server itself, in or out (`systemd` only, default `false`) |
+| `strict` | no | `true`: stricter systemd sandbox, see DEPLOY.md (`systemd` only, default `false`) |
 
 `PATCH` accepts the same optional fields; `mem_limit_mb`/`cpu_quota_pct` and
 `command`/`workdir`/`publish_dir` are tri-state (absent keeps, `null` clears,

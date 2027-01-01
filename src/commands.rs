@@ -522,6 +522,7 @@ async fn add(
         mem_limit_mb: None,
         cpu_quota_pct: None,
         local_only: None,
+        strict: None,
         env: None,
         builds: None,
         web: None,

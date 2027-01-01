@@ -159,6 +159,7 @@ pub fn spec_for_slot(cfg: &Config, app: &Application, slot: Option<Slot>, port: 
         mem_limit_mb: app.mem_limit_mb.map(|m| m as u64),
         cpu_quota_pct: app.cpu_quota_pct.map(|c| c as u32),
         local_only: app.local_only,
+        strict: app.strict,
         kind: app.kind.clone(),
         command: app
             .command
@@ -969,6 +970,7 @@ mod tests {
             mem_limit_mb: None,
             cpu_quota_pct: None,
             local_only: false,
+            strict: false,
             kind: "service".into(),
             command: None,
             workdir: None,

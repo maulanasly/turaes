@@ -52,6 +52,8 @@ pub struct CheckedDraft {
     pub cpu_quota_pct: Option<i64>,
     /// No network beyond the server itself.
     pub local_only: bool,
+    /// Stricter systemd sandbox.
+    pub strict: bool,
     /// Effective metrics path.
     pub metrics_path: Option<String>,
     /// Builds come from a build store, so the binary path is never read.
@@ -715,6 +717,15 @@ pub async fn validate_draft(
             &mut errors,
             "limits",
             error_to_issue(e, "runtime"),
+        ),
+    }
+    match apps::validate_strict(draft.strict, &draft.runtime) {
+        Ok(()) => {}
+        Err(e) => check(
+            &mut failed,
+            &mut errors,
+            "limits",
+            error_to_issue(e, "strict"),
         ),
     }
     match apps::validate_local_only(draft.local_only, &draft.runtime) {
