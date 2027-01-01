@@ -15,6 +15,9 @@ use turaes_core::Result;
 use turaes_monitor::{health, scrape, stats};
 use turaes_runtime::{AppSpec, Deployer, RunState};
 
+use futures::StreamExt;
+
+use crate::app_backup::Client;
 use crate::deploy::{port_taken_message, runtime_for};
 use crate::grpc::pb;
 
@@ -23,6 +26,9 @@ use crate::grpc::pb;
 const HEALTHY_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 45 });
 
 const REGISTER_RETRY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+
+/// Apps checked at the same time.
+const PARALLEL: usize = 16;
 
 /// Per-app sampling state (resource deltas + visitor counters).
 #[derive(Default)]
@@ -265,6 +271,9 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
         }
     });
 
+    // Measured from the start of a round, so that slow checks do not add to it.
+    let mut rounds = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    rounds.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let _ = client
             .heartbeat(pb::HeartbeatRequest {
@@ -367,54 +376,28 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
 
                 // Sample + push metrics for every desired app (including ones
                 // already applied).
-                let mut metrics = Vec::new();
-                for app in &apps {
+                // Side by side, so that one that hangs does not hold up the rest.
+                let checks: Vec<_> = apps
+                    .iter()
                     // Nothing to probe: it would only turn "stopped" into
                     // "unhealthy".
-                    if app.stopped || app.artifact_hash.is_empty() {
-                        continue;
-                    }
-                    let taken = match app_spec(&cfg, &store, app) {
-                        Ok(spec) => runtime_for(&cfg, &app.runtime).port_taken(&spec).await,
-                        Err(_) => false,
-                    };
-                    // Health transition -> report status.
-                    {
-                        let mut hc = health::HealthConfig {
-                            path: app.health_path.clone(),
-                            ..Default::default()
-                        };
-                        let url = format!("http://127.0.0.1:{}{}", app.port, app.health_path);
-                        let outcome = if taken {
-                            hc.unhealthy_threshold = 1;
-                            health::HealthOutcome::port_taken(port_taken_message(app.port as u16))
-                        } else {
-                            health::probe(&http, &url, Duration::from_secs(hc.timeout_secs)).await
-                        };
-                        let entry = memo.entry(app.name.clone()).or_default();
-                        if let Some(t) = entry.health.record(&outcome, &hc) {
-                            let status = match t {
-                                health::Transition::BecameHealthy => "running",
-                                health::Transition::BecameUnhealthy => "unhealthy",
-                            };
-                            let _ = client
-                                .report(pb::ReportRequest {
-                                    agent_token: agent_token.clone(),
-                                    app_name: app.name.clone(),
-                                    status: status.into(),
-                                    message: outcome.error_message.clone().unwrap_or_default(),
-                                    ..Default::default()
-                                })
-                                .await;
+                    .filter(|app| !app.stopped && !app.artifact_hash.is_empty())
+                    .map(|app| {
+                        let mut m = memo.remove(&app.name).unwrap_or_default();
+                        let (cfg, store, http) = (&cfg, &store, &http);
+                        let (client, token) = (client.clone(), &agent_token);
+                        async move {
+                            let sample =
+                                check_app(cfg, store, http, client, token, &mut m, app).await;
+                            (app.name.clone(), m, sample)
                         }
-                    }
-                    // Those would be another program's numbers.
-                    if taken {
-                        continue;
-                    }
-                    if let Some(m) = sample_metrics(&cfg, &http, &mut memo, app).await {
-                        metrics.push(m);
-                    }
+                    })
+                    .collect();
+                let mut checks = futures::stream::iter(checks).buffer_unordered(PARALLEL);
+                let mut metrics = Vec::new();
+                while let Some((name, m, sample)) = checks.next().await {
+                    memo.insert(name, m);
+                    metrics.extend(sample);
                 }
                 let host = sample_host(&mut host_cpu).await;
                 if host.is_some() || !metrics.is_empty() {
@@ -442,7 +425,7 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
             Err(e) => tracing::warn!(error = %e.message(), "poll failed"),
         }
 
-        tokio::time::sleep(interval).await;
+        rounds.tick().await;
     }
 }
 
@@ -504,14 +487,60 @@ async fn sample_host(prev: &mut Option<(u64, u64)>) -> Option<pb::HostMetrics> {
     })
 }
 
+/// Check an app's health, report a change of it, and sample its metrics.
+async fn check_app(
+    cfg: &Config,
+    store: &ArtifactStore,
+    http: &reqwest::Client,
+    mut client: Client,
+    agent_token: &str,
+    memo: &mut MetricsMemo,
+    app: &pb::DesiredApp,
+) -> Option<pb::AppMetrics> {
+    let taken = match app_spec(cfg, store, app) {
+        Ok(spec) => runtime_for(cfg, &app.runtime).port_taken(&spec).await,
+        Err(_) => false,
+    };
+    let mut hc = health::HealthConfig {
+        path: app.health_path.clone(),
+        ..Default::default()
+    };
+    let url = format!("http://127.0.0.1:{}{}", app.port, app.health_path);
+    let outcome = if taken {
+        hc.unhealthy_threshold = 1;
+        health::HealthOutcome::port_taken(port_taken_message(app.port as u16))
+    } else {
+        health::probe(http, &url, Duration::from_secs(hc.timeout_secs)).await
+    };
+    if let Some(t) = memo.health.record(&outcome, &hc) {
+        let status = match t {
+            health::Transition::BecameHealthy => "running",
+            health::Transition::BecameUnhealthy => "unhealthy",
+        };
+        let _ = client
+            .report(pb::ReportRequest {
+                agent_token: agent_token.to_string(),
+                app_name: app.name.clone(),
+                status: status.into(),
+                message: outcome.error_message.unwrap_or_default(),
+                ..Default::default()
+            })
+            .await;
+    }
+    // Those would be another program's numbers.
+    if taken {
+        return None;
+    }
+    sample_metrics(cfg, http, memo, app).await
+}
+
 /// Sample cgroup/proc resources and the app's `/metrics` into an AppMetrics.
 async fn sample_metrics(
     cfg: &Config,
     http: &reqwest::Client,
-    memo: &mut HashMap<String, MetricsMemo>,
+    m: &mut MetricsMemo,
     app: &pb::DesiredApp,
 ) -> Option<pb::AppMetrics> {
-    let m = memo.entry(app.name.clone()).or_default();
     let elapsed = m
         .last_tick
         .map(|t| t.elapsed().as_secs_f64())

@@ -8281,6 +8281,54 @@ async fn monitor_leaves_a_stopped_app_stopped() {
     assert_eq!(slot_state(&state, &app, Slot::A).await, RunState::Stopped);
 }
 
+#[tokio::test]
+async fn apps_that_hang_do_not_delay_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = test_state(dir.path()).await;
+    let mut cfg = (*state.cfg).clone();
+    cfg.monitor.interval_secs = 1;
+    state.cfg = std::sync::Arc::new(cfg);
+    // Connections are accepted by the kernel and never answered.
+    let hangs = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let works = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (hang_port, work_port) = (
+        hangs.local_addr().unwrap().port(),
+        works.local_addr().unwrap().port(),
+    );
+    let ok = axum::Router::new().fallback(|| async { "ok" });
+    tokio::spawn(async move { axum::serve(works, ok).await });
+    for (id, port) in [("a", hang_port), ("b", hang_port), ("z", work_port)] {
+        sqlx::query(
+            "INSERT INTO applications (id, name, binary_path, port, active_port, runtime, \
+             status, desired_state, auto_restart) \
+             VALUES (?1, 'par' || ?1, '', ?2, ?2, 'proc', 'running', 'running', 0)",
+        )
+        .bind(id)
+        .bind(port)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+
+    let mut memo = crate::monitor::Memos::new();
+    let started = std::time::Instant::now();
+    for _ in 0..2 {
+        crate::monitor::tick(&state, &mut memo, &mut None)
+            .await
+            .unwrap();
+    }
+
+    // Before a hanging app even reaches its 5 second limit.
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    let checked: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT application_id, count(*) FROM health_results GROUP BY application_id",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(checked, [("z".to_string(), 2)]);
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_app_whose_port_was_taken_is_parked_at_once() {

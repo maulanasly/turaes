@@ -1,6 +1,6 @@
 //! Background monitoring loop.
 //!
-//! Every `monitor.interval_secs`: probe each app's health endpoint, scrape its
+//! Every `monitor.interval_secs`, for all apps side by side: probe each app's health endpoint, scrape its
 //! tonggeret `/metrics`, sample CPU/memory (cgroup v2, or `/proc` for the
 //! `proc` runtime), and roll the results into **1-minute buckets** in SQLite.
 //! Threshold crossings can trigger a supervised restart.
@@ -8,9 +8,12 @@
 //! Buckets are upserted each tick, so the current minute's row stays fresh
 //! while storage is one row per app (and per region) per minute.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use tokio::sync::{Mutex, Semaphore};
+use tokio::time::MissedTickBehavior;
 use turaes_core::models::Application;
 use turaes_monitor::{health, scrape, stats};
 use turaes_runtime::RunState;
@@ -55,24 +58,32 @@ fn current_minute() -> String {
     chrono::Utc::now().format("%Y-%m-%d %H:%M:00").to_string()
 }
 
+/// What the monitor remembers per app. An app's check holds its lock.
+pub(crate) type Memos = HashMap<String, Arc<Mutex<AppMemo>>>;
+
+/// Apps checked at the same time.
+const PARALLEL: usize = 16;
+
 /// Run the monitor forever. Intended to be spawned on process start.
 pub async fn run(state: AppState) {
     let secs = state.cfg.monitor.interval_secs.max(1);
-    let interval = Duration::from_secs(secs);
-    let mut memo: HashMap<String, AppMemo> = HashMap::new();
+    let mut rounds = tokio::time::interval(Duration::from_secs(secs));
+    // A late round must not cause a burst of them.
+    rounds.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut memo = Memos::new();
     let mut host_cpu: Option<(u64, u64)> = None;
     tracing::info!(interval_secs = secs, "monitor started");
     loop {
+        rounds.tick().await;
         if let Err(e) = tick(&state, &mut memo, &mut host_cpu).await {
             tracing::warn!(error = %e, "monitor tick failed");
         }
-        tokio::time::sleep(interval).await;
     }
 }
 
-async fn tick(
+pub(crate) async fn tick(
     state: &AppState,
-    memo: &mut HashMap<String, AppMemo>,
+    memo: &mut Memos,
     host_cpu: &mut Option<(u64, u64)>,
 ) -> turaes_core::Result<()> {
     // Only monitor apps on this host. Remote apps are supervised (health,
@@ -82,25 +93,40 @@ async fn tick(
         sqlx::query_as::<_, Application>("SELECT * FROM applications WHERE server_id = 'local'")
             .fetch_all(&state.pool)
             .await?;
+    let alive: HashSet<String> = apps.iter().map(|a| a.id.clone()).collect();
+    memo.retain(|id, _| alive.contains(id));
 
-    for app in &apps {
-        let entry = memo.entry(app.id.clone()).or_insert_with(|| AppMemo {
-            // Apps already running stay believed-healthy across restarts;
-            // anything else starts unknown until probes prove otherwise.
-            threshold: if app.status == "running" {
-                health::Threshold::healthy()
-            } else {
-                health::Threshold::default()
-            },
-            ..Default::default()
+    let slots = Arc::new(Semaphore::new(PARALLEL));
+    let mut checks = Vec::new();
+    for app in apps {
+        let entry = memo.entry(app.id.clone()).or_insert_with(|| {
+            Arc::new(Mutex::new(AppMemo {
+                // Apps already running stay believed-healthy across restarts;
+                // anything else starts unknown until probes prove otherwise.
+                threshold: if app.status == "running" {
+                    health::Threshold::healthy()
+                } else {
+                    health::Threshold::default()
+                },
+                ..Default::default()
+            }))
         });
-        if let Err(e) = watch_app(state, app, entry).await {
-            tracing::debug!(app = %app.name, error = %e, "app monitor step failed");
-        }
+        let Ok(mut entry) = entry.clone().try_lock_owned() else {
+            tracing::debug!(app = %app.name, "still busy with the previous check");
+            continue;
+        };
+        let (state, slots) = (state.clone(), slots.clone());
+        checks.push(tokio::spawn(async move {
+            let _slot = slots.acquire_owned().await;
+            if let Err(e) = watch_app(&state, &app, &mut entry).await {
+                tracing::debug!(app = %app.name, error = %e, "app monitor step failed");
+            }
+        }));
     }
-
-    let alive: std::collections::HashSet<&str> = apps.iter().map(|a| a.id.as_str()).collect();
-    memo.retain(|id, _| alive.contains(id.as_str()));
+    // An app that hangs, or a restart that takes long, goes on by itself
+    // instead of delaying the next check of every other app.
+    let wait = Duration::from_secs(state.cfg.monitor.interval_secs.max(1));
+    let _ = tokio::time::timeout(wait, futures::future::join_all(checks)).await;
 
     cleanup(state).await?;
 
