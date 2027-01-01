@@ -94,10 +94,8 @@ Kept, unlike first planned:
 
 ## Not included
 
-- **The edge.** It serves no alias certificates, does not know maintenance mode
-  or stopped apps, and refreshes routes every 10s against a 10s drain. This
-  needs its own change. Step 3 helps, because a stored `drain_at` can wait until
-  the edge has confirmed the new routes.
+- **The edge.** Done separately: it now shares the built-in proxy's list of hosts
+  and learns of changes within about a second, well inside the default drain.
 - **Blue/green on workers.** The agent still restarts in place.
 - **`proc` apps after a reboot.** The monitor's restart brings them back, and
   only with `auto_restart`. Enabled systemd units start by themselves.

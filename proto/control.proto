@@ -53,6 +53,10 @@ message EdgeCertsResponse {
 
 message EdgeRoutesRequest {
   string token = 1;
+  // `version` of the last response. While the routes are still the same, the
+  // control plane holds its answer back for up to `wait_seconds`.
+  string known_version = 2;
+  uint32 wait_seconds = 3;
 }
 
 message EdgeRoute {
@@ -60,10 +64,24 @@ message EdgeRoute {
   string address = 2;
   uint32 port = 3;
   bool tls = 4;
+  // Set when the host gets the maintenance page instead of its backend. Older
+  // edges ignore this and use the backend.
+  EdgeParked parked = 5;
+  // App name for that page.
+  string app = 6;
+}
+
+enum EdgeParked {
+  EDGE_PARKED_NONE = 0;
+  EDGE_PARKED_STOPPED = 1;
+  EDGE_PARKED_UNHEALTHY = 2;
+  EDGE_PARKED_MAINTENANCE = 3;
 }
 
 message EdgeRoutesResponse {
   repeated EdgeRoute routes = 1;
+  // Changes with the routes. Empty from control planes that do not wait.
+  string version = 2;
 }
 
 message RegisterRequest {
