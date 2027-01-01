@@ -116,6 +116,8 @@ message DesiredApp {
   WebAddress web = 14;
   // Set when the node should back up the app's SQLite database.
   BackupPlan backup = 15;
+  // No network beyond the server itself.
+  bool local_only = 16;
 }
 
 message BackupPlan {

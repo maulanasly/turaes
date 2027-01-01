@@ -387,7 +387,15 @@ function NewAppForm({ servers, onCreated, initial, isOperator, draftKey, stores,
             <${FieldError} errors=${fieldErrors} name="cpu_quota_pct" />
           </label>
         </div>
-        <span class="muted small">Enforced by systemd. The proc runtime cannot confine, so leave these blank there.</span>` : null}
+        <span class="muted small">Enforced by systemd. The proc runtime cannot confine, so leave these blank there.</span>
+        <label class="inline">
+          <input name="local_only" type="checkbox" checked=${draft.local_only}
+            aria-invalid=${fieldErrors.local_only ? "true" : null}
+            aria-describedby=${fieldErrors.local_only ? "field-error-local_only" : null}
+            onChange=${(e) => set({ local_only: e.target.checked })} /> No internet access
+        </label>
+        <span class="muted small">Programs on the same server, like nginx, still reach it, and it reaches them. Needs systemd.</span>
+        <${FieldError} errors=${fieldErrors} name="local_only" />` : null}
 
       ${step === 3 ? html`
         <div class="section-band"><h2>Review before you create</h2><span class="muted small">nothing has been created yet</span></div>

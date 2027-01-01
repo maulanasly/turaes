@@ -521,6 +521,7 @@ async fn add(
         auto_restart: None,
         mem_limit_mb: None,
         cpu_quota_pct: None,
+        local_only: None,
         env: None,
         builds: None,
         web: None,

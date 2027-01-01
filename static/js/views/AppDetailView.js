@@ -386,6 +386,7 @@ function EditForm({ app, builds, servers, onSaved, isOperator, live, onDeploy, d
       auto_restart: fd.get("auto_restart") === "on",
       mem_limit_mb: mem === "" ? null : Number(mem),
       cpu_quota_pct: cpu === "" ? null : Number(cpu),
+      local_only: fd.get("local_only") === "on",
     };
     const errors = resourceLimitErrors(payload.runtime, mem, cpu);
     if (app.kind !== "worker") {
@@ -523,6 +524,11 @@ function EditForm({ app, builds, servers, onSaved, isOperator, live, onDeploy, d
           <${FieldError} errors=${fieldErrors} name="cpu_quota_pct" />
         </label>
       </div>
+      <label class="inline"><input type="checkbox" name="local_only" defaultChecked=${app.local_only}
+        aria-invalid=${fieldErrors.local_only ? "true" : null}
+        aria-describedby=${fieldErrors.local_only ? "field-error-local_only" : null} /> No internet access</label>
+      <span class="muted small">Programs on the same server, like nginx, still reach it, and it reaches them. Needs systemd. Takes effect on the next deploy.</span>
+      <${FieldError} errors=${fieldErrors} name="local_only" />
       <div class="section-band"><h2>Advanced launch</h2><span class="muted small">argv, working directory, source</span></div>
       ${app.kind !== "static" && !builds ? html`
         <div class="seg" role="radiogroup" aria-label="Launch mode">

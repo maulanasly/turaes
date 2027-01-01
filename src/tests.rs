@@ -543,6 +543,7 @@ async fn agent_poll_and_report() {
     assert_eq!(poll.apps[0].artifact_hash, hash);
     assert!(!poll.apps[0].deployment_id.is_empty());
     assert_eq!(poll.apps[0].mem_limit_mb, 600);
+    assert!(!poll.apps[0].local_only);
     let agent_token = reg.agent_token.clone();
 
     let report = crate::grpc::report(
@@ -2221,6 +2222,50 @@ async fn csrf_blocks_cookie_mutations_without_json() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
+}
+
+/// What a button of the dashboard sends when it has nothing to say: a cookie,
+/// the JSON label and no body. No handler may trip over the empty body.
+#[tokio::test]
+async fn signed_in_changes_without_a_body_are_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let app = "/api/v1/orgs/default/apps/none";
+    for (method, uri) in [
+        ("POST", format!("{app}/deploy")),
+        ("POST", format!("{app}/rollback")),
+        ("POST", format!("{app}/stop")),
+        ("POST", format!("{app}/start")),
+        ("POST", format!("{app}/restart")),
+        ("POST", format!("{app}/backups/run")),
+        ("POST", format!("{app}/web/retry")),
+        ("DELETE", app.to_string()),
+        ("DELETE", format!("{app}/builds")),
+        ("DELETE", format!("{app}/backups")),
+        ("DELETE", format!("{app}/web")),
+        ("DELETE", format!("{app}/domains/a.example.com")),
+        ("DELETE", format!("{app}/env/KEY")),
+        ("DELETE", "/api/v1/orgs/default/tokens/none".into()),
+        ("DELETE", "/api/v1/orgs/default/members/none".into()),
+        ("DELETE", "/api/v1/servers/none".into()),
+        ("POST", "/api/v1/servers/none/validate".into()),
+        ("POST", "/api/v1/servers/none/bootstrap".into()),
+        ("POST", "/api/v1/orgs/default/alerts/none/resolve".into()),
+    ] {
+        let resp = crate::app::build_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(&uri)
+                    .header("cookie", "turaes_session=junk")
+                    .header("content-type", "application/json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+    }
 }
 
 #[tokio::test]
@@ -11043,4 +11088,70 @@ async fn first_sign_in_survives_other_writes() {
         assert_eq!(user.orgs.len(), 1);
     }
     writer.abort();
+}
+
+/// The setting is stored, survives other edits, reaches the agent, and is
+/// refused where nothing would enforce it.
+#[tokio::test]
+async fn local_only_reaches_the_agent_and_needs_systemd() {
+    use crate::grpc::pb;
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    sqlx::query("INSERT INTO servers (id, name, address) VALUES ('w1', 'w1', '10.0.0.9')")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE servers SET agent_token_hash = ? WHERE id = 'w1'")
+        .bind(turaes_core::crypto::token_hash("node"))
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let send = |method: &'static str, path: String, body: serde_json::Value| {
+        let router = app::build_router(state.clone());
+        async move {
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("/api/v1/orgs/default/apps{path}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let resp = router.oneshot(request).await.unwrap();
+            (resp.status().as_u16(), body_json(resp).await)
+        }
+    };
+    let app = |runtime: &str| {
+        json!({"name": "ocr", "binary_path": "/bin/true", "port": 9690, "runtime": runtime,
+               "server_id": "w1", "local_only": true})
+    };
+    let (status, error) = send("POST", String::new(), app("proc")).await;
+    assert_eq!((status, &error["field"]), (422, &json!("local_only")));
+    let (_, report) = send("POST", "/preflight".into(), app("proc")).await;
+    assert_eq!(report["errors"][0]["field"], "local_only", "{report}");
+
+    let (status, created) = send("POST", String::new(), app("systemd")).await;
+    assert_eq!(status, 201, "{created}");
+    assert_eq!(created["application"]["local_only"], true);
+    let path = format!("/{}", created["application"]["id"].as_str().unwrap());
+    let (_, edited) = send("PATCH", path.clone(), json!({"description": "reads"})).await;
+    assert_eq!(edited["application"]["local_only"], true);
+    let (status, error) = send("PATCH", path.clone(), json!({"runtime": "proc"})).await;
+    assert_eq!((status, &error["field"]), (422, &json!("local_only")));
+
+    let polled = || async {
+        let request = pb::PollRequest {
+            agent_token: "node".into(),
+        };
+        let apps = crate::grpc::poll(&state, request).await.unwrap().apps;
+        apps[0].local_only
+    };
+    sqlx::query(
+        "INSERT INTO deployments (id, application_id, status, artifact_hash) \
+         SELECT 'd', id, 'running', 'sha256:00' FROM applications",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    assert!(polled().await);
+    send("PATCH", path, json!({"local_only": false})).await;
+    assert!(!polled().await);
 }
