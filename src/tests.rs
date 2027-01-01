@@ -8640,10 +8640,6 @@ async fn agent_follows_the_whole_life_of_an_app() {
         state_dir: node.join("state/remoteapp"),
         name: "remoteapp".into(),
     };
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .unwrap()
-        .port();
     let script = write_health_server(dir.path());
     let hash = state
         .artifacts
