@@ -7,8 +7,20 @@ contain breaking changes.
 
 ## [Unreleased]
 
+### Added
+
+- Stricter protection, a setting for each app that runs it in a tighter systemd
+  sandbox. Off by default, and it takes effect on the next deploy. Node.js and
+  Java apps cannot start with it. Update worker agents first: older ones ignore
+  the setting.
+
 ### Changed
 
+- Apps are checked side by side, up to 16 at a time, so one that hangs no longer
+  delays the others.
+- Old history is deleted without reading whole tables. This now includes the
+  `events` table: rows older than `retention_days` (30 by default) are deleted
+  soon after the update.
 - The Logs tab says what to check when a proxy in front of turaes blocks live
   logs, and the deployment guide has the nginx settings for it.
 
