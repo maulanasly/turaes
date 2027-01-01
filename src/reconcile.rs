@@ -1,6 +1,8 @@
-//! Carries out queued deploys and due drains of apps on this host.
+//! Carries out what was asked of the apps on this host: queued deploys, due
+//! drains, and stop, start, restart and remove.
 //!
-//! Whoever wants a deploy adds a `queued` row and waits for it. One process per
+//! Whoever wants a deploy adds a `queued` row and waits for it; the other
+//! actions are noted on the app. One process per
 //! database does the work: the one holding an exclusive lock on a file next to
 //! the database. That is normally the server. When nobody holds it, the waiting
 //! process takes it, so `turaes app deploy` works without a server. The kernel
@@ -9,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::fs::{File, TryLockError};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use tokio::task::JoinSet;
@@ -61,14 +64,22 @@ pub async fn run(state: AppState) {
     work(&state, None).await;
 }
 
-/// Run jobs, one at a time per app. With `until`, return once that deployment
-/// is finished and the slot it replaced is stopped.
-async fn work(state: &AppState, until: Option<&str>) {
+/// What a process working only for itself waits for.
+#[derive(Clone)]
+enum Goal {
+    /// This deployment is finished and the slot it replaced is stopped.
+    Deployment(String),
+    /// Nothing is asked of this app any more.
+    Action(String),
+}
+
+/// Run jobs, one at a time per app, until the goal is reached if there is one.
+async fn work(state: &AppState, until: Option<Goal>) {
     let mut jobs: JoinSet<Result<()>> = JoinSet::new();
     let mut busy: HashMap<tokio::task::Id, String> = HashMap::new();
     loop {
-        let leaving = match until {
-            Some(id) => settled(state, id).await.unwrap_or_else(|e| {
+        let leaving = match &until {
+            Some(goal) => reached(state, goal).await.unwrap_or_else(|e| {
                 tracing::warn!(error = %e, "cannot read the deploy queue");
                 false
             }),
@@ -99,6 +110,10 @@ async fn work(state: &AppState, until: Option<&str>) {
                     Ok((task, Err(e))) => (task, Some(e.to_string())),
                     Err(e) => (e.id(), Some(e.to_string())),
                 };
+                if error.is_some() && state.cut_off.load(Ordering::Relaxed) {
+                    // Left for the next start; its app stays busy until then.
+                    continue;
+                }
                 let app_id = busy.remove(&task);
                 if let (Some(app_id), Some(error)) = (app_id, error) {
                     tracing::error!(app = %app_id, %error, "deploy job broke off");
@@ -117,11 +132,27 @@ async fn work(state: &AppState, until: Option<&str>) {
 async fn due(state: &AppState) -> Result<Vec<String>> {
     Ok(sqlx::query_scalar(
         "SELECT a.id FROM applications a WHERE a.server_id = 'local' \
-         AND (a.drain_at <= datetime('now') OR EXISTS \
+         AND (a.drain_at <= datetime('now') OR a.action IS NOT NULL OR EXISTS \
               (SELECT 1 FROM deployments d WHERE d.application_id = a.id AND d.status = 'queued'))",
     )
     .fetch_all(&state.pool)
     .await?)
+}
+
+async fn reached(state: &AppState, goal: &Goal) -> Result<bool> {
+    match goal {
+        Goal::Deployment(id) => settled(state, id).await,
+        Goal::Action(app_id) => {
+            let open: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM applications \
+                 WHERE id = ? AND server_id = 'local' AND action IS NOT NULL",
+            )
+            .bind(app_id)
+            .fetch_one(&state.pool)
+            .await?;
+            Ok(open == 0)
+        }
+    }
 }
 
 async fn settled(state: &AppState, dep_id: &str) -> Result<bool> {
@@ -137,12 +168,36 @@ async fn settled(state: &AppState, dep_id: &str) -> Result<bool> {
 }
 
 async fn step(state: &AppState, app_id: &str) -> Result<()> {
-    // Stop, start, edit and delete act on the same slots.
+    // Editing an app and the monitor's restarts act on the same slots.
     let _guard = state.deploy_lock(app_id).await;
+    deploy::act(state, app_id).await?;
     if let Some(job) = claim(state, app_id).await? {
         deploy::carry_out(state, app_id, &job).await?;
     }
     deploy::drain(state, app_id).await
+}
+
+/// Whether an error only means that turaes is being shut down. systemd signals
+/// the whole service, so the commands a job runs die too, possibly before this
+/// process has handled its own signal. The caller then records nothing and
+/// returns the error.
+pub(crate) async fn is_shutdown(state: &AppState) -> bool {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let stopping = state.stopping.load(Ordering::Relaxed);
+    if stopping {
+        state.cut_off.store(true, Ordering::Relaxed);
+    }
+    stopping
+}
+
+/// Requests must not hold up a shutdown for a job that waits for the next start.
+fn refuse_if_cut_off(state: &AppState) -> Result<()> {
+    if state.cut_off.load(Ordering::Relaxed) {
+        return Err(Error::Internal(
+            "turaes is restarting and finishes this afterwards".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// A deployment to carry out.
@@ -227,18 +282,59 @@ pub async fn wait(state: &AppState, dep_id: &str) -> Result<DeployOutcome> {
         if let Some(outcome) = outcome(state, dep_id).await? {
             return outcome;
         }
-        if let Ok(working) = state.reconciling.clone().try_lock_owned() {
-            if let Some(lock) = try_lock(&state.cfg)? {
-                let (state, dep_id) = (state.clone(), dep_id.to_string());
-                tokio::spawn(async move {
-                    let _held = (working, lock);
-                    recover(&state, None).await;
-                    work(&state, Some(&dep_id)).await;
-                });
-            }
-        }
+        refuse_if_cut_off(state)?;
+        help(state, Goal::Deployment(dep_id.to_string()))?;
         tokio::time::sleep(WAIT_POLL).await;
     }
+}
+
+/// Wait for what [`deploy::request_action`] asked for, and return the app's
+/// state. Dropping the future does not stop the action.
+pub async fn wait_for_action(
+    state: &AppState,
+    app_id: &str,
+    request: Option<i64>,
+) -> Result<RunState> {
+    let Some(seq) = request else {
+        return Ok(RunState::Unknown);
+    };
+    loop {
+        type Row = (Option<String>, i64, Option<String>);
+        let row: Option<Row> = sqlx::query_as(
+            "SELECT action, action_seq, action_error FROM applications WHERE id = ?",
+        )
+        .bind(app_id)
+        .fetch_optional(&state.pool)
+        .await?;
+        match row {
+            // Removed, which may be what was asked for.
+            None => return Ok(RunState::Stopped),
+            Some((_, latest, _)) if latest != seq => {
+                return Err(Error::Conflict("replaced by a newer request".into()))
+            }
+            Some((None, _, Some(error))) => return Err(Error::Internal(error)),
+            Some((None, _, None)) => return deploy::observed(state, app_id).await,
+            Some((Some(_), ..)) => {}
+        }
+        refuse_if_cut_off(state)?;
+        help(state, Goal::Action(app_id.to_string()))?;
+        tokio::time::sleep(WAIT_POLL).await;
+    }
+}
+
+/// Start doing the work here if no process does.
+fn help(state: &AppState, goal: Goal) -> Result<()> {
+    if let Ok(working) = state.reconciling.clone().try_lock_owned() {
+        if let Some(lock) = try_lock(&state.cfg)? {
+            let state = state.clone();
+            tokio::spawn(async move {
+                let _held = (working, lock);
+                recover(&state, None).await;
+                work(&state, Some(goal)).await;
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Whether this process still has to stop what the deployment replaced.

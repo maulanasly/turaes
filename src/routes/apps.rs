@@ -16,8 +16,8 @@ use turaes_runtime::Slot;
 use crate::audit;
 use crate::authz::{self, CurrentUser, Role};
 use crate::deploy::{
-    lifecycle, queue_app, queue_hash, queue_static_rollback, remove_local_install, runtime_for,
-    select_previous_artifact, spec_for, spec_for_slot, Label,
+    queue_app, queue_hash, queue_static_rollback, remove_local_install, request_action,
+    runtime_for, select_previous_artifact, spec_for, spec_for_slot, Label,
 };
 use crate::extract::OptionalJson;
 use crate::reconcile;
@@ -978,6 +978,22 @@ pub async fn get(
     ))
 }
 
+/// Remove an app, and its units if they are on this host. A worker's agent
+/// drops its own once the app is gone.
+pub(crate) async fn remove_app(state: &AppState, app: &Application) -> Result<()> {
+    if app.server_id == "local" {
+        let request = request_action(state, app, "remove").await?;
+        reconcile::wait_for_action(state, &app.id, request).await?;
+        return Ok(());
+    }
+    sqlx::query("DELETE FROM applications WHERE id = ?")
+        .bind(&app.id)
+        .execute(&state.pool)
+        .await?;
+    let _ = refresh_proxy_routes(state).await;
+    Ok(())
+}
+
 /// `DELETE /api/v1/orgs/{org}/apps/{id}`
 pub async fn delete(
     State(state): State<AppState>,
@@ -998,15 +1014,8 @@ pub async fn delete(
         Some(&serde_json::json!({"name": app.name}).to_string()),
     )
     .await?;
-    // Never tear units down under an in-flight deploy, which would then
-    // reinstall a slot for a deleted app.
-    let _deploy_guard = state.deploy_lock(&app.id).await;
-    remove_local_install(&state.cfg, &app).await;
     let builds = crate::follow::status(&state.pool, &id).await?;
-    sqlx::query("DELETE FROM applications WHERE id = ?")
-        .bind(&id)
-        .execute(&state.pool)
-        .await?;
+    remove_app(&state, &app).await?;
     if let Some(builds) = builds {
         crate::store_admin::forbid(&state, &builds.url, &app.name).await;
     }
@@ -1263,7 +1272,7 @@ pub async fn stop(
 ) -> Result<Json<serde_json::Value>> {
     let org_id = authz::authorize_org(&state, &user, &org, Role::Developer).await?;
     let app = fetch_org_app(&state.pool, &org_id, &id).await?;
-    let out = lifecycle(&state, &app, "stop").await?;
+    let request = request_action(&state, &app, "stop").await?;
     audit::record(
         &state,
         Some(&org_id),
@@ -1275,7 +1284,8 @@ pub async fn stop(
         None,
     )
     .await?;
-    Ok(out)
+    let st = reconcile::wait_for_action(&state, &app.id, request).await?;
+    Ok(Json(serde_json::json!({ "state": st })))
 }
 
 /// `POST /api/v1/orgs/{org}/apps/{id}/start`
@@ -1286,7 +1296,7 @@ pub async fn start(
 ) -> Result<Json<serde_json::Value>> {
     let org_id = authz::authorize_org(&state, &user, &org, Role::Developer).await?;
     let app = fetch_org_app(&state.pool, &org_id, &id).await?;
-    let out = lifecycle(&state, &app, "start").await?;
+    let request = request_action(&state, &app, "start").await?;
     audit::record(
         &state,
         Some(&org_id),
@@ -1298,7 +1308,8 @@ pub async fn start(
         None,
     )
     .await?;
-    Ok(out)
+    let st = reconcile::wait_for_action(&state, &app.id, request).await?;
+    Ok(Json(serde_json::json!({ "state": st })))
 }
 
 /// `POST /api/v1/orgs/{org}/apps/{id}/restart`
@@ -1309,7 +1320,7 @@ pub async fn restart(
 ) -> Result<Json<serde_json::Value>> {
     let org_id = authz::authorize_org(&state, &user, &org, Role::Developer).await?;
     let app = fetch_org_app(&state.pool, &org_id, &id).await?;
-    let out = lifecycle(&state, &app, "restart").await?;
+    let request = request_action(&state, &app, "restart").await?;
     audit::record(
         &state,
         Some(&org_id),
@@ -1321,7 +1332,8 @@ pub async fn restart(
         None,
     )
     .await?;
-    Ok(out)
+    let st = reconcile::wait_for_action(&state, &app.id, request).await?;
+    Ok(Json(serde_json::json!({ "state": st })))
 }
 
 /// Toggle explicit maintenance mode: the proxy parks the app's hostnames
@@ -1646,6 +1658,7 @@ pub async fn update(
     if updated.port != prev_port || server_id != prev_server || runtime != prev_runtime {
         sqlx::query(
             "UPDATE applications SET active_port = NULL, drain_slot = NULL, drain_at = NULL, \
+             action = NULL, \
              updated_at = datetime('now') WHERE id = ?",
         )
         .bind(&id)

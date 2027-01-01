@@ -345,6 +345,9 @@ finishes if the client disconnects, and is tried once more if turaes restarts
 meanwhile. Deploys of one app run one after another. If several are waiting,
 only the newest runs; the others end as `superseded` and answer `409`.
 
+Stop, start, restart and delete of an app on the control plane's host work the
+same way, in the order asked. One that is replaced before it ran answers `409`.
+
 Deployment statuses: `queued`, `installing`, `running`, `failed`, `rolled_back`,
 `superseded`.
 
