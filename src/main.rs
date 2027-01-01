@@ -20,6 +20,7 @@ mod follow;
 mod gc;
 mod grpc;
 mod grpc_tls;
+mod logs;
 mod monitor;
 mod r2;
 mod remote;

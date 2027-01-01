@@ -28,6 +28,8 @@ pub struct AppState {
     pub http: reqwest::Client,
     /// Reverse-proxy routing table, when the proxy is enabled.
     pub proxy_router: Option<std::sync::Arc<turaes_proxy::Router>>,
+    /// Live logs of apps on other servers.
+    pub logs: crate::logs::Hub,
     /// Named mutexes for check-then-act sequences that SQLite cannot constrain
     /// (`deploy:{app}`, `create:{org}`).
     keyed_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
@@ -107,6 +109,7 @@ impl AppState {
             },
             http: reqwest::Client::new(),
             proxy_router: None,
+            logs: Default::default(),
             keyed_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             auth_disabled,
             cfg,

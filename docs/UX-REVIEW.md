@@ -114,6 +114,7 @@ Hand-rolled hash router (`lib/router.js`), deep-link/back/refresh safe.
 | **UX-9 dusk and dawn** | palette from the turaes, one accent per screen, severity-coloured alert count, quiet healthy badges, neutral filters and row actions, sign-in horizon, icon halo and Deployments row lines fixed | ✅ |
 | **UX-10 navigation fixes** | forms on an app's page ask before unsaved edits are lost (`data-unsaved`, `lib/unsaved.js`), all six app tabs visible on phones, shorter app header, routes as links, names first in page titles, attention filter kept, arrow keys in the account menu, server load above its apps | ✅ |
 | **UX-11 simpler layout** | Catalog removed (its app list repeated Applications, its templates repeated the wizard's first step), Settings split into sections with their own links, buttons that say what they turn on | ✅ |
+| **UX-12 logs everywhere** | the Logs tab shows apps on other servers too; when there are no lines it says why and keeps trying | ✅ |
 
 ## Parked backlog (deferred deliberately, not forgotten)
 

@@ -26,6 +26,9 @@ service Control {
   // Hand over one backup for off-site storage. The first message describes it,
   // the rest carry data. FAILED_PRECONDITION: a newer one is already there.
   rpc StoreBackup(stream BackupPart) returns (ReportResponse);
+  // Live app logs. The agent keeps this call open and its first message only
+  // carries the token; it sends lines for the views it is asked for.
+  rpc Logs(stream LogPart) returns (stream LogAsk);
   // Push per-app resource + visitor metrics.
   rpc PushMetrics(MetricsRequest) returns (MetricsResponse);
   // Edge role: fetch the current route table (host -> backend).
@@ -162,6 +165,23 @@ message BackupPart {
   uint64 size = 4;
   string sha256 = 5;
   bytes data = 6;
+}
+
+message LogAsk {
+  // Names one person looking at one log.
+  uint64 view = 1;
+  string app_name = 2;
+  // Nobody is looking any more.
+  bool stop = 3;
+}
+
+message LogPart {
+  // First message only.
+  string agent_token = 1;
+  uint64 view = 2;
+  repeated string lines = 3;
+  // Set when no more lines follow: "not-installed" | "ended"
+  string ended = 4;
 }
 
 message WebAddress {
