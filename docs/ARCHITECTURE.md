@@ -50,7 +50,7 @@
 | `turaes-runtime` | `Runtime`/`AppSpec`/`RunState`, `SystemdRuntime`, `ProcRuntime`, `Deployer` + artifact hashing |
 | `turaes-proxy` | `Router`/`RouteTable` (ArcSwap), `CertStore` (certbot layout), Pingora data plane (feature-gated) |
 | `turaes-monitor` | Prometheus text parser, visitor folding, HTTP health `Threshold`, cgroup/`/proc` stats, rollup bucketing |
-| `src/` | R2 copy of artifacts and backups (`r2.rs` client, `remote.rs` sync), CLI (`serve`/`migrate`/`doctor`/`backup`/`restore`/`secrets`/`gc`/`app`/`server`/`apply`/`serve-static`, …), Axum router, OAuth, handlers, embedded static UI |
+| `src/` | R2 copy of artifacts and backups (`r2.rs` client, `remote.rs` sync), build store and its follower (`builds.rs`, `follow.rs`), CLI (`serve`/`migrate`/`doctor`/`backup`/`restore`/`secrets`/`gc`/`app`/`server`/`apply`/`serve-static`, …), Axum router, OAuth, handlers, embedded static UI |
 
 ## Data flow
 

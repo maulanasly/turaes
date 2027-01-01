@@ -66,6 +66,12 @@ pub async fn run(state: &AppState, cmd: AppCommand, org: Option<&str>, json: boo
         }
         AppCommand::Deploy { name } => deploy(state, &org_id, &name).await,
         AppCommand::Rollback { name } => rollback(state, &org_id, &name).await,
+        AppCommand::Follow {
+            name,
+            url,
+            token_file,
+            off,
+        } => follow(state, &org_id, &name, url.zip(token_file), off).await,
         AppCommand::Remove { name } => remove(state, &org_id, &name).await,
         AppCommand::List => list(&state.pool, &org_id, json).await,
         AppCommand::Show { name } => show(state, &org_id, &name, json).await,
@@ -499,6 +505,8 @@ async fn add(
         auto_restart: None,
         mem_limit_mb: None,
         cpu_quota_pct: None,
+        env: None,
+        builds: None,
     };
     let (kind, port, binary_path) = apps::resolve_kind_shape(&shape).await?;
     if port != 0 {
@@ -665,12 +673,7 @@ async fn rollback(state: &AppState, org_id: &str, name: &str) -> Result<()> {
             "build {previous} is no longer in the store"
         )));
     }
-    let source = state
-        .artifacts
-        .path_for(&previous)?
-        .to_string_lossy()
-        .to_string();
-    let (dep_id, out) = apps::deploy_app_source(state, &app, source).await?;
+    let (dep_id, out) = apps::deploy_app_hash(state, &app, &previous).await?;
     audit::record(
         state,
         Some(org_id),
@@ -688,6 +691,61 @@ async fn rollback(state: &AppState, org_id: &str, name: &str) -> Result<()> {
         previous,
         out.state.as_status()
     );
+    Ok(())
+}
+
+async fn follow(
+    state: &AppState,
+    org_id: &str,
+    name: &str,
+    source: Option<(String, std::path::PathBuf)>,
+    off: bool,
+) -> Result<()> {
+    let app = secrets_app(state, org_id, name).await?;
+    let changed = match (&source, off) {
+        (Some((url, token_file)), _) => {
+            let token = tokio::fs::read_to_string(token_file).await?;
+            let source = crate::follow::Source {
+                url: url.clone(),
+                token: Some(token),
+            };
+            crate::follow::set(state, &app, &source).await?;
+            Some(serde_json::json!({"url": url, "via": "cli"}))
+        }
+        (None, true) => {
+            crate::follow::unset(state, &app.id).await?;
+            Some(serde_json::json!({"off": true, "via": "cli"}))
+        }
+        (None, false) => None,
+    };
+    if let Some(meta) = changed {
+        audit::record(
+            state,
+            Some(org_id),
+            None,
+            Some(&app.id),
+            "app.follow",
+            Some("application"),
+            Some(&app.id),
+            Some(&meta.to_string()),
+        )
+        .await?;
+    }
+    match crate::follow::status(&state.pool, &app.id).await? {
+        None => println!("{name} does not follow any builds"),
+        Some(f) => {
+            println!("{name} follows {}", f.url);
+            println!("  newest build handled: {}", f.last_number);
+            println!(
+                "  last result: {}",
+                f.last_result.as_deref().unwrap_or("none yet")
+            );
+            println!(
+                "  last check (UTC): {}",
+                f.checked_at.as_deref().unwrap_or("never")
+            );
+        }
+    }
     Ok(())
 }
 
@@ -713,17 +771,7 @@ async fn remove(state: &AppState, org_id: &str, name: &str) -> Result<()> {
         Some(&serde_json::json!({"name": app.name, "via": "cli"}).to_string()),
     )
     .await?;
-    let runtime = apps::runtime_for(&state.cfg, &app.runtime);
-    let offset = state.cfg.runtime.slot_offset as i64;
-    let _ = runtime.remove(&apps::spec_for(&state.cfg, &app)).await;
-    for (slot, port) in [
-        (turaes_runtime::Slot::A, app.port),
-        (turaes_runtime::Slot::B, app.port + offset),
-    ] {
-        let spec = apps::spec_for_slot(&state.cfg, &app, Some(slot), port as u16);
-        let _ = runtime.remove(&spec).await;
-    }
-    apps::remove_installed_binary(&state.cfg, &app).await;
+    apps::remove_local_install(&state.cfg, &app).await;
     sqlx::query("DELETE FROM applications WHERE id = ?")
         .bind(&app.id)
         .execute(&state.pool)

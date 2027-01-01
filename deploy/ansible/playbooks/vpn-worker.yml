@@ -1,0 +1,25 @@
+---
+# Worker that joins the control plane through WireGuard. See "Workers over
+# WireGuard" in README.md; the control plane side is deploy/vpn-control.sh.
+
+- name: Set up workers that join over WireGuard
+  hosts: vpn_workers
+  become: true
+  gather_facts: true
+
+  pre_tasks:
+    - name: Assert required variables are set
+      ansible.builtin.assert:
+        that:
+          - turaes_node_name | default('') | length > 0
+          - turaes_vpn_control_pubkey | default('') | length == 44
+          - turaes_agent_binary_src | default('') | length > 0
+          - lookup('ansible.builtin.env', 'TURAES_AGENT_TOKEN') | length > 0
+        msg: >-
+          Set turaes_node_name, turaes_vpn_control_pubkey and
+          turaes_agent_binary_src, and export TURAES_AGENT_TOKEN.
+
+  roles:
+    - role: base
+      when: turaes_vpn_base
+    - role: vpn_agent
