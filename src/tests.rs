@@ -11250,7 +11250,7 @@ async fn first_sign_in_survives_other_writes() {
     writer.abort();
 }
 
-/// The setting is stored, survives other edits, reaches the agent, and is
+/// Both settings are stored; each survives other edits, reaches the agent, and is
 /// refused where nothing would enforce it.
 #[tokio::test]
 async fn local_only_reaches_the_agent_and_needs_systemd() {
@@ -11281,12 +11281,17 @@ async fn local_only_reaches_the_agent_and_needs_systemd() {
     };
     let app = |runtime: &str| {
         json!({"name": "ocr", "binary_path": "/bin/true", "port": 9690, "runtime": runtime,
-               "server_id": "w1", "local_only": true})
+               "server_id": "w1", "local_only": true, "strict": true})
     };
-    let (status, error) = send("POST", String::new(), app("proc")).await;
-    assert_eq!((status, &error["field"]), (422, &json!("local_only")));
-    let (_, report) = send("POST", "/preflight".into(), app("proc")).await;
-    assert_eq!(report["errors"][0]["field"], "local_only", "{report}");
+    for field in ["local_only", "strict"] {
+        let mut draft = app("proc");
+        draft["local_only"] = json!(field == "local_only");
+        draft["strict"] = json!(field == "strict");
+        let (status, error) = send("POST", String::new(), draft.clone()).await;
+        assert_eq!((status, &error["field"]), (422, &json!(field)));
+        let (_, report) = send("POST", "/preflight".into(), draft).await;
+        assert_eq!(report["errors"][0]["field"], field, "{report}");
+    }
 
     let (status, created) = send("POST", String::new(), app("systemd")).await;
     assert_eq!(status, 201, "{created}");
@@ -11294,15 +11299,16 @@ async fn local_only_reaches_the_agent_and_needs_systemd() {
     let path = format!("/{}", created["application"]["id"].as_str().unwrap());
     let (_, edited) = send("PATCH", path.clone(), json!({"description": "reads"})).await;
     assert_eq!(edited["application"]["local_only"], true);
+    assert_eq!(edited["application"]["strict"], true);
     let (status, error) = send("PATCH", path.clone(), json!({"runtime": "proc"})).await;
-    assert_eq!((status, &error["field"]), (422, &json!("local_only")));
+    assert_eq!((status, &error["field"]), (422, &json!("strict")));
 
     let polled = || async {
         let request = pb::PollRequest {
             agent_token: "node".into(),
         };
         let apps = crate::grpc::poll(&state, request).await.unwrap().apps;
-        apps[0].local_only
+        (apps[0].local_only, apps[0].strict)
     };
     sqlx::query(
         "INSERT INTO deployments (id, application_id, status, artifact_hash) \
@@ -11311,7 +11317,7 @@ async fn local_only_reaches_the_agent_and_needs_systemd() {
     .execute(&state.pool)
     .await
     .unwrap();
-    assert!(polled().await);
+    assert_eq!(polled().await, (true, true));
     send("PATCH", path, json!({"local_only": false})).await;
-    assert!(!polled().await);
+    assert_eq!(polled().await, (false, true));
 }

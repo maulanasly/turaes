@@ -65,6 +65,9 @@ pub struct AppSpec {
     /// No network beyond the server itself (`IPAddressDeny=`).
     #[serde(default)]
     pub local_only: bool,
+    /// Runs with the stricter systemd sandbox.
+    #[serde(default)]
+    pub strict: bool,
     /// Application kind: `service` (default), `static` (serve a directory),
     /// or `worker` (background process, no HTTP surface).
     #[serde(default = "default_kind")]

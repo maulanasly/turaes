@@ -248,6 +248,39 @@ fn network_limits(spec: &AppSpec) -> &'static str {
     }
 }
 
+/// What a web app or background program has no use for. Kept out on purpose:
+/// `ProcSubset=pid`, which hides the processor details that number-crunching
+/// libraries pick their code by.
+///
+/// `MemoryDenyWriteExecute=` stops programs that compile code while running
+/// (Node.js, Java), which is why this is a choice and not the default.
+fn strict_limits(spec: &AppSpec) -> &'static str {
+    if spec.strict {
+        "UMask=0077\n\
+         ProtectHome=true\n\
+         PrivateDevices=true\n\
+         ProtectKernelTunables=true\n\
+         ProtectKernelModules=true\n\
+         ProtectKernelLogs=true\n\
+         ProtectControlGroups=true\n\
+         ProtectClock=true\n\
+         ProtectHostname=true\n\
+         RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX\n\
+         RestrictNamespaces=true\n\
+         RestrictRealtime=true\n\
+         RestrictSUIDSGID=true\n\
+         LockPersonality=true\n\
+         MemoryDenyWriteExecute=true\n\
+         CapabilityBoundingSet=\n\
+         SystemCallArchitectures=native\n\
+         SystemCallFilter=@system-service\n\
+         SystemCallFilter=~@privileged @resources\n\
+         SystemCallErrorNumber=EPERM\n"
+    } else {
+        ""
+    }
+}
+
 /// Render a hardened systemd unit for an app. Pure so it is trivially testable.
 pub fn render_unit(spec: &AppSpec) -> Result<String> {
     let env_file = match spec.env_file.as_deref() {
@@ -264,6 +297,7 @@ pub fn render_unit(spec: &AppSpec) -> Result<String> {
         .map(|c| format!("CPUQuota={c}%\n"))
         .unwrap_or_default();
     let network = network_limits(spec);
+    let strict = strict_limits(spec);
     Ok(format!(
         "[Unit]\n\
          Description=turaes-managed application ({name})\n\
@@ -287,6 +321,7 @@ pub fn render_unit(spec: &AppSpec) -> Result<String> {
          {memory}\
          {cpu}\
          {network}\
+         {strict}\
          TasksMax=512\n\
          \n\
          [Install]\n\
@@ -301,6 +336,7 @@ pub fn render_unit(spec: &AppSpec) -> Result<String> {
         memory = memory,
         cpu = cpu,
         network = network,
+        strict = strict,
     ))
 }
 
@@ -317,6 +353,7 @@ pub fn render_static_unit(spec: &AppSpec, server_bin: &str) -> Result<String> {
         .map(|c| format!("CPUQuota={c}%\n"))
         .unwrap_or_default();
     let network = network_limits(spec);
+    let strict = strict_limits(spec);
     unitsafe::check_executable("server_bin", server_bin)?;
     let public_dir = spec.public_dir();
     unitsafe::reject_control_chars("publish_dir", &public_dir)?;
@@ -342,6 +379,7 @@ pub fn render_static_unit(spec: &AppSpec, server_bin: &str) -> Result<String> {
          {memory}\
          {cpu}\
          {network}\
+         {strict}\
          TasksMax=512\n\
          \n\
          [Install]\n\
@@ -356,6 +394,7 @@ pub fn render_static_unit(spec: &AppSpec, server_bin: &str) -> Result<String> {
         memory = memory,
         cpu = cpu,
         network = network,
+        strict = strict,
     ))
 }
 
@@ -735,6 +774,7 @@ mod tests {
             mem_limit_mb: None,
             cpu_quota_pct: None,
             local_only: false,
+            strict: false,
             kind: "service".into(),
             command: None,
             workdir: None,
@@ -799,6 +839,27 @@ mod tests {
         s.kind = "static".into();
         let unit = render_static_unit(&s, "/usr/local/bin/turaes").unwrap();
         assert!(unit.contains(limits));
+    }
+
+    #[test]
+    fn strict_apps_get_the_whole_sandbox() {
+        let mut s = spec();
+        assert!(!render_unit(&s).unwrap().contains("SystemCallFilter"));
+        s.strict = true;
+        let service = render_unit(&s).unwrap();
+        s.kind = "static".into();
+        let site = render_static_unit(&s, "/usr/local/bin/turaes").unwrap();
+        for unit in [service, site] {
+            // One setting per line, all before the next section.
+            let (body, _) = unit.split_once("[Install]").unwrap();
+            for line in strict_limits(&s).lines() {
+                assert!(
+                    body.lines().any(|l| l == line),
+                    "{line:?} missing in:\n{unit}"
+                );
+            }
+            assert!(body.lines().any(|l| l == "TasksMax=512"));
+        }
     }
 
     #[test]

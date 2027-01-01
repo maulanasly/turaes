@@ -376,6 +376,7 @@ function EditForm({ app, builds, servers, onSaved, isOperator, live, onDeploy, d
       mem_limit_mb: mem === "" ? null : Number(mem),
       cpu_quota_pct: cpu === "" ? null : Number(cpu),
       local_only: fd.get("local_only") === "on",
+      strict: fd.get("strict") === "on",
     };
     const errors = resourceLimitErrors(payload.runtime, mem, cpu);
     if (app.kind !== "worker") {
@@ -518,6 +519,11 @@ function EditForm({ app, builds, servers, onSaved, isOperator, live, onDeploy, d
         aria-describedby=${fieldErrors.local_only ? "field-error-local_only" : null} /> No internet access</label>
       <span class="muted small">Programs on the same server, like nginx, still reach it, and it reaches them. Needs systemd. Takes effect on the next deploy.</span>
       <${FieldError} errors=${fieldErrors} name="local_only" />
+      <label class="inline"><input type="checkbox" name="strict" defaultChecked=${app.strict}
+        aria-invalid=${fieldErrors.strict ? "true" : null}
+        aria-describedby=${fieldErrors.strict ? "field-error-strict" : null} /> Stricter protection</label>
+      <span class="muted small">Takes away what web apps do not need: most of the system, devices and home folders. Leave it off for programs that compile code while running, like Node.js or Java. Needs systemd. Takes effect on the next deploy.</span>
+      <${FieldError} errors=${fieldErrors} name="strict" />
       <div class="section-band"><h2>Advanced launch</h2><span class="muted small">argv, working directory, source</span></div>
       ${app.kind !== "static" && !builds ? html`
         <div class="seg" role="radiogroup" aria-label="Launch mode">

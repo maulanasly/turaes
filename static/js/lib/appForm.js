@@ -51,7 +51,7 @@ export const FIELD_STEPS = {
   name: 1, binary_path: 1, publish_dir: 1, args: 1, command: 1, workdir: 1,
   port: 1, health_path: 1, builds_url: 1, builds_token: 1,
   builds_admin_token: 1, builds_repo: 1, builds_branch: 1, builds_workflow: 1, env: 1,
-  server_id: 2, domain: 2, web: 2, max_body_mb: 2, runtime: 2, mem_limit_mb: 2, cpu_quota_pct: 2, local_only: 2,
+  server_id: 2, domain: 2, web: 2, max_body_mb: 2, runtime: 2, mem_limit_mb: 2, cpu_quota_pct: 2, local_only: 2, strict: 2,
 };
 
 // Fold a list of `{field, detail}` issues (preflight `errors`, or a submit
@@ -101,6 +101,7 @@ export function emptyDraft(serverId = "local") {
     mem_limit_mb: "",
     cpu_quota_pct: "",
     local_only: false,
+    strict: false,
   };
 }
 
@@ -409,6 +410,7 @@ export function buildPayload(draft, managed = []) {
   const cpu = Number(draft.cpu_quota_pct);
   if (draft.cpu_quota_pct !== "" && Number.isFinite(cpu)) payload.cpu_quota_pct = cpu;
   if (draft.local_only) payload.local_only = true;
+  if (draft.strict) payload.strict = true;
   return payload;
 }
 
@@ -453,6 +455,7 @@ export function reviewGroups(draft, serverLabel, managed = []) {
   if (draft.mem_limit_mb !== "") placement.push(["Memory limit", `${draft.mem_limit_mb} MiB`]);
   if (draft.cpu_quota_pct !== "") placement.push(["CPU limit", `${draft.cpu_quota_pct}%`]);
   if (draft.local_only) placement.push(["Internet access", "none"]);
+  if (draft.strict) placement.push(["Stricter protection", "on"]);
 
   return [
     { title: "Workload", rows: [["Type", kind.label]] },

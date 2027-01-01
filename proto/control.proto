@@ -136,6 +136,8 @@ message DesiredApp {
   BackupPlan backup = 15;
   // No network beyond the server itself.
   bool local_only = 16;
+  // Runs with the stricter systemd sandbox.
+  bool strict = 17;
 }
 
 message BackupPlan {

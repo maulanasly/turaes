@@ -395,7 +395,15 @@ function NewAppForm({ servers, onCreated, initial, isOperator, draftKey, stores,
             onChange=${(e) => set({ local_only: e.target.checked })} /> No internet access
         </label>
         <span class="muted small">Programs on the same server, like nginx, still reach it, and it reaches them. Needs systemd.</span>
-        <${FieldError} errors=${fieldErrors} name="local_only" />` : null}
+        <${FieldError} errors=${fieldErrors} name="local_only" />
+        <label class="inline">
+          <input name="strict" type="checkbox" checked=${draft.strict}
+            aria-invalid=${fieldErrors.strict ? "true" : null}
+            aria-describedby=${fieldErrors.strict ? "field-error-strict" : null}
+            onChange=${(e) => set({ strict: e.target.checked })} /> Stricter protection
+        </label>
+        <span class="muted small">Takes away what web apps do not need: most of the system, devices and home folders. Leave it off for programs that compile code while running, like Node.js or Java. Needs systemd.</span>
+        <${FieldError} errors=${fieldErrors} name="strict" />` : null}
 
       ${step === 3 ? html`
         <div class="section-band"><h2>Review before you create</h2><span class="muted small">nothing has been created yet</span></div>
