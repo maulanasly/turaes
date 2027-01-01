@@ -93,6 +93,7 @@ mod tests {
             user: None,
             mem_limit_mb: None,
             cpu_quota_pct: None,
+            local_only: false,
             kind: "service".into(),
             command: None,
             workdir: None,

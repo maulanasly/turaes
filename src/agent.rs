@@ -688,6 +688,7 @@ fn app_spec(cfg: &Config, store: &ArtifactStore, app: &pb::DesiredApp) -> Result
         port: app.port as u16,
         mem_limit_mb: Some(app.mem_limit_mb).filter(|m| *m > 0),
         cpu_quota_pct: Some(app.cpu_quota_pct).filter(|c| *c > 0),
+        local_only: app.local_only,
         ..base_spec(cfg, &app.name)
     })
 }
@@ -724,6 +725,7 @@ fn base_spec(cfg: &Config, name: &str) -> AppSpec {
         user: None,
         mem_limit_mb: None,
         cpu_quota_pct: None,
+        local_only: false,
         kind: "service".into(),
         command: None,
         workdir: None,

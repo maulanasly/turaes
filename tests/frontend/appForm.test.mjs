@@ -93,6 +93,11 @@ test("buildPayload sends only kind-relevant fields", () => {
   const limited = buildPayload({ ...emptyDraft(), name: "l", binary_path: "/bin/l", port: "1", mem_limit_mb: "256", cpu_quota_pct: "50" });
   assert.equal(limited.mem_limit_mb, 256);
   assert.equal(limited.cpu_quota_pct, 50);
+  assert.equal("local_only" in limited, false);
+
+  const closed = { ...emptyDraft(), name: "l", binary_path: "/bin/l", port: "1", local_only: true };
+  assert.equal(buildPayload(closed).local_only, true);
+  assert.match(JSON.stringify(reviewGroups(closed, "w")), /"Internet access","none"/);
 });
 
 test("reviewGroups summarises identity, process and placement", () => {

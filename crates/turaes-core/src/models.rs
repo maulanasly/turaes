@@ -37,6 +37,8 @@ pub struct Application {
     pub mem_limit_mb: Option<i64>,
     /// CPU ceiling in percent of one core (systemd `CPUQuota=`); unset = unlimited.
     pub cpu_quota_pct: Option<i64>,
+    /// No network beyond the server itself (systemd `IPAddressDeny=`).
+    pub local_only: bool,
     /// `service` (default), `static` (publish a directory), or `worker`
     /// (supervised background process, no HTTP surface).
     pub kind: String,
