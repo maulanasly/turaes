@@ -17,6 +17,8 @@ service Control {
   rpc Poll(PollRequest) returns (PollResponse);
   // Report an apply result back to the control plane.
   rpc Report(ReportRequest) returns (ReportResponse);
+  // Report on a web address the node sets up.
+  rpc ReportWeb(WebReport) returns (ReportResponse);
   // Push per-app resource + visitor metrics.
   rpc PushMetrics(MetricsRequest) returns (MetricsResponse);
   // Edge role: fetch the current route table (host -> backend).
@@ -100,6 +102,28 @@ message DesiredApp {
   // 0 = unlimited.
   uint64 mem_limit_mb = 12;
   uint32 cpu_quota_pct = 13;
+  // Set when the node should serve the app's domains (nginx + certificate).
+  WebAddress web = 14;
+}
+
+message WebAddress {
+  // Primary domain first.
+  repeated string domains = 1;
+  uint32 max_body_mb = 2;
+  // Goes up once per "Try again".
+  uint64 attempt = 3;
+}
+
+message WebReport {
+  string agent_token = 1;
+  string app_name = 2;
+  // "waiting" | "dns" | "working" | "live" | "failed" | "changed"
+  string state = 3;
+  string message = 4;
+  // "YYYY-MM-DD HH:MM:SS" in UTC; empty without a certificate.
+  string cert_expires_at = 5;
+  // The nginx file as it is on the node.
+  string config = 6;
 }
 
 message PollResponse {

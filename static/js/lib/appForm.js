@@ -50,7 +50,7 @@ export const STEPS = ["Workload", "Process", "Placement", "Review"];
 export const FIELD_STEPS = {
   name: 1, binary_path: 1, publish_dir: 1, args: 1, command: 1, workdir: 1,
   port: 1, health_path: 1, builds_url: 1, builds_token: 1, env: 1,
-  server_id: 2, domain: 2, runtime: 2, mem_limit_mb: 2, cpu_quota_pct: 2,
+  server_id: 2, domain: 2, web: 2, max_body_mb: 2, runtime: 2, mem_limit_mb: 2, cpu_quota_pct: 2,
 };
 
 // Fold a list of `{field, detail}` issues (preflight `errors`, or a submit
@@ -89,6 +89,7 @@ export function emptyDraft(serverId = "local") {
     port: "",
     health_path: "",
     domain: "",
+    web: true,
     server_id: serverId,
     runtime: "systemd",
     auto_restart: true,
@@ -138,6 +139,16 @@ export function validateCommandLines(text) {
 // True when the draft takes its program from a build store.
 export function usesBuilds(draft) {
   return draft.kind === "service" && draft.launchMode === "builds";
+}
+
+// True when the agent of the chosen server sets up the draft's domain. turaes'
+// own server has no agent.
+export function managesWeb(draft) {
+  return canManageWeb(draft) && !!draft.web && !!draft.domain.trim();
+}
+
+export function canManageWeb(draft) {
+  return draft.kind === "service" && !!draft.server_id && draft.server_id !== "local";
 }
 
 // Read `NAME=value` lines. Blank lines and lines starting with # are skipped;
@@ -347,6 +358,7 @@ export function buildPayload(draft) {
     payload.port = Number(draft.port);
     if (draft.health_path.trim()) payload.health_path = draft.health_path.trim();
     if (draft.domain.trim()) payload.domain = draft.domain.trim();
+    if (managesWeb(draft)) payload.web = {};
   }
   if (draft.server_id) payload.server_id = draft.server_id;
   if (draft.runtime) payload.runtime = draft.runtime;
@@ -388,6 +400,7 @@ export function reviewGroups(draft, serverLabel) {
 
   const placement = [["Server", serverLabel || draft.server_id || "n/a"]];
   if (draft.kind !== "worker") placement.push(["Domain", draft.domain.trim() || "no route"]);
+  if (managesWeb(draft)) placement.push(["nginx and HTTPS", "set up by turaes"]);
   placement.push(["Managed by", draft.runtime === "proc" ? "turaes (proc)" : "systemd"]);
   placement.push(["Restart when unhealthy", draft.auto_restart ? "yes" : "no"]);
   if (draft.mem_limit_mb !== "") placement.push(["Memory limit", `${draft.mem_limit_mb} MiB`]);
@@ -403,14 +416,21 @@ export function reviewGroups(draft, serverLabel) {
 
 // What creating the app does. Only an app with builds starts by itself.
 // `proxy` is false when this turaes does not route domains.
-export function createConsequences(kind, domain = "", { builds = false, proxy = true } = {}) {
+export function createConsequences(kind, domain = "", { builds = false, proxy = true, web = false } = {}) {
+  const webNote = `Once the app answers its health check, its server sets up nginx and the HTTPS certificate for ${domain}. The name needs a DNS record that points to that server.`;
   if (builds) {
     return [
       "turaes looks for a build within about a minute and deploys the newest one.",
       "If there is no build yet, the app waits and starts when the first one arrives.",
-      domain && proxy
+      web ? webNote : domain && proxy
         ? "The domain is routed once the app answers its health check."
         : "turaes does not make the app reachable from the internet; a web server has to point to its port.",
+    ];
+  }
+  if (web) {
+    return [
+      "Creating only records the app. It starts as stopped and is not reachable until you deploy.",
+      webNote,
     ];
   }
   if (!proxy) domain = "";
@@ -427,6 +447,35 @@ export function createConsequences(kind, domain = "", { builds = false, proxy = 
       : "On deploy, turaes installs the binary and health-checks the process; no public domain route is configured.");
   }
   return notes;
+}
+
+// What changes when turaes stops managing a web address.
+export function webOffConsequences(app) {
+  return [
+    `The server removes its nginx file and certificate, so https://${app.domain} stops working.`,
+    "The app itself keeps running.",
+    "Sites set up by hand are not touched.",
+  ];
+}
+
+// How a managed web address is doing. `problem` means trying again can help.
+export function webSummary(web) {
+  if (!web.checked_at) {
+    return {
+      label: "Waiting for the server",
+      text: "Its agent has not reported yet. If this stays, the agent may need an update.",
+      problem: false,
+    };
+  }
+  const [label, problem] = {
+    live: ["Live", false],
+    working: ["Setting up", false],
+    waiting: ["Waiting for the app", false],
+    dns: ["DNS is not ready", true],
+    changed: ["Changed outside turaes", true],
+    failed: ["Needs attention", true],
+  }[web.state] || [web.state, true];
+  return { label, text: web.message || "", problem };
 }
 
 // What changes when an app stops following builds.

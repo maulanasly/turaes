@@ -7,7 +7,7 @@ import { serverName, serverOptions } from "../lib/format.js";
 import { roleAtLeast } from "../lib/access.js";
 import {
   KINDS, STEPS, emptyDraft, applyTemplate, kindInfo, stepErrors, buildPayload, reviewGroups, createConsequences,
-  mapIssuesToFields, usesBuilds,
+  mapIssuesToFields, usesBuilds, managesWeb, canManageWeb,
 } from "../lib/appForm.js";
 import { BuildsHelp } from "../components/Builds.js";
 import { Skeleton } from "../components/Skeleton.js";
@@ -338,12 +338,21 @@ function NewAppForm({ servers, onCreated, initial, isOperator, draftKey, stores,
               aria-invalid=${fieldErrors.domain ? "true" : null}
               aria-describedby=${fieldErrors.domain ? "field-error-domain" : null}
               onInput=${(e) => set({ domain: e.target.value })} />
-              <span class="muted small">${proxy
+              <span class="muted small">${managesWeb(draft)
+                ? "Needs a DNS record that points to the chosen server."
+                : proxy
                 ? "Routes public traffic here. Leave blank to run with no public route."
                 : "For your records only: this turaes does not route domains. Set up a web server that points to the app's port."}</span>
               <${FieldError} errors=${fieldErrors} name="domain" />
             </label>` : null}
         </div>
+        ${isOperator && canManageWeb(draft) && draft.domain.trim() ? html`
+          <label class="inline">
+            <input name="web" type="checkbox" checked=${draft.web}
+              aria-describedby=${fieldErrors.web ? "field-error-web" : null}
+              onChange=${(e) => set({ web: e.target.checked })} /> Set up nginx and HTTPS for this domain
+          </label>
+          <${FieldError} errors=${fieldErrors} name="web" />` : null}
         <div class="row">
           <label>Managed by
             <select name="runtime" value=${draft.runtime}
@@ -388,7 +397,7 @@ function NewAppForm({ servers, onCreated, initial, isOperator, draftKey, stores,
               </tbody></table>
             </div>`)}
         </div>
-        <${Callout} title="What happens when you create" notes=${createConsequences(draft.kind, draft.domain, { builds: usesBuilds(draft), proxy })} />
+        <${Callout} title="What happens when you create" notes=${createConsequences(draft.kind, draft.domain, { builds: usesBuilds(draft), proxy, web: managesWeb(draft) })} />
         ${preflightChecking
           ? html`<p class="muted small" role="status">Checking the draft against the server…</p>`
           : preflightWarnings.length > 0

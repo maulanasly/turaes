@@ -37,6 +37,11 @@ pub fn build_router_with_limits(state: AppState, limiter: security::RateLimiter)
             "/apps/{id}/builds",
             axum::routing::put(routes::builds::put).delete(routes::builds::delete),
         )
+        .route(
+            "/apps/{id}/web",
+            axum::routing::put(routes::web::put).delete(routes::web::delete),
+        )
+        .route("/apps/{id}/web/retry", post(routes::web::retry))
         .route("/build-stores", get(routes::builds::stores))
         .route("/apps/{id}/deploy", post(routes::apps::deploy))
         .route("/apps/{id}/rollback", post(routes::apps::rollback))

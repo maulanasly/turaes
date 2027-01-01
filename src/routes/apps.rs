@@ -23,8 +23,8 @@ use crate::audit;
 use crate::authz::{self, CurrentUser, Role};
 use crate::extract::OptionalJson;
 use crate::routes::app_validation::{self, CheckedDraft, PreflightReport};
-use crate::routes::quotas;
 use crate::routes::registry::{self, DeployBody};
+use crate::routes::{quotas, web};
 use crate::state::AppState;
 use turaes_core::FieldIssue;
 
@@ -72,9 +72,26 @@ pub struct CreateApp {
     pub env: Option<BTreeMap<String, String>>,
     /// Build store to follow instead of a binary on this host.
     pub builds: Option<crate::follow::Source>,
+    /// Let the server's agent set up nginx and a certificate for `domain`.
+    pub web: Option<web::Settings>,
 }
 
 impl CreateApp {
+    /// The upload limit of the web address to set up, if one was asked for.
+    fn check_web(&self, user: &CurrentUser) -> Result<Option<i64>> {
+        let Some(settings) = &self.web else {
+            return Ok(None);
+        };
+        web::require_operator(user)?;
+        web::check(
+            settings,
+            self.kind.as_deref().unwrap_or("service"),
+            self.server_id.as_deref().unwrap_or("local"),
+            self.domain.as_deref(),
+        )
+        .map(Some)
+    }
+
     /// An app that follows builds never reads its binary path, but the column
     /// is required.
     fn fill_binary_path(&mut self, cfg: &Config) {
@@ -271,6 +288,7 @@ fn draft_from_create(
         cpu_quota_pct: input.cpu_quota_pct,
         metrics_path: input.metrics_path.clone(),
         follows_builds: input.builds.is_some(),
+        web_managed: input.web.is_some(),
         except_app_id: String::new(),
         operator,
         is_create: true,
@@ -329,6 +347,7 @@ fn draft_from_update(app: &Application, org_id: &str, input: &UpdateApp) -> Chec
         cpu_quota_pct: input.cpu_quota_pct.clone().apply(app.cpu_quota_pct),
         metrics_path: input.metrics_path.clone().or(app.metrics_path.clone()),
         follows_builds: false,
+        web_managed: false,
         except_app_id: app.id.clone(),
         // Create-only checks read this; updates never consult it.
         operator: false,
@@ -886,6 +905,7 @@ pub struct PreflightBody {
     pub metrics_path: Option<String>,
     pub env: Option<BTreeMap<String, String>>,
     pub builds: Option<crate::follow::Source>,
+    pub web: Option<web::Settings>,
 }
 
 /// `POST /api/v1/orgs/{org}/apps/preflight` — validate a draft without
@@ -973,7 +993,11 @@ pub async fn preflight(
                 cpu_quota_pct: input.cpu_quota_pct,
                 env: input.env.clone(),
                 builds: input.builds.clone(),
+                web: input.web.clone(),
             };
+            if let Err(e) = create.check_web(&user) {
+                extra.push(app_validation::error_to_issue(e, "web"));
+            }
             create.fill_binary_path(&state.cfg);
             for result in create.check_extras(&state, &user).await {
                 if let Err(e) = result {
@@ -1010,6 +1034,7 @@ pub async fn create(
     for result in input.check_extras(&state, &user).await {
         builds = result?;
     }
+    let web = input.check_web(&user)?;
     app_validation::check_unit_fields(&app_validation::UnitFields {
         args: input.args.as_deref(),
         command: input.command.as_deref(),
@@ -1160,6 +1185,9 @@ pub async fn create(
     if let Some(source) = &builds {
         crate::follow::save(&mut tx, &inserted.id, source).await?;
     }
+    if let Some(max_body_mb) = web {
+        web::save(&mut tx, &inserted.id, max_body_mb).await?;
+    }
     tx.commit().await?;
 
     audit::record(
@@ -1176,6 +1204,7 @@ pub async fn create(
                 "port": inserted.port,
                 "env": env.keys().collect::<Vec<_>>(),
                 "builds": builds.map(|b| b.url),
+                "web": web.and(inserted.domain.as_ref()),
             })
             .to_string(),
         ),
@@ -1210,8 +1239,9 @@ pub async fn get(
     let org_id = authz::authorize_org(&state, &user, &org, Role::Viewer).await?;
     let app = fetch_org_app(&state.pool, &org_id, &id).await?;
     let builds = crate::follow::status(&state.pool, &app.id).await?;
+    let web = web::status(&state.pool, &app.id).await?;
     Ok(Json(
-        serde_json::json!({ "application": app, "builds": builds }),
+        serde_json::json!({ "application": app, "builds": builds, "web": web }),
     ))
 }
 
@@ -2382,6 +2412,10 @@ pub async fn update(
             app_validation::ensure_domain_available(&state.pool, d, &id).await?;
         }
     }
+    web::guard_update(&state.pool, &user, &app, &server_id, domain.as_deref()).await?;
+    let domain_change = (domain.as_deref().unwrap_or_default()
+        != app.domain.as_deref().unwrap_or_default())
+    .then(|| serde_json::json!({ "from": app.domain, "to": domain }));
     // Command/workdir/publish changes take effect on the next deploy. A new
     // command re-points the executable (binary_path tracks argv[0]).
     let command_was_set = matches!(&input.command, PatchValue::Value(_));
@@ -2528,6 +2562,10 @@ pub async fn update(
     .fetch_one(&state.pool)
     .await?;
 
+    if domain_change.is_some() {
+        web::mark_changed(&state.pool, &id).await?;
+    }
+
     // Keep the placement in sync (single-placement model).
     sqlx::query("UPDATE app_servers SET server_id = ?, port = ? WHERE application_id = ?")
         .bind(&server_id)
@@ -2589,7 +2627,10 @@ pub async fn update(
         "app.update",
         Some("application"),
         Some(&app.id),
-        Some(&serde_json::json!({"port": port, "server_id": server_id}).to_string()),
+        Some(
+            &serde_json::json!({"port": port, "server_id": server_id, "domain": domain_change})
+                .to_string(),
+        ),
     )
     .await?;
 

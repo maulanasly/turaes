@@ -504,6 +504,26 @@ health check, the previous build is deployed again. Database changes a build
 made are not undone. Builds do not start an app that was stopped; the newest one
 is deployed after it is started again.
 
+### Web addresses on workers (nginx + certbot)
+
+For an app on a server with an agent, turaes can set up the site itself: tick
+**Set up nginx and HTTPS for this domain** when creating the app, or turn it on
+under Settings, Web address. The server needs nginx (with `sites-enabled`) and
+certbot; its certbot timer renews the certificates.
+
+Once the app is healthy, the agent checks that the domain reaches the server,
+gets the certificate and writes `/etc/nginx/sites-enabled/turaes-app-<name>.conf`.
+
+- It only writes that file. A domain that another site already uses is refused,
+  and a configuration nginx does not accept is rolled back.
+- A file edited by hand is left alone until someone presses **Try again**.
+- After a failed certificate the agent waits 15 minutes, then 1 hour, then 6.
+- Set `TURAES_AGENT_PUBLIC_ADDRESS` in `/etc/turaes/agent.env` (ansible:
+  `turaes_public_address`, by default the address it connects to) so the dashboard can name the DNS record a new
+  domain needs.
+- To go back to an agent without this feature, just replace the binary. The
+  sites and their renewals keep working.
+
 ### Rotate the platform secret
 
 `TURAES_JWT_SECRET` signs sessions *and* derives the at-rest sealing key

@@ -148,10 +148,13 @@ roles yield `403`.
 | Method | Path | Role | Description |
 |---|---|---|---|
 | `GET` | `/api/v1/orgs/{org}/apps` | viewer | List the org's applications |
-| `POST` | `/api/v1/orgs/{org}/apps` | admin | Create an application (`201`). `env` (`{"NAME":"value"}`) is stored with it. `builds` (`{url, token?}`, operators only) replaces `binary_path` and makes it follow a build store |
+| `POST` | `/api/v1/orgs/{org}/apps` | admin | Create an application (`201`). `env` (`{"NAME":"value"}`) is stored with it. `builds` (`{url, token?}`, operators only) replaces `binary_path` and makes it follow a build store. `web` (`{max_body_mb?}`, operators only) lets the server's agent set up nginx and HTTPS for `domain` |
 | `GET` | `/api/v1/orgs/{org}/build-stores` | operator | Build stores in use; their `token` can be left out |
 | `PUT` | `/api/v1/orgs/{org}/apps/{id}/builds` | operator | Follow a build store: `{url, token?}` |
 | `DELETE` | `/api/v1/orgs/{org}/apps/{id}/builds` | operator | Stop following; the app keeps its current build |
+| `PUT` | `/api/v1/orgs/{org}/apps/{id}/web` | operator | Let the server's agent set up nginx and a certificate for the app's domains: `{max_body_mb?}` (default 10) |
+| `DELETE` | `/api/v1/orgs/{org}/apps/{id}/web` | operator | Stop that; the agent removes its nginx file and certificate |
+| `POST` | `/api/v1/orgs/{org}/apps/{id}/web/retry` | operator | Try again now, and replace an nginx file that was edited by hand |
 | `POST` | `/api/v1/orgs/{org}/apps/preflight` | admin | Validate a draft without writing (`200` always; `ok:false` when `errors` is non-empty; pass `app_id` to preview an edit) |
 | `GET` | `/api/v1/orgs/{org}/apps/{id}` | viewer | Fetch one |
 | `PATCH` | `/api/v1/orgs/{org}/apps/{id}` | admin | Edit fields + placement; port/server/runtime changes reset the slot pointer and answer a redeploy note |

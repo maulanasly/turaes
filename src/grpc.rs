@@ -79,6 +79,21 @@ impl Control for ControlService {
         Ok(Response::new(report(&self.state, req.into_inner()).await?))
     }
 
+    async fn report_web(
+        &self,
+        req: Request<pb::WebReport>,
+    ) -> Result<Response<ReportResponse>, Status> {
+        let req = req.into_inner();
+        let server = authenticate(&self.state, &req.agent_token).await?;
+        let ok = crate::routes::web::record(&self.state.pool, &server.id, req)
+            .await
+            .map_err(|e| match e {
+                turaes_core::Error::BadRequest(m) => Status::invalid_argument(m),
+                other => internal(other),
+            })?;
+        Ok(Response::new(ReportResponse { ok }))
+    }
+
     async fn push_metrics(
         &self,
         req: Request<MetricsRequest>,
@@ -350,7 +365,11 @@ pub async fn poll(state: &AppState, req: PollRequest) -> Result<PollResponse, St
     for row in rows {
         let id: String = row.try_get("id").map_err(internal)?;
         let env = load_env(state, &id).await.map_err(internal)?;
+        let web = crate::routes::web::wanted(&state.pool, &id, &server.id)
+            .await
+            .map_err(internal)?;
         apps.push(DesiredApp {
+            web,
             name: row.try_get("name").map_err(internal)?,
             artifact_hash: row
                 .try_get::<Option<String>, _>("artifact_hash")
