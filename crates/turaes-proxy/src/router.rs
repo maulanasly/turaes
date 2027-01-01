@@ -203,28 +203,28 @@ mod tests {
 
     fn router() -> Router {
         let mut routes: HashMap<String, Vec<Upstream>> = HashMap::new();
-        routes.insert("kalkulator.rayakala.ink".into(), vec![up(8000)]);
+        routes.insert("kalkulator.example.com".into(), vec![up(8000)]);
         routes.insert("beruang".into(), vec![up(8000)]);
         routes.insert("replica.test".into(), vec![up(8001), up(8002), up(8003)]);
-        Router::new("rayakala.ink", routes)
+        Router::new("example.com", routes)
     }
 
     #[test]
     fn exact_host_match() {
         let r = router();
-        assert_eq!(r.resolve("kalkulator.rayakala.ink").unwrap().port, 8000);
+        assert_eq!(r.resolve("kalkulator.example.com").unwrap().port, 8000);
     }
 
     #[test]
     fn host_with_port_and_case() {
         let r = router();
-        assert_eq!(r.resolve("Kalkulator.Rayakala.ink:443").unwrap().port, 8000);
+        assert_eq!(r.resolve("Kalkulator.Example.com:443").unwrap().port, 8000);
     }
 
     #[test]
     fn wildcard_subdomain() {
         let r = router();
-        assert_eq!(r.resolve("beruang.rayakala.ink").unwrap().port, 8000);
+        assert_eq!(r.resolve("beruang.example.com").unwrap().port, 8000);
     }
 
     #[test]
@@ -248,18 +248,18 @@ mod tests {
     #[test]
     fn publish_swaps_snapshot() {
         let r = router();
-        assert!(r.resolve("new.rayakala.ink").is_none());
+        assert!(r.resolve("new.example.com").is_none());
         let mut routes: HashMap<String, Vec<Upstream>> = HashMap::new();
         routes.insert("new".into(), vec![up(9001)]);
-        r.publish(RouteTable::new("rayakala.ink", routes));
-        assert_eq!(r.resolve("new.rayakala.ink").unwrap().port, 9001);
+        r.publish(RouteTable::new("example.com", routes));
+        assert_eq!(r.resolve("new.example.com").unwrap().port, 9001);
     }
 
     fn parked_router() -> Router {
         let r = router();
         let mut parked = HashMap::new();
         parked.insert(
-            "old.rayakala.ink".into(),
+            "old.example.com".into(),
             ParkedHost {
                 app: "old".into(),
                 reason: ParkedReason::Stopped,
@@ -272,7 +272,7 @@ mod tests {
                 reason: ParkedReason::Unhealthy,
             },
         );
-        let table = RouteTable::new("rayakala.ink", HashMap::new()).with_parked(parked);
+        let table = RouteTable::new("example.com", HashMap::new()).with_parked(parked);
         r.publish(table);
         r
     }
@@ -281,37 +281,37 @@ mod tests {
     fn parked_exact_and_wildcard_match() {
         let r = parked_router();
         // Exact hostname, case-insensitive, port tolerated.
-        let p = r.is_parked("OLD.rayakala.ink:443").unwrap();
+        let p = r.is_parked("OLD.example.com:443").unwrap();
         assert_eq!(p.app, "old");
         assert_eq!(p.reason, ParkedReason::Stopped);
         // Label fallback through the base domain.
-        let p = r.is_parked("sick.rayakala.ink").unwrap();
+        let p = r.is_parked("sick.example.com").unwrap();
         assert_eq!(p.app, "sick");
         assert_eq!(p.reason, ParkedReason::Unhealthy);
         // Unknown hosts stay unknown; routed hosts are not parked.
         assert!(r.is_parked("nope.example.com").is_none());
-        assert!(r.is_parked("kalkulator.rayakala.ink").is_none());
+        assert!(r.is_parked("kalkulator.example.com").is_none());
     }
 
     #[test]
     fn publish_if_changed_skips_identical_snapshots() {
         let r = router();
-        let same = RouteTable::new("rayakala.ink", HashMap::new());
+        let same = RouteTable::new("example.com", HashMap::new());
         // Current snapshot differs (has routes), so this publishes.
         assert!(r.publish_if_changed(same));
         // Publishing it again is a no-op.
-        let again = RouteTable::new("rayakala.ink", HashMap::new());
+        let again = RouteTable::new("example.com", HashMap::new());
         assert!(!r.publish_if_changed(again));
         // A parked entry counts as a change.
         let mut parked = HashMap::new();
         parked.insert(
-            "old.rayakala.ink".into(),
+            "old.example.com".into(),
             ParkedHost {
                 app: "old".into(),
                 reason: ParkedReason::Stopped,
             },
         );
-        let changed = RouteTable::new("rayakala.ink", HashMap::new()).with_parked(parked);
+        let changed = RouteTable::new("example.com", HashMap::new()).with_parked(parked);
         assert!(r.publish_if_changed(changed));
     }
 }

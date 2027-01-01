@@ -1,7 +1,7 @@
 //! SQLite pool setup and migrations.
 //!
 //! Migrations are embedded at compile time from the workspace `migrations/`
-//! directory, so a release binary can initialise an empty database with no
+//! directory (linked into this crate, so that its package has them), so a release binary can initialise an empty database with no
 //! external files.
 
 use std::str::FromStr;
@@ -56,7 +56,7 @@ fn db_file_path(url: &str) -> Result<std::path::PathBuf> {
 
 /// Apply all pending migrations.
 pub async fn migrate(pool: &Pool) -> Result<()> {
-    sqlx::migrate!("../../migrations")
+    sqlx::migrate!("./migrations")
         .run(pool)
         .await
         .map_err(|e| Error::Internal(format!("migration failed: {e}")))?;

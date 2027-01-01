@@ -6,19 +6,22 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["deployment", "self-hosted", "proxy", "pingora"]
 
 [features]
 default = []
 # Enables the actual Pingora data plane. Off by default so `make verify` on
 # macOS/CI stays fast; M2 turns it on for Linux builds (see docs/ROADMAP.md).
-pingora = ["dep:pingora"]
+pingora = ["dep:pingora", "dep:async-trait"]
 
 [dependencies]
 turaes-core.workspace = true
 tracing.workspace = true
 serde.workspace = true
 arc-swap.workspace = true
-async-trait.workspace = true
+async-trait = { workspace = true, optional = true }
 http.workspace = true
 bytes = "1"
 pingora = { workspace = true, optional = true, features = ["proxy", "openssl"] }

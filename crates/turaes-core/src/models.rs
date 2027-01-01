@@ -146,7 +146,7 @@ pub struct Domain {
     pub id: String,
     /// Owning application.
     pub application_id: String,
-    /// FQDN, e.g. `kalkulator.rayakala.ink`.
+    /// FQDN, e.g. `kalkulator.example.com`.
     pub domain: String,
     /// Is this the primary domain?
     pub is_primary: bool,

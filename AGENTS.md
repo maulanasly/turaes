@@ -72,6 +72,7 @@ Rust (Axum + SQLite) + embedded zero-build UI. The proxy is
 | `make test-all` | `cargo test --workspace --all-targets` |
 | `make certs-check` | `bash scripts/check-certs.sh` (TLS issuance fixture test) |
 | `make verify` | all of the above — **run before every commit** |
+| `make package-check` | build every crate from its crates.io package; releases: `docs/RELEASING.md` |
 | `make proxy-check` | type-check the Pingora data plane (Linux; `--features pingora`) |
 
 ## Structure
@@ -84,7 +85,7 @@ crates/turaes-monitor/  health, scrape (Prometheus), stats (cgroup/proc), rollup
 .github/workflows/     ci.yml (gate), release.yml (build + deploy), configure.yml (OAuth secrets)
 proto/control.proto     gRPC Control service (agent register/heartbeat)
 src/                    CLI (serve/migrate/doctor/app/server/agent/edge), Axum app, OAuth, routes, gRPC, embedded UI
-migrations/             SQLite schema (embedded via sqlx::migrate!)
+migrations/             SQLite schema (embedded via sqlx::migrate!; turaes-core links to it)
 static/                 zero-build UI compiled into the binary (rust-embed)
 deploy/                 systemd unit, env template, install script
 docs/                   ARCHITECTURE, ROADMAP, MILESTONES, API, DEPLOY

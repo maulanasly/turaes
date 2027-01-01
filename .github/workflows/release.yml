@@ -29,6 +29,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install build deps (OpenSSL + cmake/zlib-ng)
         run: sudo apt-get update && sudo apt-get install -y clang perl pkg-config libssl-dev cmake
+      - name: The tag must match the version
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "turaes") | .version')"
+          [ "$TAG" = "v$version" ] || { echo "tag $TAG, but Cargo.toml has $version"; exit 1; }
       # sqlx::migrate! reads migrations/ at compile time but is not tracked as a
       # source dependency, so a restored build cache can embed stale migrations.
       # Force turaes-core to recompile so the embedded migrations are current.
@@ -60,10 +67,18 @@ jobs:
         with:
           name: turaes-linux-x86_64
           path: dist
+      # The name the Ansible role and the docs expect.
+      - name: Name the binary and add its checksum
+        run: |
+          cd dist
+          mv turaes turaes-linux-x86_64
+          sha256sum turaes-linux-x86_64 > turaes-linux-x86_64.sha256
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
-          files: dist/turaes
+          files: |
+            dist/turaes-linux-x86_64
+            dist/turaes-linux-x86_64.sha256
 
   deploy:
     name: deploy (VPS)

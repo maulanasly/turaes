@@ -337,7 +337,7 @@ function NewAppForm({ servers, onCreated, initial, isOperator, draftKey, stores,
             <${FieldError} errors=${fieldErrors} name="server_id" />
           </label>
           ${draft.kind !== "worker" ? html`
-            <label>Domain (optional) <input name="domain" placeholder="app.rayakala.ink" value=${draft.domain}
+            <label>Domain (optional) <input name="domain" placeholder="app.example.com" value=${draft.domain}
               aria-invalid=${fieldErrors.domain ? "true" : null}
               aria-describedby=${fieldErrors.domain ? "field-error-domain" : null}
               onInput=${(e) => set({ domain: e.target.value })} />

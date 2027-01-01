@@ -1,4 +1,4 @@
-.PHONY: help run dev test test-all lint fmt fmt-check build verify clean migrate proxy-check
+.PHONY: help run dev test test-all lint fmt fmt-check build verify clean migrate proxy-check package-check
 .PHONY: ansible-deps ansible-lint ansible-syntax ansible-check ansible-verify ansible-provision
 .PHONY: ansible-agent ansible-join ansible-vpn-worker ansible-edge ansible-first-app ansible-vault-edit ansible-vault-view
 
@@ -50,6 +50,9 @@ proxy-check: ## Type-check with the optional Pingora proxy enabled (Linux)
 
 proxy-build: ## Release build with the Pingora proxy enabled (Linux)
 	$(CARGO) build --release --features proxy
+
+package-check: ## Build every crate from its crates.io package (publishes nothing)
+	$(CARGO) package --workspace --locked
 
 verify: lint fmt-check test-all js-check test-js certs-check ## The gate: lint + fmt + tests + frontend + certs
 

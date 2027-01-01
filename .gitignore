@@ -6,6 +6,7 @@
 *.db-wal
 .env
 /data/
+/.turaes-dev/
 /dist/
 .DS_Store
 # Ansible secrets and scratch files (deploy/ansible)

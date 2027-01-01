@@ -49,7 +49,7 @@ The session is an HttpOnly, SameSite=Lax JWT cookie.
 | `GET` | `/health` | no | Liveness + capabilities |
 
 ```json
-{ "status": "ok", "version": "0.1.0", "runtime": "systemd", "proxy": false }
+{ "status": "ok", "version": "0.2.0", "runtime": "systemd", "proxy": false }
 ```
 
 ## Identity
@@ -204,7 +204,7 @@ curl -X POST localhost:8787/api/v1/orgs/default/apps \
     "name": "beruang",
     "binary_path": "/srv/beruang/target/release/beruang-gateway",
     "port": 8000,
-    "domain": "kalkulator.rayakala.ink",
+    "domain": "kalkulator.example.com",
     "health_path": "/health",
     "metrics_path": "/metrics",
     "runtime": "systemd",
@@ -312,7 +312,7 @@ Response (`201`):
     "port": 8000,
     "health_path": "/health",
     "metrics_path": "/metrics",
-    "domain": "kalkulator.rayakala.ink",
+    "domain": "kalkulator.example.com",
     "runtime": "systemd",
     "auto_restart": true,
     "status": "stopped",
@@ -415,7 +415,7 @@ semver and immutable per app (`409` on reuse); yanked releases resolve to
 moves as `release.promote` / `release.yank`. Example CI push:
 
 ```bash
-curl -X POST 'https://turaes.rayakala.ink/api/v1/orgs/default/registry/artifacts?app=kalkulator&repo=maulanasly/kalkulator&version=1.0.0' \
+curl -X POST 'https://turaes.example.com/api/v1/orgs/default/registry/artifacts?app=kalkulator&repo=maulanasly/kalkulator&version=1.0.0' \
   -H "Authorization: Bearer $TURAES_TOKEN" \
   --data-binary @target/release/kalkulator
 ```

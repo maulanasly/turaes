@@ -4766,7 +4766,7 @@ dependencies = [
 
 [[package]]
 name = "turaes"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "age",
  "axum",
@@ -4815,7 +4815,7 @@ dependencies = [
 
 [[package]]
 name = "turaes-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "axum",
@@ -4839,7 +4839,7 @@ dependencies = [
 
 [[package]]
 name = "turaes-monitor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "reqwest",
@@ -4847,12 +4847,11 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
- "turaes-core",
 ]
 
 [[package]]
 name = "turaes-proxy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4867,7 +4866,7 @@ dependencies = [
 
 [[package]]
 name = "turaes-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "serde",

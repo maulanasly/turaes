@@ -10,7 +10,7 @@ use serde::Deserialize;
 use crate::error::{Error, Result};
 
 /// Embedded fallback so turaes boots without a config file on disk.
-const EMBEDDED_DEFAULT: &str = include_str!("../../../config/default.toml");
+const EMBEDDED_DEFAULT: &str = include_str!("../config/default.toml");
 
 /// The shipped placeholder secret. Release builds refuse to boot with it even
 /// though it satisfies the length check.
