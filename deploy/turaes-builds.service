@@ -1,0 +1,26 @@
+[Unit]
+Description=turaes build store (CI uploads, the control plane fetches)
+Documentation=https://github.com/maulanasly/turaes
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=turaes-builds
+StateDirectoryMode=0700
+EnvironmentFile=/etc/turaes/builds.env
+ExecStart=/usr/local/bin/turaes builds
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=200M
+
+[Install]
+WantedBy=multi-user.target

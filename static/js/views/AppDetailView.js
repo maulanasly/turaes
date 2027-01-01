@@ -3,8 +3,9 @@ import { useEffect, useState, useCallback, useMemo, useRef } from "preact/hooks"
 import { oapi } from "../lib/api.js";
 import { toast } from "../lib/toast.js";
 import { confirmAction } from "../lib/confirm.js";
-import { deployConsequences, restartConsequences, stopConsequences, startConsequences, rollbackConsequences, lifecycleSummary, resourceLimitErrors, validateCommandLines, parseCommandArgv, textPatch, argvPatch, hasPendingDeployment, placementChanged } from "../lib/appForm.js";
+import { buildsSummary, deployConsequences, restartConsequences, stopConsequences, startConsequences, rollbackConsequences, lifecycleSummary, resourceLimitErrors, validateCommandLines, parseCommandArgv, textPatch, argvPatch, hasPendingDeployment, placementChanged } from "../lib/appForm.js";
 import { fmtBytes, parseTs, fmtTime, fmtRangeLabel, timeAgo, shortHash, serverName, serverOptions, runtimeLabel } from "../lib/format.js";
+import { BuildsSettings } from "../components/Builds.js";
 import { APP_TABS, navigate, replaceRoute } from "../lib/router.js";
 import { canSeeTab, roleAtLeast } from "../lib/access.js";
 import { activityTone, hostOffline, lifecycleActions } from "../lib/status.js";
@@ -170,6 +171,7 @@ function Deployments({ deployments, onRollbackTo, rollbackNote }) {
           <tr>
             <td data-label="Status"><${StatusBadge} status=${d.status} /></td>
             <td data-label="Version">
+              ${d.resolved_version && html`<div>${d.resolved_version}</div>`}
               <span class="mono">${shortHash(d.artifact_hash)}</span>
               ${d.artifact_hash && html`<button class="btn small ghost" onClick=${async () => {
                 try {
@@ -336,7 +338,7 @@ function Domains({ appId }) {
     </div>`;
 }
 
-function EditForm({ app, servers, onSaved, isOperator, live, onDeploy, deploying }) {
+function EditForm({ app, builds, servers, onSaved, isOperator, live, onDeploy, deploying }) {
   const [needsDeploy, setNeedsDeploy] = useState(false);
   const [busy, setBusy] = useState(false);
   const [fieldErrors, setFieldErrors] = useState({});
@@ -389,6 +391,10 @@ function EditForm({ app, servers, onSaved, isOperator, live, onDeploy, deploying
     } else if (app.command) {
       // Back to the stored binary: clearing argv re-points at it.
       payload.command = null;
+    }
+    if (fd.get("args") !== null) {
+      const patch = textPatch(app.args, String(fd.get("args")).trim());
+      if (patch.present) payload.args = patch.value ?? "";
     }
     if (fd.get("workdir") !== null && fd.get("workdir") !== undefined) {
       const patch = textPatch(app.workdir, String(fd.get("workdir")).trim());
@@ -500,7 +506,7 @@ function EditForm({ app, servers, onSaved, isOperator, live, onDeploy, deploying
         </label>
       </div>
       <div class="section-band"><h2>Advanced launch</h2><span class="muted small">argv, working directory, source</span></div>
-      ${app.kind !== "static" ? html`
+      ${app.kind !== "static" && !builds ? html`
         <div class="seg" role="radiogroup" aria-label="Launch mode">
           ${[["binary", "Stored binary"], ["command", "Explicit command"]].map(([m, label]) => html`
             <button type="button" role="radio" aria-checked=${launchMode === m}
@@ -516,7 +522,16 @@ function EditForm({ app, servers, onSaved, isOperator, live, onDeploy, deploying
           <span class="muted small">The first line is the executable (no shell). ${app.command ? "To go back to the stored binary, choose Stored binary above." : "Setting a command supersedes the stored binary and flat arguments."}</span>
           <${FieldError} errors=${fieldErrors} name="command" />
         </label>` : html`
-        <p class="muted small">Runs <span class="mono">${app.command ? "the configured argv" : app.binary_path}</span>. No shell is involved.</p>`}
+        <p class="muted small">Runs ${builds
+          ? "the newest build from GitHub"
+          : html`<span class="mono">${app.command ? "the configured argv" : app.binary_path}</span>`}. No shell is involved.</p>
+        ${app.kind !== "static" && !app.command ? html`
+          <label>Arguments <input name="args" defaultValue=${app.args ?? ""} placeholder="none"
+            aria-invalid=${fieldErrors.args ? "true" : null}
+            aria-describedby=${fieldErrors.args ? "field-error-args" : null} />
+            <span class="muted small">Passed as separate words, literally, so no pipes, globs or quoting.</span>
+            <${FieldError} errors=${fieldErrors} name="args" />
+          </label>` : null}`}
       <label>Working directory <input name="workdir" defaultValue=${app.workdir ?? ""} placeholder="app state directory" />
         <span class="muted small">Where the process runs. Empty the field to revert to the default.</span>
       </label>
@@ -533,7 +548,7 @@ function EditForm({ app, servers, onSaved, isOperator, live, onDeploy, deploying
     </form>`;
 }
 
-function Settings({ app, servers, role, onSaved, isOperator, live, onDeploy, deploying }) {
+function Settings({ app, builds, servers, role, onSaved, isOperator, live, onDeploy, deploying }) {
   const canEdit = roleAtLeast(role, "admin");
   const del = async () => {
     if (!(await confirmAction({
@@ -551,12 +566,14 @@ function Settings({ app, servers, role, onSaved, isOperator, live, onDeploy, dep
     }
   };
   return html`
-    ${canEdit ? html`<${EditForm} app=${app} servers=${servers} onSaved=${onSaved} isOperator=${isOperator}
+    ${canEdit ? html`<${EditForm} app=${app} builds=${builds} servers=${servers} onSaved=${onSaved} isOperator=${isOperator}
       live=${live} onDeploy=${onDeploy} deploying=${deploying} />` : html`<p class="muted">Changing these settings needs the admin role.</p>`}
+    ${canEdit && isOperator && app.kind === "service" && !app.command
+      ? html`<${BuildsSettings} app=${app} builds=${builds} onSaved=${onSaved} />` : null}
     <div class="table-wrap"><table>
       <tbody>
         <tr><th>Name</th><td class="mono">${app.name}</td></tr>
-        <tr><th>Binary</th><td class="mono break">${app.binary_path}</td></tr>
+        ${!builds && html`<tr><th>Binary</th><td class="mono break">${app.binary_path}</td></tr>`}
       </tbody>
     </table></div>
     ${app.kind !== "worker" ? html`<${Domains} appId=${app.id} />` : null}
@@ -601,11 +618,13 @@ export function AppDetailView({ id, tab, range: routeRange, role, servers, isOpe
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const [builds, setBuilds] = useState(null);
   const loadApp = useCallback(async () => {
     try {
       const r = await oapi(`/apps/${encodeURIComponent(id)}`);
       if (id !== routeIdRef.current) return;
       setApp(r.application);
+      setBuilds(r.builds || null);
       setError(null);
     } catch (e) {
       if (id !== routeIdRef.current) return;
@@ -735,8 +754,10 @@ export function AppDetailView({ id, tab, range: routeRange, role, servers, isOpe
 
   const deploy = () => run("deploy", {
     title: `Deploy ${app.name}?`,
-    body: "Applies the current app version using its workload-specific deployment process.",
-    consequences: deployConsequences(app),
+    body: builds
+      ? "Deploys the build in use again, with the current variables and limits."
+      : "Applies the current app version using its workload-specific deployment process.",
+    consequences: deployConsequences(app, builds),
     confirmLabel: "Deploy",
   }, "deploy", null, (result) => {
     if (result.state === "unknown") {
@@ -745,26 +766,33 @@ export function AppDetailView({ id, tab, range: routeRange, role, servers, isOpe
     } else toast.success(`Deployed ${app.name}`);
   });
 
+  // A worker acts on its next check-in, so claim only that it was asked.
+  const settled = (done, asked) => (result) => {
+    if (result.state === "unknown" && app.server_id !== "local") {
+      toast.info(`${asked} queued for ${serverName(servers, app.server_id)}. The status updates when it is done.`);
+    } else toast.success(done);
+  };
+
   const rollback = () => run("rollback", {
     title: `Roll back ${app.name}?`,
     body: "Reverts this app to a previous deployed version.",
     consequences: rollbackConsequences(app),
     confirmLabel: "Roll back",
-  }, "rollback", null, () => toast.success("Rolled back"));
+  }, "rollback", null, settled("Rolled back", "Rollback"));
 
   const rollbackTo = (hash) => run("rollback", {
     title: `Roll back ${app.name}?`,
     body: `Reverts this app to build ${shortHash(hash)}.`,
     consequences: rollbackConsequences(app, shortHash(hash)),
     confirmLabel: "Roll back",
-  }, "rollback", { artifact_hash: hash }, () => toast.success("Rolled back"));
+  }, "rollback", { artifact_hash: hash }, settled("Rolled back", "Rollback"));
 
   const start = () => run("start", {
     title: `Start ${app.name}?`,
     body: "Brings the app back online.",
     consequences: startConsequences(app),
     confirmLabel: "Start",
-  }, "start", null, () => toast.success(`Started ${app.name}`));
+  }, "start", null, settled(`Started ${app.name}`, "Start"));
 
   const stop = () => run("stop", {
     title: `Stop ${app.name}?`,
@@ -772,14 +800,14 @@ export function AppDetailView({ id, tab, range: routeRange, role, servers, isOpe
     consequences: stopConsequences(app),
     confirmLabel: "Stop",
     danger: true,
-  }, "stop", null, () => toast.success(`Stopped ${app.name}`));
+  }, "stop", null, settled(`Stopped ${app.name}`, "Stop"));
 
   const restart = () => run("restart", {
     title: `Restart ${app.name}?`,
     body: "The active process restarts; expect a brief interruption.",
     consequences: restartConsequences(app),
     confirmLabel: "Restart",
-  }, "restart", null, () => toast.success(`Restarted ${app.name}`));
+  }, "restart", null, settled(`Restarted ${app.name}`, "Restart"));
 
   const toggleMaintenance = () => {
     const on = !app.maintenance;
@@ -842,10 +870,11 @@ export function AppDetailView({ id, tab, range: routeRange, role, servers, isOpe
                 <div class="stat"><span>Port</span><span class="mono">:${app.port}</span></div>`}
             <div class="stat"><span>Managed by</span><span>${runtimeLabel(app.runtime)}</span></div>
             <div class="stat"><span>Last deploy</span><span>${latest
-              ? html`<span class="mono" title=${latest.artifact_hash || ""}>${shortHash(latest.artifact_hash)} · ${timeAgo(Date.now() - parseTs(latest.started_at))}</span>`
+              ? html`<span class="mono" title=${latest.artifact_hash || ""}>${latest.resolved_version || shortHash(latest.artifact_hash)} · ${timeAgo(Date.now() - parseTs(latest.started_at))}</span>`
               : html`<span class="muted">${neverDeployed ? "never" : "…"}</span>`}</span></div>
           </div>
           ${offline && html`<p class="muted small">${serverName(servers, app.server_id)} is offline. Last reported status: ${statusLabel(app.status)}.</p>`}
+          ${builds && html`<p class="muted small">${buildsSummary(builds)}</p>`}
           ${app.kind !== "worker" && !neverDeployed && (["stopped", "failed", "unhealthy"].includes(app.status) || app.maintenance)
             && html`<p class="muted small">Visitors see the maintenance page while this app isn't running.</p>`}
         </div>
@@ -870,10 +899,12 @@ export function AppDetailView({ id, tab, range: routeRange, role, servers, isOpe
       <div class="tab-body">
         ${!canSeeTab(role, tab) && html`<p class="muted">${TAB_LABEL[tab]} needs the developer role in this organization.</p>`}
         ${tab === "overview" && neverDeployed && html`<div class="next-step">
-          <span><strong>Not deployed yet.</strong> ${canOperate
+          <span><strong>${builds ? "Waiting for a build." : "Not deployed yet."}</strong> ${builds
+            ? "turaes checks the build store every minute and deploys the first build it finds."
+            : canOperate
             ? "Add environment variables first if the app needs them, then deploy to start it."
             : "A developer in this organization can deploy it."}</span>
-          ${canOperate && html`<span class="controls">
+          ${canOperate && !builds && html`<span class="controls">
             <a class="btn small ghost" href=${`#/apps/${id}/environment`}>Add variables</a>
             <button class="btn small" disabled=${busy !== null} onClick=${deploy}>${busy === "deploy" ? "Deploying…" : "Deploy now"}</button></span>`}
         </div>`}
@@ -892,7 +923,7 @@ export function AppDetailView({ id, tab, range: routeRange, role, servers, isOpe
           onDeploy=${deploy} deploying=${busy === "deploy"} />`}
         ${tab === "logs" && canSeeTab(role, tab) && html`<${LogViewer} appId=${id}
           remoteServer=${app.server_id === "local" ? null : serverName(servers, app.server_id)} />`}
-        ${tab === "settings" && canSeeTab(role, tab) && html`<${Settings} app=${app} servers=${servers} role=${role} onSaved=${loadApp} isOperator=${isOperator}
+        ${tab === "settings" && canSeeTab(role, tab) && html`<${Settings} app=${app} builds=${builds} servers=${servers} role=${role} onSaved=${loadApp} isOperator=${isOperator}
           live=${!neverDeployed && app.status !== "stopped"} onDeploy=${deploy} deploying=${busy === "deploy"} />`}
       </div>
     </section>`;

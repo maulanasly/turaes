@@ -215,6 +215,20 @@ in `/var/lib/turaes/agent.token` (`TURAES_AGENT_TOKEN_FILE`).
 node by hand run `turaes server reset-agent <name>` first. An agent whose token
 is rejected exits, and systemd restarts it to register again.
 
+An agent records the apps it installed in `agent.apps.json` next to the token.
+When an app is deleted or moved to another server, the agent stops it and
+removes its unit, binary and env file at the next poll; the app's state
+directory stays. An agent that registers as a new server, for example after the
+control plane was rebuilt, leaves earlier apps running and no longer manages
+them.
+
+Deploy, rollback, stop, start and restart reach a worker the same way: the
+control plane stores what it wants and the agent acts at its next poll, so the
+dashboard shows the result a little later. A stopped app stays stopped when the
+worker reboots. Changed variables and resource limits apply at the next deploy,
+which may be of the same build. Update agents together with the control plane:
+an older agent ignores stop, start and restart.
+
 #### Transport security
 
 gRPC binds `0.0.0.0` by default so existing fleets keep working, but it then
@@ -454,6 +468,41 @@ systemctl start turaes
 Keep `TURAES_JWT_SECRET` somewhere outside the server **and** outside the
 bucket. Snapshots hold app variables encrypted with it, and they cannot be read
 without it.
+
+### Build store (deploy on every merge)
+
+For a control plane that CI cannot reach. `turaes builds` runs on any public
+host, CI uploads to it, and the control plane asks it for new builds once a
+minute.
+
+1. On the public host: put the turaes binary in `/usr/local/bin`, fill in
+   `/etc/turaes/builds.env` from `deploy/builds.env.example`, install
+   `deploy/turaes-builds.service`, and put `deploy/nginx-builds.conf` in front.
+2. In the dashboard, create the app with **Builds from GitHub**, or turn that on
+   under Settings for an existing app. The store's read token is asked for once.
+   The same on the command line: `turaes app follow <app> --url https://builds.example.com
+   --token-file <file>`. Without options it shows the last result; `--off` stops.
+3. In the app's repository, a workflow with `permissions: id-token: write`:
+
+   ```bash
+   token=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+     "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://builds.example.com" | jq -r .value)
+   curl -fsS -T ./myapp -H "Authorization: Bearer $token" \
+     -H "x-sha256: $(sha256sum myapp | cut -d' ' -f1)" https://builds.example.com/v1/myapp
+   ```
+
+CI stores no secret: GitHub signs who is asking, and only the configured
+repository, branch and workflow file are accepted. The store keeps the newest 20
+builds per app and cannot deploy anything itself.
+
+For an app that follows a store, **Deploy** (and `turaes app deploy`) repeats the
+build in use with the current variables and limits. To run another build, choose
+it on the Deployments tab.
+
+Each build gets one attempt. If a worker reports that it does not answer its
+health check, the previous build is deployed again. Database changes a build
+made are not undone. Builds do not start an app that was stopped; the newest one
+is deployed after it is started again.
 
 ### Rotate the platform secret
 

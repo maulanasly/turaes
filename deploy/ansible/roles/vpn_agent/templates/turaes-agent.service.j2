@@ -1,0 +1,14 @@
+[Unit]
+Description=turaes agent (joins over WireGuard)
+After=network-online.target wg-quick@wg-turaes.service
+Wants=network-online.target wg-quick@wg-turaes.service
+
+[Service]
+Type=simple
+EnvironmentFile={{ turaes_config_dir }}/agent.env
+ExecStart={{ turaes_bin_dir }}/turaes agent
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

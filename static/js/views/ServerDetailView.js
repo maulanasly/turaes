@@ -121,7 +121,7 @@ export function ServerDetailView({ id, onChanged }) {
   const cpu = metrics.map((m) => ({ x: parseTs(m.recorded_at), y: m.cpu_pct }));
   const mem = metrics.map((m) => ({ x: parseTs(m.recorded_at), y: m.mem_bytes }));
   const latest = metrics[metrics.length - 1];
-  const emptyHint = `No host samples in the ${fmtRangeLabel(range)}${server.is_local ? "" : ", remote nodes report capacity once their agent lands"}.`;
+  const emptyHint = `No host samples in the ${fmtRangeLabel(range)}${server.is_local ? "" : ". A worker reports while its agent is connected"}.`;
 
   return html`
     <section class="panel">

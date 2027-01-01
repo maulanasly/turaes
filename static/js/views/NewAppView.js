@@ -1,14 +1,15 @@
 import { html } from "../lib/html.js";
 import { useEffect, useState, useRef } from "preact/hooks";
 import { replaceRoute } from "../lib/router.js";
-import { getOrg, oapi } from "../lib/api.js";
+import { api, getOrg, oapi } from "../lib/api.js";
 import { toast } from "../lib/toast.js";
 import { serverName, serverOptions } from "../lib/format.js";
 import { roleAtLeast } from "../lib/access.js";
 import {
   KINDS, STEPS, emptyDraft, applyTemplate, kindInfo, stepErrors, buildPayload, reviewGroups, createConsequences,
-  mapIssuesToFields,
+  mapIssuesToFields, usesBuilds,
 } from "../lib/appForm.js";
+import { BuildsHelp } from "../components/Builds.js";
 import { Skeleton } from "../components/Skeleton.js";
 
 // Static constraints/consequences explainer reused across steps.
@@ -26,16 +27,32 @@ function FieldError({ errors, name }) {
     : null;
 }
 
+function ArgsField({ draft, set, fieldErrors }) {
+  return html`
+    <label>Arguments (optional)
+      <input name="args" placeholder="--listen :8000 --config /etc/beruang.toml" value=${draft.args}
+        aria-invalid=${fieldErrors.args ? "true" : null}
+        aria-describedby=${fieldErrors.args ? "field-error-args" : null}
+        onInput=${(e) => set({ args: e.target.value })} />
+      <span class="muted small">Passed as separate words, literally (no shell), so no pipes, globs or quoting.</span>
+      <${FieldError} errors=${fieldErrors} name="args" />
+    </label>`;
+}
+
 // Unfinished drafts, kept in memory so Back and Forward do not lose them. Never
 // written to storage: launch arguments can contain secrets.
 const drafts = new Map();
 
-function NewAppForm({ servers, onCreated, initial, isOperator, draftKey }) {
+function NewAppForm({ servers, onCreated, initial, isOperator, draftKey, stores, proxy }) {
   const saved = drafts.get(draftKey);
   const [draft, setDraft] = useState(() => {
     if (saved) return saved.draft;
     const base = emptyDraft(servers[0] ? servers[0].id : "local");
     if (initial) applyTemplate(base, initial);
+    if (stores.length > 0) {
+      base.builds_url = stores[0];
+      if (!initial || Object.keys(initial).length === 0) base.launchMode = "builds";
+    }
     return base;
   });
   const [step, setStep] = useState(() => (saved ? saved.step : 0));
@@ -189,7 +206,10 @@ function NewAppForm({ servers, onCreated, initial, isOperator, draftKey }) {
           ${KINDS.map((k) => html`
             <button type="button" role="radio" aria-checked=${draft.kind === k.id}
               class=${"kind-card" + (draft.kind === k.id ? " active" : "")}
-              onClick=${() => set({ kind: k.id })}>
+              onClick=${() => set({
+                kind: k.id,
+                ...(k.id !== "service" && draft.launchMode === "builds" ? { launchMode: "binary" } : {}),
+              })}>
               <strong>${k.label}</strong>
               <span class="muted small">${k.blurb}</span>
             </button>`)}
@@ -223,9 +243,12 @@ function NewAppForm({ servers, onCreated, initial, isOperator, draftKey }) {
               onInput=${(e) => set({ workdir: e.target.value })} />
             <span class="muted small">Where the file server runs. Defaults to the app state directory.</span>
           </label>` : html`
-          <div class="section-band"><h2>Launch</h2><span class="muted small">binary or explicit command</span></div>
+          <div class="section-band"><h2>Launch</h2><span class="muted small">where the program comes from</span></div>
           <div class="seg" role="radiogroup" aria-label="Launch mode">
-            ${[["binary", "Prebuilt binary"], ["command", "Explicit command"]].map(([m, label]) => html`
+            ${[
+              ...(isOperator && draft.kind === "service" ? [["builds", "Builds from GitHub"]] : []),
+              ["binary", "Prebuilt binary"], ["command", "Explicit command"],
+            ].map(([m, label]) => html`
               <button type="button" role="radio" aria-checked=${draft.launchMode === m}
                 class=${draft.launchMode === m ? "active" : ""}
                 onClick=${() => set({ launchMode: m })}>${label}</button>`)}
@@ -239,27 +262,48 @@ function NewAppForm({ servers, onCreated, initial, isOperator, draftKey }) {
                 onInput=${(e) => set({ command: e.target.value })}></textarea>
               <span class="muted small">The first line is the executable (no shell), so write each argument on its own line.</span>
               <${FieldError} errors=${fieldErrors} name="command" />
-            </label>` : html`
-            <label>Binary path on the server
+            </label>` : usesBuilds(draft) ? html`
+            <label>Build store
+              <input name="builds_url" list="build-stores" placeholder="https://builds.example.com" value=${draft.builds_url}
+                aria-invalid=${fieldErrors.builds_url ? "true" : null}
+                aria-describedby=${fieldErrors.builds_url ? "field-error-builds_url" : null}
+                onInput=${(e) => set({ builds_url: e.target.value })} />
+              <datalist id="build-stores">${stores.map((s) => html`<option value=${s} />`)}</datalist>
+              <span class="muted small">GitHub uploads builds there, and turaes deploys each new one.</span>
+              <${FieldError} errors=${fieldErrors} name="builds_url" />
+            </label>
+            ${!stores.includes(draft.builds_url.trim().replace(/\/+$/, "")) ? html`
+              <label>Read token of the store
+                <input name="builds_token" type="password" autocomplete="off" value=${draft.builds_token}
+                  aria-invalid=${fieldErrors.builds_token ? "true" : null}
+                  aria-describedby=${fieldErrors.builds_token ? "field-error-builds_token" : null}
+                  onInput=${(e) => set({ builds_token: e.target.value })} />
+                <span class="muted small">Needed the first time a store is used. turaes remembers it for other apps.</span>
+                <${FieldError} errors=${fieldErrors} name="builds_token" />
+              </label>` : null}
+            <${BuildsHelp} name=${draft.name.trim()} url=${draft.builds_url} />
+            <${ArgsField} draft=${draft} set=${set} fieldErrors=${fieldErrors} />` : html`
+            <label>Binary path
               <input name="binary_path" placeholder="/srv/beruang/target/release/beruang-gateway" value=${draft.binary_path}
                 aria-invalid=${fieldErrors.binary_path ? "true" : null}
                 aria-describedby=${fieldErrors.binary_path ? "field-error-binary_path" : null}
                 onInput=${(e) => set({ binary_path: e.target.value })} />
-              <span class="muted small">A prebuilt binary already on the server. turaes never builds or containers it.</span>
+              <span class="muted small">On turaes' own server. For another server, turaes copies it there on deploy.</span>
               <${FieldError} errors=${fieldErrors} name="binary_path" />
             </label>
-            <label>Arguments (optional)
-              <input name="args" placeholder="--listen :8000 --config /etc/beruang.toml" value=${draft.args}
-                aria-invalid=${fieldErrors.args ? "true" : null}
-                aria-describedby=${fieldErrors.args ? "field-error-args" : null}
-                onInput=${(e) => set({ args: e.target.value })} />
-              <span class="muted small">Passed as separate words, literally (no shell), so no pipes, globs or quoting.</span>
-              <${FieldError} errors=${fieldErrors} name="args" />
-            </label>`}
+            <${ArgsField} draft=${draft} set=${set} fieldErrors=${fieldErrors} />`}
           <label>Working directory (optional)
             <input name="workdir" placeholder="/srv/beruang" value=${draft.workdir}
               onInput=${(e) => set({ workdir: e.target.value })} />
             <span class="muted small">Where the process runs. Defaults to the app state directory.</span>
+          </label>
+          <label>Variables (optional)
+            <textarea name="env" rows="3" class="mono" spellcheck=${false} placeholder=${"RUST_LOG=info\nAPI_KEY=…"} value=${draft.env}
+              aria-invalid=${fieldErrors.env ? "true" : null}
+              aria-describedby=${fieldErrors.env ? "field-error-env" : null}
+              onInput=${(e) => set({ env: e.target.value })}></textarea>
+            <span class="muted small">One NAME=value per line. Stored encrypted and never shown again. PORT is set by turaes.</span>
+            <${FieldError} errors=${fieldErrors} name="env" />
           </label>`}
         ${draft.kind !== "worker" ? html`
           <div class="row">
@@ -267,7 +311,7 @@ function NewAppForm({ servers, onCreated, initial, isOperator, draftKey }) {
               aria-invalid=${fieldErrors.port ? "true" : null}
               aria-describedby=${fieldErrors.port ? "field-error-port" : null}
               onInput=${(e) => set({ port: e.target.value })} />
-              <span class="muted small">Must be free on the chosen server; turaes checks before deploying.</span>
+              <span class="muted small">Must be free on the chosen server, and no two apps in turaes can share one.</span>
               <${FieldError} errors=${fieldErrors} name="port" />
             </label>
             <label>Health path <input name="health_path" placeholder="/health" value=${draft.health_path}
@@ -294,7 +338,9 @@ function NewAppForm({ servers, onCreated, initial, isOperator, draftKey }) {
               aria-invalid=${fieldErrors.domain ? "true" : null}
               aria-describedby=${fieldErrors.domain ? "field-error-domain" : null}
               onInput=${(e) => set({ domain: e.target.value })} />
-              <span class="muted small">Routes public traffic here. Leave blank to run with no public route.</span>
+              <span class="muted small">${proxy
+                ? "Routes public traffic here. Leave blank to run with no public route."
+                : "For your records only: this turaes does not route domains. Set up a web server that points to the app's port."}</span>
               <${FieldError} errors=${fieldErrors} name="domain" />
             </label>` : null}
         </div>
@@ -342,7 +388,7 @@ function NewAppForm({ servers, onCreated, initial, isOperator, draftKey }) {
               </tbody></table>
             </div>`)}
         </div>
-        <${Callout} title="What happens when you create" notes=${createConsequences(draft.kind, draft.domain)} />
+        <${Callout} title="What happens when you create" notes=${createConsequences(draft.kind, draft.domain, { builds: usesBuilds(draft), proxy })} />
         ${preflightChecking
           ? html`<p class="muted small" role="status">Checking the draft against the server…</p>`
           : preflightWarnings.length > 0
@@ -367,6 +413,18 @@ function NewAppForm({ servers, onCreated, initial, isOperator, draftKey }) {
 export function NewAppView({ servers, isOperator, role, template }) {
   const [defaults, setDefaults] = useState(template ? null : {});
   const [error, setError] = useState(null);
+  // Both only adjust the form, so a failed request falls back to the defaults.
+  const [stores, setStores] = useState(isOperator ? null : []);
+  const [proxy, setProxy] = useState(null);
+
+  useEffect(() => {
+    let live = true;
+    if (isOperator) {
+      oapi("/build-stores").then((r) => live && setStores(r.stores || [])).catch(() => live && setStores([]));
+    }
+    api("/health").then((r) => live && setProxy(r.proxy !== false)).catch(() => live && setProxy(true));
+    return () => { live = false; };
+  }, [isOperator]);
 
   useEffect(() => {
     if (!template) return undefined;
@@ -391,9 +449,9 @@ export function NewAppView({ servers, isOperator, role, template }) {
         : error
         ? html`<p class="muted">Could not load the template: ${error}</p>
           <div><a class="btn ghost" href="#/apps/new">Start blank</a></div>`
-        : defaults === null
+        : defaults === null || stores === null || proxy === null
         ? html`<${Skeleton} lines=${4} height=${28} />`
-        : html`<${NewAppForm} servers=${servers} initial=${defaults} isOperator=${isOperator}
+        : html`<${NewAppForm} servers=${servers} initial=${defaults} isOperator=${isOperator} stores=${stores} proxy=${proxy}
             draftKey=${`${getOrg()}/${template || ""}`}
             onCreated=${(app) => replaceRoute(`#/apps/${app.id}/overview`)} />`}
     </section>`;

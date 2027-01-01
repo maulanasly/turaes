@@ -518,6 +518,11 @@ async fn agent_poll_and_report() {
         .unwrap()
         .to_string();
 
+    sqlx::query("UPDATE applications SET mem_limit_mb = 600 WHERE id = ?")
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
     let poll = crate::grpc::poll(
         &state,
         PollRequest {
@@ -529,6 +534,9 @@ async fn agent_poll_and_report() {
     assert_eq!(poll.apps.len(), 1);
     assert_eq!(poll.apps[0].name, "papp");
     assert_eq!(poll.apps[0].artifact_hash, hash);
+    assert!(!poll.apps[0].deployment_id.is_empty());
+    assert_eq!(poll.apps[0].mem_limit_mb, 600);
+    let agent_token = reg.agent_token.clone();
 
     let report = crate::grpc::report(
         &state,
@@ -536,8 +544,9 @@ async fn agent_poll_and_report() {
             agent_token: reg.agent_token,
             app_name: "papp".into(),
             status: "running".into(),
-            artifact_hash: hash,
+            artifact_hash: hash.clone(),
             message: String::new(),
+            ..Default::default()
         },
     )
     .await
@@ -550,6 +559,37 @@ async fn agent_poll_and_report() {
         .await
         .unwrap();
     assert_eq!(status, "running");
+
+    // A rollback queues the earlier build for the agent.
+    let newer = state
+        .artifacts
+        .put_file(std::path::Path::new("/usr/bin/false"))
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO deployments (id, application_id, status, artifact_hash) \
+         VALUES ('newer', ?, 'running', ?)",
+    )
+    .bind(&id)
+    .bind(&newer)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let resp = app::build_router(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/orgs/default/apps/{id}/rollback"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let poll = crate::grpc::poll(&state, PollRequest { agent_token })
+        .await
+        .unwrap();
+    assert_eq!(poll.apps[0].artifact_hash, hash);
 }
 
 #[tokio::test]
@@ -594,6 +634,11 @@ async fn agent_push_metrics_rolls_up() {
         &state,
         MetricsRequest {
             agent_token: reg.agent_token,
+            host: Some(crate::grpc::pb::HostMetrics {
+                cpu_pct: 25.0,
+                mem_bytes: 2048,
+                mem_total_bytes: 4096,
+            }),
             apps: vec![AppMetrics {
                 app_name: "mapp".into(),
                 cpu_pct: 12.5,
@@ -626,6 +671,28 @@ async fn agent_push_metrics_rolls_up() {
     .unwrap();
     assert_eq!(visits, 3);
     assert_eq!(uniques, 2);
+
+    let servers = body_json(
+        app::build_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/servers")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let worker = servers["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["is_local"] == false)
+        .unwrap()
+        .clone();
+    assert_eq!(worker["capacity"]["cpu_pct"], 25.0);
+    assert_eq!(worker["capacity"]["mem_total_bytes"], 4096);
 }
 
 #[tokio::test]
@@ -5535,6 +5602,7 @@ async fn agent_report_republishes_parked_routes() {
             status: "stopped".into(),
             message: "halted".into(),
             artifact_hash: String::new(),
+            ..Default::default()
         },
     )
     .await
@@ -5553,6 +5621,7 @@ async fn agent_report_republishes_parked_routes() {
             status: "running".into(),
             message: "back".into(),
             artifact_hash: String::new(),
+            ..Default::default()
         },
     )
     .await
@@ -8061,6 +8130,201 @@ async fn agent_exits_when_its_binding_is_reset() {
     assert_eq!(again.as_deref(), Some(id.as_str()));
 }
 
+/// A worker follows stop, start, restart and a redeploy of the same build. It
+/// removes an app the control plane no longer lists, and deleting that app must
+/// not touch something of the same name on the control plane's host.
+#[tokio::test]
+async fn agent_follows_the_whole_life_of_an_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let incoming = futures::stream::unfold(listener, |l| async move {
+        let conn = l.accept().await.map(|(tcp, _)| tcp);
+        Some((conn, l))
+    });
+    let service = crate::grpc::pb::control_server::ControlServer::new(
+        crate::grpc::ControlService::new(state.clone()),
+    );
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(service)
+            .serve_with_incoming(incoming),
+    );
+
+    // The worker shares the artifact store, so it has nothing to download.
+    let node = dir.path().join("node");
+    let mut cfg = (*state.cfg).clone();
+    cfg.runtime.bin_dir = node.join("bin").to_string_lossy().into();
+    cfg.runtime.state_dir = node.join("state").to_string_lossy().into();
+    cfg.runtime.env_dir = node.join("env").to_string_lossy().into();
+    let script = write_health_server(dir.path());
+    let hash = state
+        .artifacts
+        .put_file(std::path::Path::new(&script))
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO servers (id, name, address) VALUES ('w1', 'w1', '10.0.0.9')")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO applications (id, name, binary_path, port, args, runtime, server_id) \
+         VALUES ('ra', 'remoteapp', '/srv/remoteapp', 9620, '60', 'proc', 'w1')",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO app_servers (id, application_id, server_id, port) \
+         VALUES ('ras', 'ra', 'w1', 9620)",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO deployments (id, application_id, status, artifact_hash) \
+         VALUES ('rad', 'ra', 'queued', ?)",
+    )
+    .bind(&hash)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    let agent = tokio::spawn(crate::agent::run(
+        Arc::new(cfg),
+        crate::agent::AgentArgs {
+            control: format!("http://{addr}"),
+            http: "http://127.0.0.1:9".into(),
+            token: state.cfg.agent.join_token.clone(),
+            name: "w1".into(),
+            address: "10.0.0.9".into(),
+            interval: 5,
+            token_file: node.join("agent.token").to_string_lossy().into(),
+            control_ca: None,
+        },
+    ));
+    let wait = |path: std::path::PathBuf, present: bool| async move {
+        for _ in 0..300 {
+            if path.exists() == present {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("{} present != {present}", path.display());
+    };
+    let pid_file = node.join("state/remoteapp/remoteapp.pid");
+    wait(pid_file.clone(), true).await;
+
+    let settles = |sql: &'static str, want: &'static str| {
+        let pool = state.pool.clone();
+        async move {
+            let mut got = String::new();
+            for _ in 0..300 {
+                got = sqlx::query_scalar(sql).fetch_one(&pool).await.unwrap();
+                if got == want {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            panic!("{sql}: {got}, not {want}");
+        }
+    };
+    const APP: &str = "SELECT status FROM applications WHERE id = 'ra'";
+    const LATEST: &str = "SELECT id || ' ' || status FROM deployments \
+                          WHERE application_id = 'ra' ORDER BY rowid DESC LIMIT 1";
+    let post = |action: &'static str| {
+        let router = app::build_router(state.clone());
+        async move {
+            let resp = router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/orgs/default/apps/ra/{action}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{action}");
+            assert_eq!(body_json(resp).await["state"], "unknown", "{action}");
+        }
+    };
+    let pid = || std::fs::read_to_string(&pid_file).unwrap_or_default();
+    settles(LATEST, "rad running").await;
+
+    post("stop").await;
+    settles(APP, "stopped").await;
+    assert!(!pid_file.exists());
+    // Stopping is not a deploy, so it leaves the deployment history alone.
+    settles(LATEST, "rad running").await;
+
+    post("start").await;
+    settles(APP, "running").await;
+    let before = pid();
+    assert!(!before.is_empty());
+
+    post("restart").await;
+    for _ in 0..300 {
+        if !pid().is_empty() && pid() != before {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_ne!(pid(), before, "restarted");
+
+    sqlx::query(
+        "INSERT INTO deployments (id, application_id, status, artifact_hash) \
+         VALUES ('again', 'ra', 'queued', ?)",
+    )
+    .bind(&hash)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    settles(LATEST, "again running").await;
+    // By now the agent has polled more than twice.
+    settles(
+        "SELECT CASE WHEN count(*) > 0 AND min(mem_total_bytes) > 0 THEN 'sampled' ELSE 'none' END \
+         FROM server_metrics WHERE server_id = 'w1'",
+        "sampled",
+    )
+    .await;
+
+    let own = std::path::Path::new(&state.cfg.runtime.state_dir).join("remoteapp");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("remoteapp.log"), "unrelated").unwrap();
+    let resp = app::build_router(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/v1/orgs/default/apps/ra")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(own.join("remoteapp.log").exists());
+
+    wait(node.join("env/remoteapp.env"), false).await;
+    assert!(!pid_file.exists());
+    assert!(!node.join("bin/remoteapp").exists());
+    agent.abort();
+    server.abort();
+}
+
+/// A rebuilt control plane lists no apps; that must not wipe the worker.
+#[tokio::test]
+async fn agent_forgets_apps_of_an_earlier_registration() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.apps.json");
+    std::fs::write(&path, r#"{"server_id":"old","apps":{"keep":"systemd"}}"#).unwrap();
+    let same = crate::agent::Installed::load(&path, "old").await;
+    assert!(format!("{same:?}").contains("keep"));
+    let fresh = crate::agent::Installed::load(&path, "new").await;
+    assert!(!format!("{fresh:?}").contains("keep"), "{fresh:?}");
+}
+
 /// Two orgs pushed identical bytes: the store keeps one blob, so either org
 /// dropping its metadata must not take the file from the other.
 #[tokio::test]
@@ -8496,5 +8760,548 @@ async fn r2_keeps_the_newest_backups_and_restores_them() {
         assert!(crate::remote::fetch_backup(&state.cfg, &r2, bad)
             .await
             .is_err());
+    }
+}
+
+/// A signing key as GitHub's OIDC issuer would hold it, plus its public half.
+/// Made with the openssl CLI so no private key is committed; `None` without it.
+fn oidc_key(dir: &std::path::Path) -> Option<(jsonwebtoken::EncodingKey, serde_json::Value)> {
+    use base64::Engine;
+    let openssl = |args: &[&str]| {
+        let out = std::process::Command::new("openssl")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .ok()?;
+        out.status.success().then_some(out.stdout)
+    };
+    openssl(&["genrsa", "-traditional", "-out", "oidc.pem", "2048"])?;
+    let modulus =
+        String::from_utf8(openssl(&["rsa", "-in", "oidc.pem", "-noout", "-modulus"])?).ok()?;
+    let hex = modulus.trim().strip_prefix("Modulus=")?.to_string();
+    let n: Vec<u8> = (0..hex.len() / 2)
+        .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+        .collect();
+    let n = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(n);
+    let pem = std::fs::read(dir.join("oidc.pem")).ok()?;
+    let key = jsonwebtoken::EncodingKey::from_rsa_pem(&pem).ok()?;
+    let jwks = json!({"keys": [
+        {"kty": "RSA", "alg": "RS256", "use": "sig", "kid": "k1", "n": n, "e": "AQAB"}
+    ]});
+    Some((key, jwks))
+}
+
+/// A running build store that takes `shop` builds from `me/shop`, its URL and
+/// a function that makes upload tokens.
+async fn build_store(
+    dir: &std::path::Path,
+) -> Option<(String, impl Fn(i64, serde_json::Value) -> String)> {
+    let (key, jwks) = oidc_key(dir)?;
+    let serve = |router: axum::Router, listener: tokio::net::TcpListener| {
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    };
+    let issuer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer_url = format!("http://{}", issuer.local_addr().unwrap());
+    let keys = axum::routing::get(move || async move { axum::Json(jwks) });
+    serve(axum::Router::new().route("/.well-known/jwks", keys), issuer);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let cfg = crate::builds::BuildsConfig {
+        dir: dir.join("builds"),
+        url: url.clone(),
+        read_token_sha256: turaes_core::crypto::token_hash("reader"),
+        sources: crate::builds::parse_sources("shop=me/shop@main:dev.yml").unwrap(),
+        issuer: issuer_url.clone(),
+    };
+    serve(crate::builds::router(cfg).unwrap(), listener);
+    let audience = url.clone();
+    let sign = move |number: i64, changes: serde_json::Value| {
+        let mut claims = json!({
+            "iss": issuer_url, "aud": audience,
+            "exp": chrono::Utc::now().timestamp() + 300,
+            "repository": "me/shop", "ref": "refs/heads/main",
+            "workflow_ref": "me/shop/.github/workflows/dev.yml@refs/heads/main",
+            "event_name": "push", "run_number": number.to_string(),
+            "sha": "0123456789abcdef0123456789abcdef01234567",
+        });
+        for (k, v) in changes.as_object().unwrap() {
+            claims[k] = v.clone();
+        }
+        let mut head = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+        head.kid = Some("k1".into());
+        jsonwebtoken::encode(&head, &claims, &key).unwrap()
+    };
+    Some((url, sign))
+}
+
+async fn put_build(url: &str, token: &str, body: &[u8], sha256: &str) -> u16 {
+    reqwest::Client::new()
+        .put(format!("{url}/v1/shop"))
+        .bearer_auth(token)
+        .header("x-sha256", sha256)
+        .body(body.to_vec())
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+/// Only the configured repository, branch and workflow may upload, and only
+/// the read token may read.
+#[tokio::test]
+async fn build_store_checks_who_uploads_and_who_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((url, sign)) = build_store(dir.path()).await else {
+        eprintln!("skipping: openssl not available");
+        return;
+    };
+    let body = b"build one";
+    let sum = sha256_hex(body);
+    for (changes, want) in [
+        (json!({"ref": "refs/heads/feature"}), 403),
+        (json!({"repository": "someone/shop"}), 403),
+        (
+            json!({"workflow_ref": "me/shop/.github/workflows/other.yml@refs/heads/main"}),
+            403,
+        ),
+        (json!({"event_name": "pull_request"}), 403),
+        (json!({"aud": "https://elsewhere.example"}), 401),
+        (json!({"iss": "https://elsewhere.example"}), 401),
+        (json!({"exp": chrono::Utc::now().timestamp() - 3600}), 401),
+    ] {
+        let got = put_build(&url, &sign(1, changes.clone()), body, &sum).await;
+        assert_eq!(got, want, "{changes}");
+    }
+    // Signed with something else entirely.
+    let mut head = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
+    head.kid = Some("k1".into());
+    let forged = jsonwebtoken::encode(
+        &head,
+        &json!({"repository": "me/shop"}),
+        &jsonwebtoken::EncodingKey::from_secret(b"x").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(put_build(&url, &forged, body, &sum).await, 401);
+    assert_eq!(
+        put_build(&url, &sign(1, json!({})), body, &sha256_hex(b"no")).await,
+        422
+    );
+
+    let get = |path: String, token: &'static str| {
+        let url = format!("{url}{path}");
+        async move {
+            reqwest::Client::new()
+                .get(url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(get("/v1/shop/latest".into(), "reader").await.status(), 404);
+    assert_eq!(put_build(&url, &sign(7, json!({})), body, &sum).await, 201);
+    // A slower, older run finishing later does not become the newest build.
+    assert_eq!(
+        put_build(&url, &sign(6, json!({})), b"old", &sha256_hex(b"old")).await,
+        201
+    );
+    assert_eq!(get("/v1/shop/latest".into(), "guess").await.status(), 401);
+    let newest: serde_json::Value = get("/v1/shop/latest".into(), "reader")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        (&newest["number"], &newest["sha256"]),
+        (&json!(7), &json!(sum))
+    );
+    let file = format!("/v1/shop/files/{sum}");
+    assert_eq!(get(file.clone(), "guess").await.status(), 401);
+    assert_eq!(get(file, "reader").await.bytes().await.unwrap(), &body[..]);
+    let outside = get("/v1/shop/files/..%2findex.json".into(), "reader").await;
+    assert_eq!(outside.status(), 404);
+
+    // The oldest builds make room.
+    for n in 8..=27 {
+        let body = format!("build {n}");
+        let sum = sha256_hex(body.as_bytes());
+        assert_eq!(
+            put_build(&url, &sign(n, json!({})), body.as_bytes(), &sum).await,
+            201
+        );
+    }
+    assert!(!dir.path().join("builds/shop").join(&sum).exists());
+    let kept = std::fs::read_dir(dir.path().join("builds/shop")).unwrap();
+    assert_eq!(kept.count(), 21, "20 builds and the index");
+}
+
+/// A followed app takes a new build, and goes back when the next one does not
+/// come up on its worker.
+#[tokio::test]
+async fn followed_app_deploys_new_builds_and_rolls_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((url, sign)) = build_store(dir.path()).await else {
+        eprintln!("skipping: openssl not available");
+        return;
+    };
+    let state = test_state(dir.path()).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let incoming = futures::stream::unfold(listener, |l| async move {
+        let conn = l.accept().await.map(|(tcp, _)| tcp);
+        Some((conn, l))
+    });
+    let service = crate::grpc::pb::control_server::ControlServer::new(
+        crate::grpc::ControlService::new(state.clone()),
+    );
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(service)
+            .serve_with_incoming(incoming),
+    );
+    for sql in [
+        "INSERT INTO servers (id, name, address) VALUES ('w1', 'w1', '10.0.0.9')",
+        "INSERT INTO applications (id, name, binary_path, port, runtime, server_id) \
+         VALUES ('sh', 'shop', '/srv/shop', 9630, 'proc', 'w1')",
+        "INSERT INTO app_servers (id, application_id, server_id, port) \
+         VALUES ('shs', 'sh', 'w1', 9630)",
+    ] {
+        sqlx::query(sql).execute(&state.pool).await.unwrap();
+    }
+    sqlx::query("INSERT INTO build_sources (application_id, url, token_enc) VALUES ('sh', ?, ?)")
+        .bind(&url)
+        .bind(state.secrets.seal("reader").unwrap())
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    // The worker shares the artifact store, so it has nothing to download.
+    let node = dir.path().join("node");
+    let mut cfg = (*state.cfg).clone();
+    cfg.runtime.bin_dir = node.join("bin").to_string_lossy().into();
+    cfg.runtime.state_dir = node.join("state").to_string_lossy().into();
+    cfg.runtime.env_dir = node.join("env").to_string_lossy().into();
+    let agent = tokio::spawn(crate::agent::run(
+        Arc::new(cfg),
+        crate::agent::AgentArgs {
+            control: format!("http://{addr}"),
+            http: "http://127.0.0.1:9".into(),
+            token: state.cfg.agent.join_token.clone(),
+            name: "w1".into(),
+            address: "10.0.0.9".into(),
+            interval: 5,
+            token_file: node.join("agent.token").to_string_lossy().into(),
+            control_ca: None,
+        },
+    ));
+
+    let result = || async {
+        sqlx::query_as::<_, (i64, String)>(
+            "SELECT last_number, last_result FROM build_sources WHERE application_id = 'sh'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap()
+    };
+    let installed = || sha256_hex(&std::fs::read(node.join("bin/shop")).unwrap());
+
+    let good = std::fs::read(write_health_server(dir.path())).unwrap();
+    let good_sum = sha256_hex(&good);
+    assert_eq!(
+        put_build(&url, &sign(1, json!({})), &good, &good_sum).await,
+        201
+    );
+    crate::follow::check(&state, "sh").await.unwrap();
+    assert_eq!(result().await, (1, "build 1 (0123456): running".into()));
+    assert_eq!(installed(), good_sum);
+
+    let broken = b"#!/bin/sh\nexec sleep 60\n";
+    assert_eq!(
+        put_build(&url, &sign(2, json!({})), broken, &sha256_hex(broken)).await,
+        201
+    );
+    crate::follow::check(&state, "sh").await.unwrap();
+    let (number, text) = result().await;
+    assert_eq!(number, 2);
+    assert!(
+        text.contains("went back to the previous build (running)"),
+        "{text}"
+    );
+    assert_eq!(installed(), good_sum);
+
+    // One attempt per build.
+    let deployments = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM deployments WHERE application_id = 'sh'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(deployments().await, 3);
+    crate::follow::check(&state, "sh").await.unwrap();
+    assert_eq!(deployments().await, 3);
+
+    // The Deploy button repeats the build in use instead of going back to the
+    // file the app was registered with, and the build keeps its name.
+    let router = app::build_router(state.clone());
+    let send = |method: &'static str, path: &'static str| {
+        let router = router.clone();
+        async move {
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("/api/v1/orgs/default/apps/sh{path}"))
+                // As the dashboard used to: labelled as JSON, but empty.
+                .header("content-type", "application/json")
+                .body(Body::empty())
+                .unwrap();
+            let resp = router.oneshot(request).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            body_json(resp).await
+        }
+    };
+    // Not even when a failed build is the newest, as after a restart of the
+    // control plane halfway through going back.
+    sqlx::query(
+        "INSERT INTO deployments (id, application_id, status, artifact_hash) \
+         VALUES ('bad', 'sh', 'failed', 'sha256:bad')",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let in_use = crate::follow::deployed(&state.pool, "sh").await.unwrap();
+    assert_eq!(in_use, Some(format!("sha256:{good_sum}")));
+    sqlx::query("DELETE FROM deployments WHERE id = 'bad'")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let redeployed = send("POST", "/deploy").await;
+    assert_eq!(redeployed["artifact_hash"], format!("sha256:{good_sum}"));
+    let list = send("GET", "/deployments").await;
+    let names: Vec<&str> = list["deployments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["resolved_version"].as_str().unwrap())
+        .collect();
+    let (one, two) = ("build 1 (0123456)", "build 2 (0123456)");
+    assert_eq!(names, [one, one, two, one]);
+    assert_eq!(send("GET", "").await["builds"]["last_number"], 2);
+    // Roll back never picks the build that failed, and here no other is left.
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/orgs/default/apps/sh/rollback")
+        .header("content-type", "application/json")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app::build_router(state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // A build does not start an app that was stopped.
+    sqlx::query("UPDATE applications SET status = 'stopped' WHERE id = 'sh'")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let next = [&good[..], b"\n"].concat();
+    assert_eq!(
+        put_build(&url, &sign(3, json!({})), &next, &sha256_hex(&next)).await,
+        201
+    );
+    crate::follow::check(&state, "sh").await.unwrap();
+    assert_eq!(deployments().await, 4);
+
+    sqlx::query("DELETE FROM applications WHERE id = 'sh'")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        if !node.join("bin/shop").exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    agent.abort();
+    server.abort();
+}
+
+/// The dashboard can create an app that follows a build store: variables and
+/// store are saved with it, a known store needs no token, and mistakes are
+/// reported on their field.
+#[tokio::test]
+async fn app_following_builds_is_created_from_the_dashboard() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    sqlx::query("INSERT INTO servers (id, name, address) VALUES ('w1', 'w1', '10.0.0.9')")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let router = app::build_router(state.clone());
+    let send = |method: &'static str, path: String, body: serde_json::Value| {
+        let router = router.clone();
+        async move {
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("/api/v1/orgs/default{path}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let resp = router.oneshot(request).await.unwrap();
+            let status = resp.status().as_u16();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            (status, body)
+        }
+    };
+    let draft = |changes: serde_json::Value| {
+        let mut draft = json!({
+            "name": "shop", "port": 9640, "server_id": "w1", "args": "serve",
+            "env": {"RUST_LOG": "info"},
+            "builds": {"url": "https://builds.example.com/", "token": "reader"},
+        });
+        for (k, v) in changes.as_object().unwrap() {
+            draft[k] = v.clone();
+        }
+        draft
+    };
+
+    for (changes, field) in [
+        (
+            json!({"builds": {"url": "http://builds.example.com", "token": "x"}}),
+            "builds_url",
+        ),
+        (
+            json!({"builds": {"url": "https://u:p@builds.example.com", "token": "x"}}),
+            "builds_url",
+        ),
+        (
+            json!({"builds": {"url": "https://builds.example.com"}}),
+            "builds_token",
+        ),
+        (json!({"env": {"BAD NAME": "hunter2"}}), "env"),
+        (json!({"kind": "worker", "port": 0}), "builds_url"),
+        (
+            json!({"kind": "static", "publish_dir": "/srv", "builds": null}),
+            "server_id",
+        ),
+        (
+            json!({"command": ["/bin/true"], "args": null, "builds": null}),
+            "server_id",
+        ),
+    ] {
+        let (_, report) = send("POST", "/apps/preflight".into(), draft(changes.clone())).await;
+        let fields: Vec<_> = report["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| &e["field"])
+            .collect();
+        assert!(fields.contains(&&json!(field)), "{changes}: {report}");
+        let (status, error) = send("POST", "/apps".into(), draft(changes.clone())).await;
+        assert_eq!(
+            (status, &error["field"]),
+            (422, &json!(field)),
+            "{changes}: {error}"
+        );
+        assert!(!error.to_string().contains("hunter2"));
+    }
+    let apps: i64 = sqlx::query_scalar("SELECT count(*) FROM applications")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(apps, 0, "a refused app leaves nothing behind");
+
+    let (_, report) = send("POST", "/apps/preflight".into(), draft(json!({}))).await;
+    assert_eq!(report["ok"], true, "{report}");
+    assert!(
+        !report["warnings"].to_string().contains("Source"),
+        "{report}"
+    );
+    let (status, created) = send("POST", "/apps".into(), draft(json!({}))).await;
+    assert_eq!(status, 201, "{created}");
+    let id = created["application"]["id"].as_str().unwrap().to_string();
+    let env = crate::routes::apps::load_env(&state, &id).await.unwrap();
+    assert_eq!(env["RUST_LOG"], "info");
+    let (_, shown) = send("GET", format!("/apps/{id}"), json!(null)).await;
+    assert_eq!(shown["builds"]["url"], "https://builds.example.com");
+    assert!(!shown.to_string().contains("reader"));
+
+    // A second app needs no token, and gets the same one.
+    let (_, stores) = send("GET", "/build-stores".into(), json!(null)).await;
+    assert_eq!(stores["stores"], json!(["https://builds.example.com"]));
+    let second = draft(json!({
+        "name": "blog", "port": 9641, "builds": {"url": "https://builds.example.com"},
+    }));
+    let (status, created) = send("POST", "/apps".into(), second).await;
+    assert_eq!(status, 201, "{created}");
+    let sealed: Vec<String> = sqlx::query_scalar("SELECT token_enc FROM build_sources")
+        .fetch_all(&state.pool)
+        .await
+        .unwrap();
+    for token in sealed {
+        assert_eq!(state.secrets.open(&token).unwrap(), "reader");
+    }
+
+    // Saving the same store keeps the place; another store starts over.
+    let builds = format!("/apps/{id}/builds");
+    sqlx::query("UPDATE build_sources SET last_number = 7")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let same = json!({"url": "https://builds.example.com"});
+    let (_, body) = send("PUT", builds.clone(), same).await;
+    assert_eq!(body["builds"]["last_number"], 7);
+    let other = json!({"url": "https://other.example.com", "token": "t"});
+    let (_, body) = send("PUT", builds.clone(), other).await;
+    assert_eq!(body["builds"]["last_number"], 0);
+
+    // Arguments can be changed and cleared; a command would bypass the builds.
+    let (_, body) = send("PATCH", format!("/apps/{id}"), json!({"args": "run"})).await;
+    assert_eq!(body["application"]["args"], "run");
+    let (_, body) = send("PATCH", format!("/apps/{id}"), json!({"args": ""})).await;
+    assert_eq!(body["application"]["args"], json!(null));
+    let (status, body) = send(
+        "PATCH",
+        format!("/apps/{id}"),
+        json!({"command": ["/bin/true"]}),
+    )
+    .await;
+    assert_eq!((status, &body["field"]), (422, &json!("command")));
+
+    let (status, _) = send("DELETE", builds, json!(null)).await;
+    assert_eq!(status, 204);
+    let (_, shown) = send("GET", format!("/apps/{id}"), json!(null)).await;
+    assert_eq!(shown["builds"], json!(null));
+}
+
+/// The control plane calls the store itself and one token opens every build in
+/// it, so a tenant admin may neither set nor list stores.
+#[tokio::test]
+async fn following_builds_is_operator_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let tenant = seeded_token(&state, 880040, "tenant", "acme", "admin", "admin").await;
+    sqlx::query(
+        "INSERT INTO applications (id, org_id, name, binary_path, port) \
+         SELECT 'sh', id, 'shop', '/srv/shop', 9650 FROM organizations WHERE slug = 'acme'",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let source = json!({"url": "https://builds.example.com", "token": "t"});
+    for (method, path, body) in [
+        ("GET", "/build-stores", None),
+        ("PUT", "/apps/sh/builds", Some(source.clone())),
+        ("DELETE", "/apps/sh/builds", None),
+        (
+            "POST",
+            "/apps",
+            Some(json!({"name": "blog", "port": 9651, "runtime": "systemd", "builds": source})),
+        ),
+    ] {
+        let path = format!("/api/v1/orgs/acme{path}");
+        let resp = send_as(&state, Some(&tenant), method, &path, body).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {path}");
     }
 }

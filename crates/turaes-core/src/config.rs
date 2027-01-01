@@ -453,6 +453,20 @@ fn default_backup_retain() -> usize {
 impl Config {
     /// Load configuration: optional file, then environment overrides, then validate.
     pub fn load(path: Option<&Path>) -> Result<Self> {
+        let cfg = Self::read(path)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Load configuration for an agent or edge. They serve no dashboard and
+    /// seal nothing, so they start without a JWT secret or sign-in allowlist.
+    pub fn load_node(path: Option<&Path>) -> Result<Self> {
+        let cfg = Self::read(path)?;
+        cfg.validate_common()?;
+        Ok(cfg)
+    }
+
+    fn read(path: Option<&Path>) -> Result<Self> {
         let mut cfg: Config = match path {
             Some(p) if p.exists() => {
                 let raw = std::fs::read_to_string(p)
@@ -464,7 +478,6 @@ impl Config {
                 .map_err(|e| Error::Config(format!("embedded config invalid: {e}")))?,
         };
         apply_env(&mut cfg)?;
-        cfg.validate()?;
         Ok(cfg)
     }
 
@@ -495,6 +508,11 @@ impl Config {
             }
             tracing::warn!("jwt_secret is shorter than 32 characters; fine for dev only");
         }
+        self.validate_common()
+    }
+
+    /// The checks every role needs, without the dashboard's sign-in gates.
+    fn validate_common(&self) -> Result<()> {
         if !self.auth.allow_insecure_cookies && !self.is_secure_origin() {
             return Err(Error::Config(format!(
                 "APP_ORIGIN '{}' is not https; set allow_insecure_cookies = true to override",
