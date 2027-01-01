@@ -1,10 +1,13 @@
 // Same-origin JSON API helper. Throws Error with `.status` on failure.
 export async function api(path, options = {}) {
+  const reads = !options.method || options.method === "GET";
   const res = await fetch(path, {
     credentials: "same-origin",
     ...options,
     headers: {
-      ...(options.body == null ? {} : { "content-type": "application/json" }),
+      // On changes even without a body: the server refuses a signed-in change
+      // without this label, since another site's form could send one.
+      ...(reads ? {} : { "content-type": "application/json" }),
       ...options.headers,
     },
   });
