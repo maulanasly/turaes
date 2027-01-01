@@ -5,6 +5,13 @@ import { toast } from "../lib/toast.js";
 import { confirmAction } from "../lib/confirm.js";
 import { fmtTime } from "../lib/format.js";
 
+const LIMITS = [
+  ["max_apps", "Apps"],
+  ["max_mem_mb", "Memory (MB)"],
+  ["max_cpu_pct", "CPU (% of one core)"],
+  ["max_domains", "Domains"],
+];
+
 const ROLES = ["viewer", "developer", "admin", "owner"];
 
 export function OrgView({ user, onOrgChange }) {
@@ -49,6 +56,17 @@ export function OrgView({ user, onOrgChange }) {
   }, []);
 
   useEffect(() => { loadMe(); loadMembers(); loadQuota(); }, [loadMe, loadMembers, loadQuota]);
+
+  const saveQuota = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const payload = Object.fromEntries(LIMITS.map(([name]) => [name, Number(fd.get(name))]));
+    setBusy("quota");
+    try {
+      setQuota(await oapi("/quota", { method: "PUT", body: JSON.stringify(payload) }));
+      toast.success("Limits saved");
+    } catch (err) { toast.error(err.message); } finally { setBusy(null); }
+  };
 
   const switchOrg = (slug) => {
     // Shell owns the active org: remounts org-scoped views (key={org}) and
@@ -141,6 +159,15 @@ export function OrgView({ user, onOrgChange }) {
             <div class="kpi"><div class="kpi-label">CPU</div><div class="kpi-value">${quota.usage.cpu_pct}/${quota.quota.max_cpu_pct}%</div></div>
             <div class="kpi"><div class="kpi-label">Domains</div><div class="kpi-value">${quota.usage.domains}/${quota.quota.max_domains}</div></div>
           </div>`}
+      ${quota && me?.is_operator ? html`<form class="form" style="margin:14px 0" onSubmit=${saveQuota}>
+        <h3>Limits for all apps together</h3>
+        <div class="row">
+          ${LIMITS.map(([name, label]) => html`
+            <label>${label} <input name=${name} type="number" min="0" step="1" required defaultValue=${quota.quota[name]} /></label>`)}
+        </div>
+        <span class="muted small">Memory and CPU count the limit set on each app, on every server, not what it uses. Apps without a limit are not counted. Running apps are not affected.</span>
+        <div><button class="btn" type="submit" disabled=${busy !== null}>${busy === "quota" ? "Saving…" : "Save limits"}</button></div>
+      </form>` : null}
       <h3>Members</h3>
       ${error
         ? html`<p class="muted">Could not load members: ${error}</p>

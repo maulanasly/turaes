@@ -150,7 +150,8 @@ pub(crate) async fn ensure_capacity(
     .await?;
     if used_mem.unwrap_or(0) + mem_mb.unwrap_or(0) > quota.max_mem_mb {
         return Err(Error::Conflict(format!(
-            "memory quota exceeded ({}MB/{})",
+            "memory quota exceeded: the other apps have limits of {} MB in total, and {} MB is \
+             allowed for all. An operator can raise it under Organization",
             used_mem.unwrap_or(0),
             quota.max_mem_mb
         )));
