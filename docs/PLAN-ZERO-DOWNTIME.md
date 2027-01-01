@@ -62,6 +62,12 @@ that slot keeps serving. Each slot installs its own binary
 **4.4 Rollback.** Flip `active_port` back, or reinstall the previous artifact and
 cut over.
 
+**4.5 Reboots.** systemd enablement follows the running state: start and
+restart enable a unit, stop disables it. A reboot therefore brings back the
+active slot only, and a stopped app stays stopped. When the control plane
+starts it also stops inactive slots whose drain was lost (a CLI deploy exits
+before its drain runs) or whose unit an older version left enabled.
+
 ## Verification
 
 - Unit tests for slot unit rendering + route selection.

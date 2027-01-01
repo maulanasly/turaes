@@ -2177,6 +2177,63 @@ async fn queue_lifecycle(
     Ok(Json(serde_json::json!({ "state": RunState::Unknown })))
 }
 
+/// Restart an app the monitor found down. Returns false, leaving it alone, if
+/// it was stopped on purpose or is being deployed: the monitor's row is from
+/// the start of its pass and may name a slot that was drained since.
+pub(crate) async fn auto_restart(state: &AppState, app_id: &str) -> Result<bool> {
+    let Some(_guard) = state.try_deploy_lock(app_id).await else {
+        return Ok(false);
+    };
+    let app = reload_app(state, app_id).await?;
+    if app.status == "stopped" || app.server_id != "local" {
+        return Ok(false);
+    }
+    runtime_for(&state.cfg, &app.runtime)
+        .restart(&active_spec(&state.cfg, &app))
+        .await?;
+    Ok(true)
+}
+
+/// Stop slots that should not be running. A drain is lost when its process
+/// exits first (a CLI deploy, a control-plane restart), and units deployed by
+/// older versions stay enabled after a drain, so a reboot starts both slots.
+/// For a worker that means the old build works alongside the new one.
+pub async fn stop_inactive_slots(state: &AppState) -> Result<()> {
+    // systemd only: a `proc` pid file may name an unrelated process by now.
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM applications WHERE server_id = 'local' AND runtime = 'systemd' \
+         AND active_port IS NOT NULL",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    for id in ids {
+        let _guard = state.deploy_lock(&id).await;
+        let Ok(app) = reload_app(state, &id).await else {
+            continue; // deleted meanwhile
+        };
+        let Some(spec) = inactive_slot_spec(&state.cfg, &app) else {
+            continue;
+        };
+        let unit = std::path::Path::new(&state.cfg.runtime.unit_dir).join(spec.unit_name());
+        if !unit.exists() {
+            continue;
+        }
+        if let Err(e) = runtime_for(&state.cfg, &app.runtime).stop(&spec).await {
+            tracing::warn!(app = %app.name, instance = %spec.instance(), error = %e, "cannot stop the inactive slot");
+        }
+    }
+    Ok(())
+}
+
+/// The slot `active_port` does not point at; `None` if it names no slot.
+fn inactive_slot_spec(cfg: &Config, app: &Application) -> Option<AppSpec> {
+    let (slot, port) = match active_slot(cfg, app)? {
+        Slot::A => (Slot::B, app.port + cfg.runtime.slot_offset as i64),
+        Slot::B => (Slot::A, app.port),
+    };
+    Some(spec_for_slot(cfg, app, Some(slot), port as u16))
+}
+
 /// Run a lifecycle action (`stop`/`start`/`restart`) and persist the state.
 async fn lifecycle(
     state: &AppState,
@@ -2186,6 +2243,10 @@ async fn lifecycle(
     if app.server_id != "local" {
         return queue_lifecycle(state, app, action).await;
     }
+    // A deploy or drain may be switching slots: act on the slot that is live
+    // once it is done, and keep the monitor from restarting it in between.
+    let _guard = state.deploy_lock(&app.id).await;
+    let app = &reload_app(state, &app.id).await?;
     let spec = active_spec(&state.cfg, app);
     let runtime = runtime_for(&state.cfg, &app.runtime);
     match action {
@@ -2721,13 +2782,27 @@ pub async fn deployments(
 #[cfg(test)]
 mod tests {
     use super::{
-        active_spec, parked_reason, partition_hosts, select_previous_artifact, PatchValue,
-        UpdateApp,
+        active_spec, inactive_slot_spec, parked_reason, partition_hosts, select_previous_artifact,
+        PatchValue, UpdateApp,
     };
     use std::collections::HashMap;
     use turaes_core::config::Config;
     use turaes_core::models::Application;
     use turaes_proxy::{ParkedReason, Upstream};
+
+    #[test]
+    fn inactive_slot_is_never_the_live_one() {
+        let cfg = Config::from_toml(include_str!("../../config/default.toml")).unwrap();
+        let offset = cfg.runtime.slot_offset as i64;
+        let instance =
+            |active| inactive_slot_spec(&cfg, &spec_app(8000, active)).map(|s| s.instance());
+        let name = spec_app(8000, None).name;
+        assert_eq!(instance(Some(8000)), Some(format!("{name}-b")));
+        assert_eq!(instance(Some(8000 + offset)), Some(format!("{name}-a")));
+        // No slot, or a port from an earlier placement: nothing to stop.
+        assert_eq!(instance(None), None);
+        assert_eq!(instance(Some(1234)), None);
+    }
 
     #[test]
     fn patch_values_distinguish_missing_null_and_value() {

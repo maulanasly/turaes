@@ -225,7 +225,7 @@ them.
 Deploy, rollback, stop, start and restart reach a worker the same way: the
 control plane stores what it wants and the agent acts at its next poll, so the
 dashboard shows the result a little later. A stopped app stays stopped when the
-worker reboots. Changed variables and resource limits apply at the next deploy,
+worker reboots, as it does on the control plane's own host. Changed variables and resource limits apply at the next deploy,
 which may be of the same build. Update agents together with the control plane:
 an older agent ignores stop, start and restart.
 

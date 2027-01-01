@@ -51,6 +51,16 @@ impl AppState {
         self.key_lock(&format!("deploy:{app_id}")).await
     }
 
+    /// The deploy lock if it is free, for background work that should skip an
+    /// app being deployed rather than wait for it.
+    pub async fn try_deploy_lock(&self, app_id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let slot = {
+            let mut locks = self.keyed_locks.lock().await;
+            locks.entry(format!("deploy:{app_id}")).or_default().clone()
+        };
+        slot.try_lock_owned().ok()
+    }
+
     /// Serialize app create/update per org so quota check-then-act cannot
     /// over-admit under concurrent requests. (Local CLI one-shots are a
     /// separate process and stay admin-operated.)

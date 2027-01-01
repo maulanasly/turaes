@@ -42,6 +42,9 @@ Status legend: ✅ done · 🔄 in progress · ⏳ planned
 > platform-global. Next: Phase 1 trust & durability (backups, secret
 > separation, perimeter hardening, quotas/resource limits).
 >
+> **Local reconciler (planned):** one record of what should run, deploys that
+> survive a restart: [PLAN-RECONCILER.md](./PLAN-RECONCILER.md).
+>
 > **SRE reliability work:** [SRE-REVIEW.md](./SRE-REVIEW.md) ·
 > [PLAN-ZERO-DOWNTIME.md](./PLAN-ZERO-DOWNTIME.md). Done: control/edge
 > SO_REUSEPORT rolling upgrades + graceful drain, and **app blue/green**
