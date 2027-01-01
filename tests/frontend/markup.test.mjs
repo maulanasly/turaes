@@ -165,7 +165,7 @@ test("app sections are links, not half-implemented ARIA tabs", () => {
 });
 
 test("every form on an app's page is guarded against losing edits", () => {
-  for (const file of ["views/AppDetailView.js", "components/Builds.js", "components/WebAddress.js"]) {
+  for (const file of ["views/AppDetailView.js", "components/Backups.js", "components/Builds.js", "components/WebAddress.js"]) {
     const src = readFileSync(new URL(`../../static/js/${file}`, import.meta.url), "utf8");
     const forms = src.match(/<form\b[^>]*/g);
     assert.ok(forms.length > 0, file);
