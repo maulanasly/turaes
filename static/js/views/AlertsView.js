@@ -81,7 +81,7 @@ export function AlertsView({ role, onChanged }) {
             <thead><tr><th>Severity</th><th>Alert</th><th>${firing ? "Firing since" : "Resolved"}</th><th></th></tr></thead>
             <tbody>${alerts.map((a) => html`
               <tr key=${a.id}>
-                <td data-label="Severity"><span class=${`badge ${a.severity === "critical" ? "failed" : "deploying"}`}>${a.severity}</span></td>
+                <td data-label="Severity"><span class=${`badge ${a.severity === "critical" ? "failed" : "warning"}`}>${a.severity}</span></td>
                 <td data-label="Alert"><div>
                   ${a.application_id
                     ? html`<a href=${`#/apps/${a.application_id}/overview`}>${a.subject}</a>`

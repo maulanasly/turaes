@@ -10,6 +10,7 @@ import { ConfirmHost } from "./components/ConfirmHost.js";
 import { ErrorBoundary } from "./components/ErrorBoundary.js";
 import { BrandMark } from "./components/Brand.js";
 import { AlertBanner } from "./components/AlertBanner.js";
+import { alertCounts } from "./lib/status.js";
 import { AppsView } from "./views/AppsView.js";
 import { NewAppView } from "./views/NewAppView.js";
 import { AlertsView } from "./views/AlertsView.js";
@@ -33,11 +34,11 @@ function useTheme() {
   return [theme, toggle];
 }
 
-function NavLink({ route, view, match, label, badge }) {
+function NavLink({ route, view, match, label, badge, critical }) {
   const active = route.view === view || (match || []).includes(route.view);
   return html`<a href=${pathFor({ view })} class=${active ? "active" : ""}
     aria-current=${active ? "page" : null}>${label}${badge > 0
-      ? html`<span class="nav-badge" aria-label=${`${badge} firing alerts`}>${badge}</span>`
+      ? html`<span class=${"nav-badge" + (critical ? " is-critical" : "")} aria-label=${`${badge} firing alerts`}>${badge}</span>`
       : null}</a>`;
 }
 
@@ -300,7 +301,7 @@ function Shell() {
           <li><${NavLink} route=${route} view="apps" match=${["app", "newapp"]} label="Applications" /></li>
           <li><${NavLink} route=${route} view="catalog" label="Catalog" /></li>
           ${isOperator && html`<li><${NavLink} route=${route} view="servers" match=${["server"]} label="Servers" /></li>`}
-          <li><${NavLink} route=${route} view="alerts" label="Alerts" badge=${attention} /></li>
+          <li><${NavLink} route=${route} view="alerts" label="Alerts" badge=${attention} critical=${alertCounts(alerts).critical > 0} /></li>
         </ul>
       </nav>
       <div class="controls">
