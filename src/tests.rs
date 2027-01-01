@@ -9125,3 +9125,183 @@ async fn followed_app_deploys_new_builds_and_rolls_back() {
     agent.abort();
     server.abort();
 }
+
+/// The dashboard can create an app that follows a build store: variables and
+/// store are saved with it, a known store needs no token, and mistakes are
+/// reported on their field.
+#[tokio::test]
+async fn app_following_builds_is_created_from_the_dashboard() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    sqlx::query("INSERT INTO servers (id, name, address) VALUES ('w1', 'w1', '10.0.0.9')")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let router = app::build_router(state.clone());
+    let send = |method: &'static str, path: String, body: serde_json::Value| {
+        let router = router.clone();
+        async move {
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("/api/v1/orgs/default{path}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let resp = router.oneshot(request).await.unwrap();
+            let status = resp.status().as_u16();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            (status, body)
+        }
+    };
+    let draft = |changes: serde_json::Value| {
+        let mut draft = json!({
+            "name": "shop", "port": 9640, "server_id": "w1", "args": "serve",
+            "env": {"RUST_LOG": "info"},
+            "builds": {"url": "https://builds.example.com/", "token": "reader"},
+        });
+        for (k, v) in changes.as_object().unwrap() {
+            draft[k] = v.clone();
+        }
+        draft
+    };
+
+    for (changes, field) in [
+        (
+            json!({"builds": {"url": "http://builds.example.com", "token": "x"}}),
+            "builds_url",
+        ),
+        (
+            json!({"builds": {"url": "https://u:p@builds.example.com", "token": "x"}}),
+            "builds_url",
+        ),
+        (
+            json!({"builds": {"url": "https://builds.example.com"}}),
+            "builds_token",
+        ),
+        (json!({"env": {"BAD NAME": "hunter2"}}), "env"),
+        (json!({"kind": "worker", "port": 0}), "builds_url"),
+        (
+            json!({"kind": "static", "publish_dir": "/srv", "builds": null}),
+            "server_id",
+        ),
+        (
+            json!({"command": ["/bin/true"], "args": null, "builds": null}),
+            "server_id",
+        ),
+    ] {
+        let (_, report) = send("POST", "/apps/preflight".into(), draft(changes.clone())).await;
+        let fields: Vec<_> = report["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| &e["field"])
+            .collect();
+        assert!(fields.contains(&&json!(field)), "{changes}: {report}");
+        let (status, error) = send("POST", "/apps".into(), draft(changes.clone())).await;
+        assert_eq!(
+            (status, &error["field"]),
+            (422, &json!(field)),
+            "{changes}: {error}"
+        );
+        assert!(!error.to_string().contains("hunter2"));
+    }
+    let apps: i64 = sqlx::query_scalar("SELECT count(*) FROM applications")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(apps, 0, "a refused app leaves nothing behind");
+
+    let (_, report) = send("POST", "/apps/preflight".into(), draft(json!({}))).await;
+    assert_eq!(report["ok"], true, "{report}");
+    assert!(
+        !report["warnings"].to_string().contains("Source"),
+        "{report}"
+    );
+    let (status, created) = send("POST", "/apps".into(), draft(json!({}))).await;
+    assert_eq!(status, 201, "{created}");
+    let id = created["application"]["id"].as_str().unwrap().to_string();
+    let env = crate::routes::apps::load_env(&state, &id).await.unwrap();
+    assert_eq!(env["RUST_LOG"], "info");
+    let (_, shown) = send("GET", format!("/apps/{id}"), json!(null)).await;
+    assert_eq!(shown["builds"]["url"], "https://builds.example.com");
+    assert!(!shown.to_string().contains("reader"));
+
+    // A second app needs no token, and gets the same one.
+    let (_, stores) = send("GET", "/build-stores".into(), json!(null)).await;
+    assert_eq!(stores["stores"], json!(["https://builds.example.com"]));
+    let second = draft(json!({
+        "name": "blog", "port": 9641, "builds": {"url": "https://builds.example.com"},
+    }));
+    let (status, created) = send("POST", "/apps".into(), second).await;
+    assert_eq!(status, 201, "{created}");
+    let sealed: Vec<String> = sqlx::query_scalar("SELECT token_enc FROM build_sources")
+        .fetch_all(&state.pool)
+        .await
+        .unwrap();
+    for token in sealed {
+        assert_eq!(state.secrets.open(&token).unwrap(), "reader");
+    }
+
+    // Saving the same store keeps the place; another store starts over.
+    let builds = format!("/apps/{id}/builds");
+    sqlx::query("UPDATE build_sources SET last_number = 7")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let same = json!({"url": "https://builds.example.com"});
+    let (_, body) = send("PUT", builds.clone(), same).await;
+    assert_eq!(body["builds"]["last_number"], 7);
+    let other = json!({"url": "https://other.example.com", "token": "t"});
+    let (_, body) = send("PUT", builds.clone(), other).await;
+    assert_eq!(body["builds"]["last_number"], 0);
+
+    // Arguments can be changed and cleared; a command would bypass the builds.
+    let (_, body) = send("PATCH", format!("/apps/{id}"), json!({"args": "run"})).await;
+    assert_eq!(body["application"]["args"], "run");
+    let (_, body) = send("PATCH", format!("/apps/{id}"), json!({"args": ""})).await;
+    assert_eq!(body["application"]["args"], json!(null));
+    let (status, body) = send(
+        "PATCH",
+        format!("/apps/{id}"),
+        json!({"command": ["/bin/true"]}),
+    )
+    .await;
+    assert_eq!((status, &body["field"]), (422, &json!("command")));
+
+    let (status, _) = send("DELETE", builds, json!(null)).await;
+    assert_eq!(status, 204);
+    let (_, shown) = send("GET", format!("/apps/{id}"), json!(null)).await;
+    assert_eq!(shown["builds"], json!(null));
+}
+
+/// The control plane calls the store itself and one token opens every build in
+/// it, so a tenant admin may neither set nor list stores.
+#[tokio::test]
+async fn following_builds_is_operator_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let tenant = seeded_token(&state, 880040, "tenant", "acme", "admin", "admin").await;
+    sqlx::query(
+        "INSERT INTO applications (id, org_id, name, binary_path, port) \
+         SELECT 'sh', id, 'shop', '/srv/shop', 9650 FROM organizations WHERE slug = 'acme'",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let source = json!({"url": "https://builds.example.com", "token": "t"});
+    for (method, path, body) in [
+        ("GET", "/build-stores", None),
+        ("PUT", "/apps/sh/builds", Some(source.clone())),
+        ("DELETE", "/apps/sh/builds", None),
+        (
+            "POST",
+            "/apps",
+            Some(json!({"name": "blog", "port": 9651, "runtime": "systemd", "builds": source})),
+        ),
+    ] {
+        let path = format!("/api/v1/orgs/acme{path}");
+        let resp = send_as(&state, Some(&tenant), method, &path, body).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {path}");
+    }
+}

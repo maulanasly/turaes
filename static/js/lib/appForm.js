@@ -9,7 +9,7 @@ export const KINDS = [
     label: "Web service",
     blurb: "A long-running process that listens on a port. turaes routes a domain to it through the proxy.",
     constraints: [
-      "Runs a prebuilt binary already on the server; turaes never builds or containers it.",
+      "Runs a prebuilt binary, uploaded by GitHub or already on turaes' own server. turaes never builds or containers it.",
       "The port must be free on the chosen server.",
       "Arguments are passed literally: there is no shell, so no pipes, globs or quoting.",
       "For a custom executable or working directory, use Advanced launch below, or define command/workdir in turaes.yaml.",
@@ -21,6 +21,7 @@ export const KINDS = [
     blurb: "A directory of files that turaes serves itself. No process is started.",
     constraints: [
       "turaes serves the directory directly; there is no build step.",
+      "Only runs on turaes' own server for now.",
       "Needs a free port for its internal file server.",
       "Files are synced to the server on the next deploy.",
     ],
@@ -30,7 +31,7 @@ export const KINDS = [
     label: "Background worker",
     blurb: "A long-running process with no port and no route: queues, jobs, watch loops.",
     constraints: [
-      "Runs a prebuilt binary already on the server.",
+      "Runs a prebuilt binary that is already on turaes' own server.",
       "No port and no domain: nothing can reach it over HTTP.",
       "It is supervised and restarted on failure; watch it in the logs tab.",
       "For a custom executable or working directory, use Advanced launch below, or define command/workdir in turaes.yaml.",
@@ -48,7 +49,7 @@ export const STEPS = ["Workload", "Process", "Placement", "Review"];
 // can jump straight to the input that caused them.
 export const FIELD_STEPS = {
   name: 1, binary_path: 1, publish_dir: 1, args: 1, command: 1, workdir: 1,
-  port: 1, health_path: 1,
+  port: 1, health_path: 1, builds_url: 1, builds_token: 1, env: 1,
   server_id: 2, domain: 2, runtime: 2, mem_limit_mb: 2, cpu_quota_pct: 2,
 };
 
@@ -78,6 +79,9 @@ export function emptyDraft(serverId = "local") {
     description: "",
     launchMode: "binary",
     binary_path: "",
+    builds_url: "",
+    builds_token: "",
+    env: "",
     args: "",
     command: "",
     workdir: "",
@@ -129,6 +133,74 @@ export function validateCommandLines(text) {
     return { lines, error: "The executable path cannot contain spaces; no shell is used." };
   }
   return { lines, error: null };
+}
+
+// True when the draft takes its program from a build store.
+export function usesBuilds(draft) {
+  return draft.kind === "service" && draft.launchMode === "builds";
+}
+
+// Read `NAME=value` lines. Blank lines and lines starting with # are skipped;
+// everything after the first = belongs to the value. Errors name the line, not
+// its content, which may be secret.
+export function parseEnvLines(text) {
+  const vars = {};
+  const lines = String(text || "").split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i].trim();
+    if (!line || line.startsWith("#")) continue;
+    const at = line.indexOf("=");
+    const key = line.slice(0, Math.max(at, 0)).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+      return { vars: {}, error: `Line ${i + 1} must look like NAME=value.` };
+    }
+    if (Object.hasOwn(vars, key)) return { vars: {}, error: `${key} is set twice.` };
+    vars[key] = line.slice(at + 1).trim();
+  }
+  return { vars, error: null };
+}
+
+function buildsUrlError(url) {
+  return /^https:\/\/[^\s/?#@]+/.test(String(url).trim()) ? null : "Enter the store's https:// address.";
+}
+
+// What the repository and the store need before builds can arrive.
+export function storeSource(name) {
+  return `${name || "my-app"}=owner/repository@main:deploy.yml`;
+}
+
+export function workflowExample(name, url) {
+  const store = String(url || "https://builds.example.com").trim().replace(/\/+$/, "");
+  return `# .github/workflows/deploy.yml
+name: Deploy
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+permissions:
+  contents: read
+  id-token: write
+env:
+  STORE: ${store}
+  PROGRAM: path/to/your/program
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      # Build your program here.
+      - name: Upload
+        run: |
+          set -euo pipefail
+          token=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \\
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$STORE" | jq -r .value)
+          echo "::add-mask::$token"
+          curl -sS --fail-with-body --retry 3 -T "$PROGRAM" \\
+            -H "Authorization: Bearer $token" \\
+            -H "x-sha256: $(sha256sum "$PROGRAM" | cut -d' ' -f1)" \\
+            "$STORE/v1/${name || "my-app"}"
+`;
 }
 
 // Parse the stored argv JSON (`Application.command`) back into lines.
@@ -213,6 +285,9 @@ export function stepErrors(draft, step) {
       else if (draft.args.trim()) {
         errors.args = "Arguments cannot be combined with an explicit command; put them on their own lines above.";
       }
+    } else if (usesBuilds(draft)) {
+      const error = buildsUrlError(draft.builds_url);
+      if (error) errors.builds_url = error;
     } else if (!draft.binary_path.trim()) {
       errors.binary_path = "A prebuilt binary path is required.";
     }
@@ -222,10 +297,19 @@ export function stepErrors(draft, step) {
         errors.port = "Enter a whole-number port from 1 to 65535.";
       }
     }
+    if (draft.kind !== "static") {
+      const { error } = parseEnvLines(draft.env);
+      if (error) errors.env = error;
+    }
     return errors;
   }
   if (step === 2) {
     if (!draft.server_id) errors.server_id = "Choose a server.";
+    else if (draft.server_id !== "local" && (draft.kind === "static" || draft.launchMode === "command")) {
+      errors.server_id = draft.kind === "static"
+        ? "Static sites only run on turaes' own server for now."
+        : "Apps with an explicit command only run on turaes' own server for now.";
+    }
     Object.assign(errors, resourceLimitErrors(draft.runtime, draft.mem_limit_mb, draft.cpu_quota_pct));
   }
   return errors;
@@ -247,11 +331,18 @@ export function buildPayload(draft) {
   } else if (useCommand) {
     const { lines } = validateCommandLines(draft.command);
     payload.command = lines;
+  } else if (usesBuilds(draft)) {
+    payload.builds = { url: draft.builds_url.trim() };
+    if (draft.builds_token.trim()) payload.builds.token = draft.builds_token.trim();
   } else {
     payload.binary_path = draft.binary_path.trim();
   }
   if (!useCommand && draft.args.trim()) payload.args = draft.args.trim();
   if (draft.workdir.trim()) payload.workdir = draft.workdir.trim();
+  if (kind !== "static") {
+    const { vars } = parseEnvLines(draft.env);
+    if (Object.keys(vars).length > 0) payload.env = vars;
+  }
   if (kind !== "worker") {
     payload.port = Number(draft.port);
     if (draft.health_path.trim()) payload.health_path = draft.health_path.trim();
@@ -275,17 +366,24 @@ export function reviewGroups(draft, serverLabel) {
 
   const process = [];
   const useCommand = draft.kind !== "static" && draft.launchMode === "command";
-  process.push(["Launch", useCommand ? "Explicit argv command" : draft.kind === "static" ? "Built-in file server" : "Prebuilt binary"]);
+  process.push(["Launch", useCommand ? "Explicit argv command" : draft.kind === "static" ? "Built-in file server" : usesBuilds(draft) ? "Builds from GitHub" : "Prebuilt binary"]);
   if (draft.kind === "static") process.push(["Source directory", draft.publish_dir.trim() || "n/a"]);
   else if (useCommand) {
     const { lines } = validateCommandLines(draft.command);
     process.push(["Command", lines.length > 0 ? lines.join(" ") : "n/a"]);
-  } else process.push(["Binary", draft.binary_path.trim() || "n/a"]);
+  } else if (usesBuilds(draft)) process.push(["Build store", draft.builds_url.trim() || "n/a"]);
+  else process.push(["Binary", draft.binary_path.trim() || "n/a"]);
   if (!useCommand && draft.args.trim()) process.push(["Arguments", draft.args.trim()]);
   if (draft.workdir.trim()) process.push(["Working directory", draft.workdir.trim()]);
   if (draft.kind !== "worker") {
     process.push(["Port", draft.port || "n/a"]);
     process.push(["Health path", draft.health_path.trim() || "/health (default)"]);
+  }
+
+  if (draft.kind !== "static") {
+    // Names only: values may be secret.
+    const names = Object.keys(parseEnvLines(draft.env).vars);
+    if (names.length > 0) process.push(["Variables", names.join(", ")]);
   }
 
   const placement = [["Server", serverLabel || draft.server_id || "n/a"]];
@@ -303,8 +401,19 @@ export function reviewGroups(draft, serverLabel) {
   ];
 }
 
-// What creating the app does (it does not start anything yet).
-export function createConsequences(kind, domain = "") {
+// What creating the app does. Only an app with builds starts by itself.
+// `proxy` is false when this turaes does not route domains.
+export function createConsequences(kind, domain = "", { builds = false, proxy = true } = {}) {
+  if (builds) {
+    return [
+      "turaes looks for a build within about a minute and deploys the newest one.",
+      "If there is no build yet, the app waits and starts when the first one arrives.",
+      domain && proxy
+        ? "The domain is routed once the app answers its health check."
+        : "turaes does not make the app reachable from the internet; a web server has to point to its port.",
+    ];
+  }
+  if (!proxy) domain = "";
   const notes = ["Creating only records the app. It starts as stopped and is not reachable until you deploy."];
   if (kind === "static") {
     notes.push(domain
@@ -318,6 +427,15 @@ export function createConsequences(kind, domain = "") {
       : "On deploy, turaes installs the binary and health-checks the process; no public domain route is configured.");
   }
   return notes;
+}
+
+// What changes when an app stops following builds.
+export function unfollowConsequences(app) {
+  return [
+    "The app keeps running the build it has now.",
+    "New builds from GitHub are no longer deployed.",
+    `Deploy goes back to using the file ${app.binary_path} on turaes' own server.`,
+  ];
 }
 
 // One line about an app that takes new builds by itself.

@@ -252,31 +252,103 @@ async fn deploy(
     Ok(status)
 }
 
-/// Make an app follow a build store, starting with its newest build.
-pub async fn set(state: &AppState, app: &Application, url: &str, token: &str) -> Result<()> {
-    if app.kind != "service" || app.command.is_some() {
-        return Err(Error::BadRequest(
-            "only apps that run a prebuilt binary can follow builds".into(),
+/// A build store to follow, as sent by the dashboard or the CLI.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct Source {
+    pub url: String,
+    /// Read token. May be left out for a store another app already follows.
+    pub token: Option<String>,
+}
+
+/// A checked [`Source`]: normalized URL and sealed token.
+#[derive(Debug)]
+pub struct Checked {
+    pub url: String,
+    token_enc: String,
+}
+
+/// Check a source before anything is written.
+pub async fn resolve(state: &AppState, source: &Source) -> Result<Checked> {
+    let refuse = |field: &str, detail: &str| Error::FieldValidation {
+        field: field.into(),
+        detail: detail.into(),
+    };
+    let url = source.url.trim().trim_end_matches('/');
+    let plain = reqwest::Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.query().is_none()
+            && u.fragment().is_none()
+    });
+    if !plain {
+        return Err(refuse(
+            "builds_url",
+            "must be a plain https:// address of a build store",
         ));
     }
-    let url = url.trim_end_matches('/');
-    if !url.starts_with("https://") {
-        return Err(Error::BadRequest(
-            "the build store URL must start with https://".into(),
-        ));
-    }
-    if token.is_empty() {
-        return Err(Error::BadRequest("the token is empty".into()));
-    }
+    let token = source.token.as_deref().map(str::trim).unwrap_or_default();
+    let token_enc = if token.is_empty() {
+        sqlx::query_scalar("SELECT token_enc FROM build_sources WHERE url = ? LIMIT 1")
+            .bind(url)
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or_else(|| {
+                refuse(
+                    "builds_token",
+                    "is required, because no other app follows this store yet",
+                )
+            })?
+    } else {
+        state.secrets.seal(token)?
+    };
+    Ok(Checked {
+        url: url.to_string(),
+        token_enc,
+    })
+}
+
+/// Store a checked source. Another store starts over at its newest build.
+pub async fn save(conn: &mut sqlx::SqliteConnection, app_id: &str, source: &Checked) -> Result<()> {
     sqlx::query(
         "INSERT INTO build_sources (application_id, url, token_enc) VALUES (?, ?, ?) \
-         ON CONFLICT(application_id) DO UPDATE SET url = excluded.url, \
-         token_enc = excluded.token_enc",
+         ON CONFLICT(application_id) DO UPDATE SET \
+         last_number = CASE WHEN url = excluded.url THEN last_number ELSE 0 END, \
+         url = excluded.url, token_enc = excluded.token_enc",
     )
-    .bind(&app.id)
-    .bind(url)
-    .bind(state.secrets.seal(token)?)
-    .execute(&state.pool)
+    .bind(app_id)
+    .bind(&source.url)
+    .bind(&source.token_enc)
+    .execute(conn)
     .await?;
     Ok(())
+}
+
+/// Make an app follow a build store, starting with its newest build.
+pub async fn set(state: &AppState, app: &Application, source: &Source) -> Result<()> {
+    if app.kind != "service" || app.command.is_some() {
+        return Err(Error::BadRequest(
+            "only web services that run a prebuilt binary can follow builds".into(),
+        ));
+    }
+    let source = resolve(state, source).await?;
+    save(&mut *state.pool.acquire().await?, &app.id, &source).await
+}
+
+/// Stop following. The app keeps running the build it has.
+pub async fn unset(state: &AppState, app_id: &str) -> Result<()> {
+    sqlx::query("DELETE FROM build_sources WHERE application_id = ?")
+        .bind(app_id)
+        .execute(&state.pool)
+        .await?;
+    Ok(())
+}
+
+/// Stores already in use, whose token need not be entered again.
+pub async fn stores(pool: &Pool) -> Result<Vec<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT DISTINCT url FROM build_sources ORDER BY url")
+            .fetch_all(pool)
+            .await?,
+    )
 }

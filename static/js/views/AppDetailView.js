@@ -5,6 +5,7 @@ import { toast } from "../lib/toast.js";
 import { confirmAction } from "../lib/confirm.js";
 import { buildsSummary, deployConsequences, restartConsequences, stopConsequences, startConsequences, rollbackConsequences, lifecycleSummary, resourceLimitErrors, validateCommandLines, parseCommandArgv, textPatch, argvPatch, hasPendingDeployment, placementChanged } from "../lib/appForm.js";
 import { fmtBytes, parseTs, fmtTime, fmtRangeLabel, timeAgo, shortHash, serverName, serverOptions, runtimeLabel } from "../lib/format.js";
+import { BuildsSettings } from "../components/Builds.js";
 import { APP_TABS, navigate, replaceRoute } from "../lib/router.js";
 import { canSeeTab, roleAtLeast } from "../lib/access.js";
 import { activityTone, hostOffline, lifecycleActions } from "../lib/status.js";
@@ -337,7 +338,7 @@ function Domains({ appId }) {
     </div>`;
 }
 
-function EditForm({ app, servers, onSaved, isOperator, live, onDeploy, deploying }) {
+function EditForm({ app, builds, servers, onSaved, isOperator, live, onDeploy, deploying }) {
   const [needsDeploy, setNeedsDeploy] = useState(false);
   const [busy, setBusy] = useState(false);
   const [fieldErrors, setFieldErrors] = useState({});
@@ -390,6 +391,10 @@ function EditForm({ app, servers, onSaved, isOperator, live, onDeploy, deploying
     } else if (app.command) {
       // Back to the stored binary: clearing argv re-points at it.
       payload.command = null;
+    }
+    if (fd.get("args") !== null) {
+      const patch = textPatch(app.args, String(fd.get("args")).trim());
+      if (patch.present) payload.args = patch.value ?? "";
     }
     if (fd.get("workdir") !== null && fd.get("workdir") !== undefined) {
       const patch = textPatch(app.workdir, String(fd.get("workdir")).trim());
@@ -501,7 +506,7 @@ function EditForm({ app, servers, onSaved, isOperator, live, onDeploy, deploying
         </label>
       </div>
       <div class="section-band"><h2>Advanced launch</h2><span class="muted small">argv, working directory, source</span></div>
-      ${app.kind !== "static" ? html`
+      ${app.kind !== "static" && !builds ? html`
         <div class="seg" role="radiogroup" aria-label="Launch mode">
           ${[["binary", "Stored binary"], ["command", "Explicit command"]].map(([m, label]) => html`
             <button type="button" role="radio" aria-checked=${launchMode === m}
@@ -517,7 +522,16 @@ function EditForm({ app, servers, onSaved, isOperator, live, onDeploy, deploying
           <span class="muted small">The first line is the executable (no shell). ${app.command ? "To go back to the stored binary, choose Stored binary above." : "Setting a command supersedes the stored binary and flat arguments."}</span>
           <${FieldError} errors=${fieldErrors} name="command" />
         </label>` : html`
-        <p class="muted small">Runs <span class="mono">${app.command ? "the configured argv" : app.binary_path}</span>. No shell is involved.</p>`}
+        <p class="muted small">Runs ${builds
+          ? "the newest build from GitHub"
+          : html`<span class="mono">${app.command ? "the configured argv" : app.binary_path}</span>`}. No shell is involved.</p>
+        ${app.kind !== "static" && !app.command ? html`
+          <label>Arguments <input name="args" defaultValue=${app.args ?? ""} placeholder="none"
+            aria-invalid=${fieldErrors.args ? "true" : null}
+            aria-describedby=${fieldErrors.args ? "field-error-args" : null} />
+            <span class="muted small">Passed as separate words, literally, so no pipes, globs or quoting.</span>
+            <${FieldError} errors=${fieldErrors} name="args" />
+          </label>` : null}`}
       <label>Working directory <input name="workdir" defaultValue=${app.workdir ?? ""} placeholder="app state directory" />
         <span class="muted small">Where the process runs. Empty the field to revert to the default.</span>
       </label>
@@ -534,7 +548,7 @@ function EditForm({ app, servers, onSaved, isOperator, live, onDeploy, deploying
     </form>`;
 }
 
-function Settings({ app, servers, role, onSaved, isOperator, live, onDeploy, deploying }) {
+function Settings({ app, builds, servers, role, onSaved, isOperator, live, onDeploy, deploying }) {
   const canEdit = roleAtLeast(role, "admin");
   const del = async () => {
     if (!(await confirmAction({
@@ -552,12 +566,14 @@ function Settings({ app, servers, role, onSaved, isOperator, live, onDeploy, dep
     }
   };
   return html`
-    ${canEdit ? html`<${EditForm} app=${app} servers=${servers} onSaved=${onSaved} isOperator=${isOperator}
+    ${canEdit ? html`<${EditForm} app=${app} builds=${builds} servers=${servers} onSaved=${onSaved} isOperator=${isOperator}
       live=${live} onDeploy=${onDeploy} deploying=${deploying} />` : html`<p class="muted">Changing these settings needs the admin role.</p>`}
+    ${canEdit && isOperator && app.kind === "service" && !app.command
+      ? html`<${BuildsSettings} app=${app} builds=${builds} onSaved=${onSaved} />` : null}
     <div class="table-wrap"><table>
       <tbody>
         <tr><th>Name</th><td class="mono">${app.name}</td></tr>
-        <tr><th>Binary</th><td class="mono break">${app.binary_path}</td></tr>
+        ${!builds && html`<tr><th>Binary</th><td class="mono break">${app.binary_path}</td></tr>`}
       </tbody>
     </table></div>
     ${app.kind !== "worker" ? html`<${Domains} appId=${app.id} />` : null}
@@ -883,10 +899,12 @@ export function AppDetailView({ id, tab, range: routeRange, role, servers, isOpe
       <div class="tab-body">
         ${!canSeeTab(role, tab) && html`<p class="muted">${TAB_LABEL[tab]} needs the developer role in this organization.</p>`}
         ${tab === "overview" && neverDeployed && html`<div class="next-step">
-          <span><strong>Not deployed yet.</strong> ${canOperate
+          <span><strong>${builds ? "Waiting for a build." : "Not deployed yet."}</strong> ${builds
+            ? "turaes checks the build store every minute and deploys the first build it finds."
+            : canOperate
             ? "Add environment variables first if the app needs them, then deploy to start it."
             : "A developer in this organization can deploy it."}</span>
-          ${canOperate && html`<span class="controls">
+          ${canOperate && !builds && html`<span class="controls">
             <a class="btn small ghost" href=${`#/apps/${id}/environment`}>Add variables</a>
             <button class="btn small" disabled=${busy !== null} onClick=${deploy}>${busy === "deploy" ? "Deploying…" : "Deploy now"}</button></span>`}
         </div>`}
@@ -905,7 +923,7 @@ export function AppDetailView({ id, tab, range: routeRange, role, servers, isOpe
           onDeploy=${deploy} deploying=${busy === "deploy"} />`}
         ${tab === "logs" && canSeeTab(role, tab) && html`<${LogViewer} appId=${id}
           remoteServer=${app.server_id === "local" ? null : serverName(servers, app.server_id)} />`}
-        ${tab === "settings" && canSeeTab(role, tab) && html`<${Settings} app=${app} servers=${servers} role=${role} onSaved=${loadApp} isOperator=${isOperator}
+        ${tab === "settings" && canSeeTab(role, tab) && html`<${Settings} app=${app} builds=${builds} servers=${servers} role=${role} onSaved=${loadApp} isOperator=${isOperator}
           live=${!neverDeployed && app.status !== "stopped"} onDeploy=${deploy} deploying=${busy === "deploy"} />`}
       </div>
     </section>`;
