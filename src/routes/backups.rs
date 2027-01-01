@@ -398,7 +398,7 @@ async fn prune(r2: &R2, app: &str, settings: &Settings) -> Result<()> {
         months: settings.offsite_months,
     };
     let tz = schedule::time_zone(&settings.time_zone)?;
-    let stays = schedule::keep(&times, Utc::now(), tz, keep);
+    let stays = schedule::keep(&times, Utc::now(), &tz, keep);
     for (name, _) in names.iter().zip(stays).filter(|(_, stays)| !stays) {
         r2.delete(&format!("{}{name}", folder(app))).await?;
     }

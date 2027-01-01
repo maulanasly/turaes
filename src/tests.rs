@@ -334,6 +334,13 @@ async fn create_app(router: &axum::Router, name: &str, binary: &str, port: u16) 
 
 /// Write a tiny HTTP server that answers `/health` with 200, for deploy tests
 /// (blue/green health-gates the new slot before cutting over).
+/// A port nobody uses now. With a fixed one, a second test run on the same
+/// machine answers the health check while the app under test cannot start.
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
 fn write_health_server(dir: &std::path::Path) -> String {
     let path = dir.join("healthapp.py");
     std::fs::write(
@@ -8137,6 +8144,7 @@ async fn agent_exits_when_its_binding_is_reset() {
 #[tokio::test]
 async fn agent_follows_the_whole_life_of_an_app() {
     let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
     let state = test_state(dir.path()).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -8171,15 +8179,17 @@ async fn agent_follows_the_whole_life_of_an_app() {
         .unwrap();
     sqlx::query(
         "INSERT INTO applications (id, name, binary_path, port, args, runtime, server_id) \
-         VALUES ('ra', 'remoteapp', '/srv/remoteapp', 9620, '60', 'proc', 'w1')",
+         VALUES ('ra', 'remoteapp', '/srv/remoteapp', ?, '60', 'proc', 'w1')",
     )
+    .bind(port)
     .execute(&state.pool)
     .await
     .unwrap();
     sqlx::query(
         "INSERT INTO app_servers (id, application_id, server_id, port) \
-         VALUES ('ras', 'ra', 'w1', 9620)",
+         VALUES ('ras', 'ra', 'w1', ?)",
     )
+    .bind(port)
     .execute(&state.pool)
     .await
     .unwrap();
@@ -9833,6 +9843,7 @@ async fn rows_in(copy: &[u8], dir: &std::path::Path) -> i64 {
 async fn agent_backs_up_an_app_and_before_each_new_build() {
     use age::secrecy::ExposeSecret;
     let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
     let (state, fake, _) = r2_state(dir.path()).await;
     let (url, _server) = control_plane(&state).await;
     let node = dir.path().join("node");
@@ -9846,10 +9857,16 @@ async fn agent_backs_up_an_app_and_before_each_new_build() {
     for sql in [
         "INSERT INTO servers (id, name, address) VALUES ('w1', 'w1', '10.0.0.9')",
         "INSERT INTO applications (id, org_id, name, binary_path, port, args, runtime, server_id) \
-         VALUES ('k', 'default', 'kas', '/srv/kas', 9671, '60', 'proc', 'w1')",
-        "INSERT INTO app_servers (id, application_id, server_id, port) VALUES ('ks', 'k', 'w1', 9671)",
+         VALUES ('k', 'default', 'kas', '/srv/kas', ?, '60', 'proc', 'w1')",
+        "INSERT INTO app_servers (id, application_id, server_id, port) VALUES ('ks', 'k', 'w1', ?)",
     ] {
-        sqlx::query(sql).execute(&state.pool).await.unwrap();
+        let query = sqlx::query(sql);
+        let query = if sql.contains('?') {
+            query.bind(port)
+        } else {
+            query
+        };
+        query.execute(&state.pool).await.unwrap();
     }
     let deploy = |id: &'static str, hash: String| {
         let pool = state.pool.clone();
@@ -9981,7 +9998,9 @@ async fn agent_backs_up_an_app_and_before_each_new_build() {
         "{why}"
     );
     assert_eq!(installed(), second);
-    let health = reqwest::get("http://127.0.0.1:9671/health").await.unwrap();
+    let health = reqwest::get(format!("http://127.0.0.1:{port}/health"))
+        .await
+        .unwrap();
     assert_eq!(health.status(), 200);
     std::fs::rename(node.join("data.db"), home.join("data.db")).unwrap();
 

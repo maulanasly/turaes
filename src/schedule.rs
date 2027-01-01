@@ -3,10 +3,12 @@
 
 use std::collections::HashSet;
 
-use chrono::{DateTime, Datelike, Duration, Utc};
-use chrono_tz::Tz;
+use chrono::{DateTime, Duration, Utc};
 use croner::parser::{CronParser, Seconds};
 use croner::Cron;
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, ZonedDateTime};
 use turaes_core::{Error, Result};
 
 pub const MAX_LINES: usize = 4;
@@ -22,16 +24,21 @@ fn refuse(field: &str, detail: impl Into<String>) -> Error {
     }
 }
 
-pub fn time_zone(name: &str) -> Result<Tz> {
-    name.parse()
-        .map_err(|_| refuse("time_zone", "must be a name like Asia/Jakarta"))
+fn in_zone(at: DateTime<Utc>, tz: &TimeZone) -> ZonedDateTime {
+    Timestamp::from_second(at.timestamp())
+        .unwrap_or_default()
+        .to_zoned_datetime(tz.clone())
+}
+
+pub fn time_zone(name: &str) -> Result<TimeZone> {
+    TimeZone::get(name).map_err(|_| refuse("time_zone", "must be a name like Asia/Jakarta"))
 }
 
 /// One or more cron lines in one time zone.
 #[derive(Debug, Clone)]
 pub struct Schedule {
     lines: Vec<Cron>,
-    tz: Tz,
+    tz: TimeZone,
 }
 
 impl Schedule {
@@ -63,11 +70,7 @@ impl Schedule {
     /// Extra checks for what a person enters.
     pub fn check(&self, now: DateTime<Utc>) -> Result<()> {
         for line in &self.lines {
-            if line
-                .iter_after(now.with_timezone(&self.tz))
-                .next()
-                .is_none()
-            {
+            if line.iter_after(in_zone(now, &self.tz)).next().is_none() {
                 return Err(refuse(
                     "schedules",
                     format!("'{}' never runs, that date does not exist", line.pattern),
@@ -89,11 +92,11 @@ impl Schedule {
 
     /// First run after `after`; `None` without lines.
     pub fn next(&self, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        let local = after.with_timezone(&self.tz);
+        let after = in_zone(after, &self.tz);
         self.lines
             .iter()
-            .filter_map(|l| l.iter_after(local).next())
-            .map(|t| t.with_timezone(&Utc))
+            .filter_map(|l| l.iter_after(after.clone()).next())
+            .filter_map(|t| DateTime::from_timestamp(t.timestamp().as_second(), 0))
             .min()
     }
 
@@ -116,16 +119,17 @@ pub struct Keep {
 }
 
 /// Which of `times` stay, in the same order. The newest always does.
-pub fn keep(times: &[DateTime<Utc>], now: DateTime<Utc>, tz: Tz, keep: Keep) -> Vec<bool> {
-    let today = now.with_timezone(&tz).date_naive();
-    let month = |d: chrono::NaiveDate| i64::from(d.year()) * 12 + i64::from(d.month0());
+pub fn keep(times: &[DateTime<Utc>], now: DateTime<Utc>, tz: &TimeZone, keep: Keep) -> Vec<bool> {
+    let today = in_zone(now, tz).date();
+    let month = |d: Date| i64::from(d.year()) * 12 + i64::from(d.month());
+    let age = |d: Date| d.duration_until(today).as_hours() / 24;
     let mut newest_first: Vec<usize> = (0..times.len()).collect();
     newest_first.sort_by_key(|i| std::cmp::Reverse(times[*i]));
     let (mut days, mut months) = (HashSet::new(), HashSet::new());
     let mut stays = vec![false; times.len()];
     for (place, i) in newest_first.into_iter().enumerate() {
-        let day = times[i].with_timezone(&tz).date_naive();
-        let of_day = days.insert(day) && (today - day).num_days() < keep.days;
+        let day = in_zone(times[i], tz).date();
+        let of_day = days.insert(day) && age(day) < keep.days;
         let of_month = months.insert(month(day)) && month(today) - month(day) < keep.months;
         let recent = now - times[i] < Duration::hours(keep.hours);
         stays[i] = place == 0 || recent || of_day || of_month;
@@ -201,11 +205,11 @@ mod tests {
     #[test]
     fn old_copies_thin_out_and_the_newest_always_stays() {
         let now = at(31, 12);
-        let tz: Tz = "Asia/Jakarta".parse().unwrap();
+        let tz = time_zone("Asia/Jakarta").unwrap();
         // Every 6 hours for 90 days.
         let times: Vec<_> = (0..360).map(|n| now - Duration::hours(6 * n)).collect();
         let kept = |k| {
-            let stays = keep(&times, now, tz, k);
+            let stays = keep(&times, now, &tz, k);
             times
                 .iter()
                 .zip(stays)
@@ -225,10 +229,7 @@ mod tests {
                 .count(),
             4
         );
-        let days: HashSet<_> = local
-            .iter()
-            .map(|t| t.with_timezone(&tz).date_naive())
-            .collect();
+        let days: HashSet<_> = local.iter().map(|t| in_zone(*t, &tz).date()).collect();
         assert_eq!(days.len(), 14);
 
         let offsite = kept(Keep {
@@ -237,20 +238,17 @@ mod tests {
             months: 12,
         });
         // 30 days, and the end of November and of the earlier months there are.
-        let days: HashSet<_> = offsite
-            .iter()
-            .map(|t| t.with_timezone(&tz).date_naive())
-            .collect();
+        let days: HashSet<_> = offsite.iter().map(|t| in_zone(*t, &tz).date()).collect();
         assert_eq!(days.len(), offsite.len(), "one per day");
-        assert!(days.contains(&chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap()));
-        assert!(days.contains(&chrono::NaiveDate::from_ymd_opt(2026, 12, 31).unwrap()));
+        assert!(days.contains(&jiff::civil::date(2026, 11, 30)));
+        assert!(days.contains(&jiff::civil::date(2026, 12, 31)));
 
         let old = [now - Duration::days(900)];
         assert_eq!(
             keep(
                 &old,
                 now,
-                tz,
+                &tz,
                 Keep {
                     hours: 0,
                     days: 0,

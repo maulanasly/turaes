@@ -407,7 +407,7 @@ impl Backups {
             .map(|p| p.copies.clone())
             .unwrap_or_default();
         let times: Vec<_> = copies.iter().map(|c| time(c.taken_at)).collect();
-        let stays = schedule::keep(&times, Utc::now(), tz, keep);
+        let stays = schedule::keep(&times, Utc::now(), &tz, keep);
         let mut gone = Vec::new();
         for (copy, _) in copies.iter().zip(stays).filter(|(_, stays)| !stays) {
             match tokio::fs::remove_file(self.dirs.backups.join(app).join(&copy.name)).await {
