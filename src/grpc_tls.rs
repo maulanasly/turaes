@@ -1,10 +1,9 @@
 //! TLS for the gRPC control channel, built on the rustls/tokio-rustls stack
 //! the workspace already ships (ring provider).
 //!
-//! tonic 0.12's own `tls` feature pulls in `rustls-pemfile`, which RustSec
-//! flags as unmaintained (RUSTSEC-2025-0134). Wiring the acceptor and
-//! connector here keeps that crate out of the tree: PEM parsing goes through
-//! `rustls-pki-types`, roots through `webpki-roots` 1.x.
+//! Wired here rather than through tonic's `tls-*` features because tonic
+//! 0.12's pulled in the unmaintained `rustls-pemfile` (RUSTSEC-2025-0134).
+//! PEM parsing goes through `rustls-pki-types`, roots through `webpki-roots`.
 
 use std::io;
 use std::net::SocketAddr;

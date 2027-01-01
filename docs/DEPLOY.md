@@ -215,6 +215,20 @@ in `/var/lib/turaes/agent.token` (`TURAES_AGENT_TOKEN_FILE`).
 node by hand run `turaes server reset-agent <name>` first. An agent whose token
 is rejected exits, and systemd restarts it to register again.
 
+An agent records the apps it installed in `agent.apps.json` next to the token.
+When an app is deleted or moved to another server, the agent stops it and
+removes its unit, binary and env file at the next poll; the app's state
+directory stays. An agent that registers as a new server, for example after the
+control plane was rebuilt, leaves earlier apps running and no longer manages
+them.
+
+Deploy, rollback, stop, start and restart reach a worker the same way: the
+control plane stores what it wants and the agent acts at its next poll, so the
+dashboard shows the result a little later. A stopped app stays stopped when the
+worker reboots. Changed variables and resource limits apply at the next deploy,
+which may be of the same build. Update agents together with the control plane:
+an older agent ignores stop, start and restart.
+
 #### Transport security
 
 gRPC binds `0.0.0.0` by default so existing fleets keep working, but it then
@@ -400,13 +414,95 @@ tar czf /var/backups/turaes-state-$(date +%F).tgz /var/lib/turaes  # state root
 ```
 
 Copy snapshots off the box for real DR (a host loss still takes everything
-with it). To restore:
+with it); [R2](#cloudflare-r2-off-server-copies) does this for you. To restore:
 
 ```bash
 systemctl stop turaes
 turaes restore /var/lib/turaes/backups/turaes-<timestamp>.db --force
 systemctl start turaes
 ```
+
+### Cloudflare R2 (off-server copies)
+
+Optional. Keeps a copy of every deployed or released artifact and of the nightly
+snapshots in a Cloudflare R2 bucket.
+
+1. Create a **private** bucket, then an R2 API token with *Object Read & Write*
+   limited to that bucket.
+2. Add to `/etc/turaes/turaes.env` and restart turaes:
+
+   ```bash
+   TURAES_R2_ENDPOINT=https://<account id>.r2.cloudflarestorage.com
+   TURAES_R2_BUCKET=<bucket>
+   TURAES_R2_ACCESS_KEY_ID=...
+   TURAES_R2_SECRET_ACCESS_KEY=...
+   ```
+
+3. Check it: `turaes doctor` lists, writes and deletes a test object (`check.r2`).
+
+How it behaves:
+
+- **Uploads run in the background**, about once a minute. Pushes and deploys do
+  not wait for R2. Existing artifacts are uploaded after the first start.
+  Repeated failures raise the `r2.sync` alert.
+- **Local copies unused for `TURAES_R2_CACHE_DAYS`** (default 30, `0` = never)
+  are deleted once R2 confirms it has them. A later deploy or rollback downloads
+  the build again and verifies its hash. If R2 is down at that moment, that one
+  deploy fails; running apps are not affected.
+- **Agents still download through turaes**, so worker nodes need no R2 keys.
+- **`turaes gc`** also deletes unreferenced artifacts from R2.
+- **Backups**: the newest `TURAES_R2_BACKUP_RETAIN` (default 14) nightly and
+  manual snapshots. Pre-migration snapshots stay local.
+- **One prefix per install.** Two installs sharing `TURAES_R2_PREFIX` would
+  delete each other's files.
+
+Restore after losing the server (install turaes, set the same env file, then):
+
+```bash
+systemctl stop turaes
+turaes backup --list-remote
+turaes restore r2:latest --force      # or r2:turaes-<timestamp>.db
+systemctl start turaes
+```
+
+Keep `TURAES_JWT_SECRET` somewhere outside the server **and** outside the
+bucket. Snapshots hold app variables encrypted with it, and they cannot be read
+without it.
+
+### Build store (deploy on every merge)
+
+For a control plane that CI cannot reach. `turaes builds` runs on any public
+host, CI uploads to it, and the control plane asks it for new builds once a
+minute.
+
+1. On the public host: put the turaes binary in `/usr/local/bin`, fill in
+   `/etc/turaes/builds.env` from `deploy/builds.env.example`, install
+   `deploy/turaes-builds.service`, and put `deploy/nginx-builds.conf` in front.
+2. In the dashboard, create the app with **Builds from GitHub**, or turn that on
+   under Settings for an existing app. The store's read token is asked for once.
+   The same on the command line: `turaes app follow <app> --url https://builds.example.com
+   --token-file <file>`. Without options it shows the last result; `--off` stops.
+3. In the app's repository, a workflow with `permissions: id-token: write`:
+
+   ```bash
+   token=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+     "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://builds.example.com" | jq -r .value)
+   curl -fsS -T ./myapp -H "Authorization: Bearer $token" \
+     -H "x-sha256: $(sha256sum myapp | cut -d' ' -f1)" https://builds.example.com/v1/myapp
+   ```
+
+CI stores no secret: GitHub signs who is asking, and only the configured
+repository, branch and workflow file are accepted. The store keeps the newest 20
+builds per app and cannot deploy anything itself.
+
+For an app that follows a store, **Deploy** (and `turaes app deploy`) repeats the
+build in use with the current variables and limits. To run another build, choose
+it on the Deployments tab.
+
+Each build gets one attempt. If a worker reports that it does not answer its
+health check, the previous build is deployed again. Database changes a build
+made are not undone. Builds do not start an app that was stopped; the newest one
+is deployed after it is started again.
 
 ### Rotate the platform secret
 

@@ -118,3 +118,10 @@ docs/                   ARCHITECTURE, ROADMAP, MILESTONES, API, DEPLOY
   a new snapshot — never mutate in place.
 - Visitor series are best-effort (headers are spoofable); never store raw
   identifiers.
+
+## Local machine safety (MANDATORY)
+
+- **Never run a container with `--privileged` and systemd or `/sbin/init`** on
+  the developer's desktop. It gets the host's real devices, including `tty1`,
+  and ends the desktop session (happened 2026-12-31).
+- Test systemd units and server setup scripts in a VM (KVM/libvirt) instead.

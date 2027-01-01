@@ -60,8 +60,10 @@ barely surfaced.
 | Route | View |
 |---|---|
 | `#/apps` | Applications |
-| `#/apps/:id/:tab` | App detail — `overview` / `deployments` / `environment` / `logs` / `settings` |
-| `#/catalog` | Catalog — org apps plus one-click starter templates (`?template=` prefills the create wizard) |
+| `#/apps/new` | Create wizard (`?template=<slug>` prefills it from the Catalog; the draft survives Back/Forward in memory) |
+| `#/apps/:id/:tab` | App detail — `overview` / `logs` / `deployments` / `activity` / `environment` / `settings` |
+| `#/alerts` | Firing and resolved alerts, with manual resolve |
+| `#/catalog` | Catalog — org apps plus one-click starter templates |
 | `#/servers` | Servers |
 | `#/servers/:id` | Server detail (agent status + its apps) |
 
@@ -78,7 +80,7 @@ Hand-rolled hash router (`lib/router.js`), deep-link/back/refresh safe.
 - **Recognition over recall:** server names not ids; runtime/placement as
   selects; copyable build ids.
 - **A11y (WCAG 2.1 AA):** interactive rows as `<a>`/`<button>`, `:focus-visible`,
-  `role="tablist"`, charts with `role="img"` + `<title>`/hidden table, status
+  app sections as links with `aria-current`, charts with `role="img"` + `<title>`/hidden table, status
   text+icon+colour, ≥12px text.
 
 ## Phases
@@ -97,6 +99,7 @@ Hand-rolled hash router (`lib/router.js`), deep-link/back/refresh safe.
 | **UX-3 responsive tables** | stacked resource rows (`data-label`) for all data tables under 640px, headers kept for AT | ✅ |
 | **UX-6 nav clarity** | grouped nav clusters with labeled sections + dividers, permission-aware Servers/Tokens links, fleet summary as Servers link with unavailable state, mobile menu ordered below brand row | ✅ |
 | **UX-7 nav flattening** | flat primary nav (Applications + Servers, alert badge) with Organization/Tokens/About in an avatar account menu; single fleet status pill (API-down wins); org switcher with labeled `slug — role`; SVG theme icon with `aria-pressed`; explicit nav hover/active; controls stay on the top row on mobile | 🔄 |
+| **UX-8 flow & navigation** | settings edits survive polls and validation errors; failed refreshes keep the last data with a note; app/server/alert lists poll; URL-driven time range; `#/apps/new` and `#/alerts` routes; one-line alert banner; controls follow role and app state; next-step prompts (first deploy, env change, new server); server actions moved to server detail; no page overflow at 390px | ✅ |
 
 ## Parked backlog (deferred deliberately, not forgotten)
 

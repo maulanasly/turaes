@@ -30,6 +30,10 @@ function parseRangeParam(query) {
   }
 }
 
+function templateParam(query) {
+  return new URLSearchParams(query || "").get("template") || "";
+}
+
 export function parseRoute(hash) {
   const raw = String(hash || "").replace(/^#/, "");
   const qIndex = raw.indexOf("?");
@@ -37,7 +41,17 @@ export function parseRoute(hash) {
   const query = qIndex >= 0 ? raw.slice(qIndex + 1) : "";
   const parts = path.split("/").filter(Boolean);
   if (parts.length === 0 || (parts[0] === "apps" && !parts[1])) {
-    return { view: "apps" };
+    // `#/apps?template=` is the pre-wizard-route Catalog link; keep it working.
+    const template = templateParam(query);
+    return template ? { view: "newapp", template } : { view: "apps" };
+  }
+  // App ids are UUIDs, so "new" can never shadow a real app.
+  if (parts[0] === "apps" && parts[1] === "new") {
+    const template = templateParam(query);
+    return template ? { view: "newapp", template } : { view: "newapp" };
+  }
+  if (parts[0] === "alerts") {
+    return { view: "alerts" };
   }
   if (parts[0] === "servers") {
     return parts[1] ? { view: "server", id: parts[1] } : { view: "servers" };
@@ -67,6 +81,10 @@ export function parseRoute(hash) {
 
 export function pathFor(route) {
   if (!route || route.view === "apps") return "#/apps";
+  if (route.view === "newapp") {
+    return `#/apps/new${route.template ? `?template=${encodeURIComponent(route.template)}` : ""}`;
+  }
+  if (route.view === "alerts") return "#/alerts";
   if (route.view === "servers") return "#/servers";
   if (route.view === "catalog") return "#/catalog";
   if (route.view === "server") return `#/servers/${route.id}`;

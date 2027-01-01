@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   KINDS, STEPS, FIELD_STEPS, emptyDraft, applyTemplate, kindInfo, stepError, stepErrors, buildPayload, reviewGroups,
-  createConsequences, deployConsequences, restartConsequences, stopConsequences,
+  buildsSummary, parseEnvLines, usesBuilds, unfollowConsequences, workflowExample, createConsequences, deployConsequences, restartConsequences, stopConsequences,
   startConsequences, rollbackConsequences, lifecycleSummary, mapIssuesToFields,
   validateCommandLines, parseCommandArgv, textPatch, argvPatch,
 } from "../../static/js/lib/appForm.js";
@@ -190,6 +190,14 @@ test("lifecycle consequences are always explained", () => {
   assert.match(lifecycleSummary({ kind: "worker" }), /no HTTP route/);
 });
 
+test("an app that follows builds says so", () => {
+  const builds = { url: "https://builds.example.com", last_result: "build 4 (abc1234): running", checked_at: "2026-01-01 00:00:00" };
+  assert.equal(buildsSummary(builds),
+    "New builds from builds.example.com deploy by themselves. Last result: build 4 (abc1234): running.");
+  assert.match(buildsSummary({ ...builds, checked_at: null }), /Not checked yet/);
+  assert.match(deployConsequences({ kind: "service" }, builds).join(" "), /still deploy by themselves/);
+});
+
 test("applyTemplate overlays known draft fields and validates kind", () => {
   const d = emptyDraft("s1");
   const applied = applyTemplate(d, { kind: "static", port: 8001, description: "Docs", bogus: 1 });
@@ -211,4 +219,62 @@ test("applyTemplate ignores bad kinds and non-objects", () => {
   applyTemplate(d2, { server_id: "elsewhere", port: "8000" });
   assert.equal(d2.server_id, "local");
   assert.equal(d2.port, "8000");
+});
+
+test("placement changes are detected, other edits are not", async () => {
+  const { placementChanged } = await import("../../static/js/lib/appForm.js");
+  const app = { kind: "service", port: 8000, server_id: "local", runtime: "systemd" };
+  const same = { port: 8000, server_id: "local", runtime: "systemd", domain: "new.test" };
+  assert.equal(placementChanged(app, same), false);
+  assert.equal(placementChanged(app, { ...same, port: 8001 }), true);
+  assert.equal(placementChanged(app, { ...same, server_id: "w1" }), true);
+  assert.equal(placementChanged(app, { ...same, runtime: "proc" }), true);
+  // Workers have no port field, so the form submits 0 for it.
+  assert.equal(placementChanged({ ...app, kind: "worker", port: 1 }, { ...same, port: 0 }), false);
+});
+
+test("an app can take builds from GitHub instead of a binary", () => {
+  const d = {
+    ...emptyDraft("w1"), name: "shop", launchMode: "builds", port: "8000", args: "serve",
+    builds_url: " https://builds.example.com ", env: "A=1\n# note\n\nB=x=y # kept",
+  };
+  assert.deepEqual(stepErrors(d, 1), {});
+  assert.deepEqual(stepErrors(d, 2), {});
+  const payload = buildPayload(d);
+  assert.deepEqual(payload.builds, { url: "https://builds.example.com" });
+  assert.deepEqual(payload.env, { A: "1", B: "x=y # kept" });
+  assert.equal(payload.args, "serve");
+  assert.equal("binary_path" in payload, false);
+  assert.equal(buildPayload({ ...d, builds_token: "t" }).builds.token, "t");
+  assert.match(stepErrors({ ...d, builds_url: "http://x" }, 1).builds_url, /https/);
+
+  // The review names variables without their values.
+  const review = JSON.stringify(reviewGroups(d, "w1"));
+  assert.match(review, /Builds from GitHub/);
+  assert.match(review, /A, B/);
+  assert.doesNotMatch(review, /x=y/);
+
+  // Only web services can, whatever the draft remembers.
+  assert.equal(usesBuilds({ ...d, kind: "worker" }), false);
+  assert.match(createConsequences("service", "", { builds: true }).join(" "), /within about a minute/);
+  assert.match(workflowExample("shop", d.builds_url), /STORE: https:\/\/builds\.example\.com\n/);
+  assert.match(unfollowConsequences({ binary_path: "/srv/shop" }).join(" "), /\/srv\/shop/);
+});
+
+test("variable lines report the line, never its content", () => {
+  assert.equal(parseEnvLines("OK=1\nhunter2").error, "Line 2 must look like NAME=value.");
+  assert.match(parseEnvLines("A=1\nA=2").error, /set twice/);
+  assert.deepEqual(parseEnvLines("EMPTY=").vars, { EMPTY: "" });
+});
+
+test("static sites and commands are refused on other servers before submitting", () => {
+  const site = { ...emptyDraft("w1"), kind: "static", publish_dir: "/srv/x" };
+  assert.match(stepErrors(site, 2).server_id, /own server/);
+  assert.match(stepErrors({ ...emptyDraft("w1"), launchMode: "command" }, 2).server_id, /own server/);
+  assert.deepEqual(stepErrors({ ...site, server_id: "local" }, 2), {});
+});
+
+test("without the web proxy no route is promised", () => {
+  assert.doesNotMatch(createConsequences("service", "a.example", { proxy: false }).join(" "), /routes this domain/);
+  assert.match(createConsequences("service", "a.example").join(" "), /routes this domain/);
 });

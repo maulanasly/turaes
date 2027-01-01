@@ -111,8 +111,7 @@ async fn tick(
 }
 
 /// Sample this host's CPU/memory into `server_metrics` for the local node.
-/// Silent on non-Linux hosts (no `/proc`): remote capacity simply reads back
-/// as unknown until agents report host stats.
+/// Silent on non-Linux hosts (no `/proc`). Workers push their own samples.
 async fn sample_host(state: &AppState, prev: &mut Option<(u64, u64)>) {
     let Some(reading) = stats::read_host().await else {
         return;
@@ -140,7 +139,7 @@ async fn sample_host(state: &AppState, prev: &mut Option<(u64, u64)>) {
     }
 }
 
-/// Minute-bucket upsert shared by the monitor tick (and tests).
+/// Minute-bucket upsert shared by the monitor tick and agent pushes.
 pub(crate) async fn upsert_host_metrics(
     pool: &turaes_core::db::Pool,
     server_id: &str,

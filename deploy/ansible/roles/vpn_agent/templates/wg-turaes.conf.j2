@@ -1,0 +1,9 @@
+[Interface]
+Address = {{ turaes_vpn_address }}/24
+ListenPort = {{ turaes_vpn_port }}
+PostUp = wg set %i private-key /etc/wireguard/turaes.key
+
+[Peer]
+# Control plane. It dials in, so no endpoint is needed here.
+PublicKey = {{ turaes_vpn_control_pubkey }}
+AllowedIPs = {{ turaes_vpn_control_address }}/32

@@ -244,6 +244,21 @@ pub async fn push_metrics(
     let server = authenticate(state, &req.agent_token).await?;
     let minute = chrono::Utc::now().format("%Y-%m-%d %H:%M:00").to_string();
 
+    if let Some(host) = req.host {
+        if let Err(e) = crate::monitor::upsert_host_metrics(
+            &state.pool,
+            &server.id,
+            host.cpu_pct,
+            host.mem_bytes as i64,
+            host.mem_total_bytes as i64,
+            &minute,
+        )
+        .await
+        {
+            tracing::warn!(error = %e, "agent server_metrics upsert failed");
+        }
+    }
+
     for m in req.apps {
         let app_id: Option<String> =
             sqlx::query_scalar("SELECT id FROM applications WHERE name = ? AND server_id = ?")
@@ -318,10 +333,12 @@ pub async fn poll(state: &AppState, req: PollRequest) -> Result<PollResponse, St
     let server = authenticate(state, &req.agent_token).await?;
     let rows = sqlx::query(
         "SELECT a.id, a.name, a.args, p.port AS port, a.runtime, a.health_path, a.metrics_path, \
-         (SELECT artifact_hash FROM deployments d \
-          WHERE d.application_id = a.id AND artifact_hash IS NOT NULL \
-          ORDER BY rowid DESC LIMIT 1) AS artifact_hash \
+         a.desired_state, a.restart_seq, a.mem_limit_mb, a.cpu_quota_pct, \
+         d.id AS deployment_id, d.artifact_hash AS artifact_hash \
          FROM applications a JOIN app_servers p ON p.application_id = a.id \
+         LEFT JOIN deployments d ON d.rowid = \
+          (SELECT max(rowid) FROM deployments \
+           WHERE application_id = a.id AND artifact_hash IS NOT NULL) \
          WHERE p.server_id = ?",
     )
     .bind(&server.id)
@@ -351,6 +368,23 @@ pub async fn poll(state: &AppState, req: PollRequest) -> Result<PollResponse, St
                 .map_err(internal)?
                 .unwrap_or_default(),
             env: env.into_iter().collect(),
+            deployment_id: row
+                .try_get::<Option<String>, _>("deployment_id")
+                .map_err(internal)?
+                .unwrap_or_default(),
+            stopped: row
+                .try_get::<String, _>("desired_state")
+                .map_err(internal)?
+                == "stopped",
+            restart_seq: row.try_get::<i64, _>("restart_seq").map_err(internal)? as u64,
+            mem_limit_mb: row
+                .try_get::<Option<i64>, _>("mem_limit_mb")
+                .map_err(internal)?
+                .unwrap_or_default() as u64,
+            cpu_quota_pct: row
+                .try_get::<Option<i64>, _>("cpu_quota_pct")
+                .map_err(internal)?
+                .unwrap_or_default() as u32,
         });
     }
     Ok(PollResponse { apps })
@@ -393,16 +427,23 @@ pub async fn report(state: &AppState, req: ReportRequest) -> Result<ReportRespon
         .await
         .map_err(internal)?;
 
-    sqlx::query(
-        "UPDATE deployments SET status = ?, log = ?, finished_at = datetime('now') \
-         WHERE id = (SELECT id FROM deployments WHERE application_id = ? ORDER BY rowid DESC LIMIT 1)",
-    )
-    .bind(&req.status)
-    .bind(&req.message)
-    .bind(&app_id)
-    .execute(&state.pool)
-    .await
-    .map_err(internal)?;
+    // Health and stop/start reports carry no build and leave the deployment
+    // history alone. Older agents name the build but not the deployment.
+    if !req.deployment_id.is_empty() || !req.artifact_hash.is_empty() {
+        sqlx::query(
+            "UPDATE deployments SET status = ?, log = ?, finished_at = datetime('now') \
+             WHERE application_id = ? AND id = coalesce(nullif(?, ''), \
+              (SELECT id FROM deployments WHERE application_id = ? ORDER BY rowid DESC LIMIT 1))",
+        )
+        .bind(&req.status)
+        .bind(&req.message)
+        .bind(&app_id)
+        .bind(&req.deployment_id)
+        .bind(&app_id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal)?;
+    }
 
     tracing::info!(server = %server.name, app = %req.app_name, status = %req.status, "agent reported");
     // A reported status flips routability (stopped/failed park the host);

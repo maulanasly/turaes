@@ -148,7 +148,10 @@ roles yield `403`.
 | Method | Path | Role | Description |
 |---|---|---|---|
 | `GET` | `/api/v1/orgs/{org}/apps` | viewer | List the org's applications |
-| `POST` | `/api/v1/orgs/{org}/apps` | admin | Create an application (`201`) |
+| `POST` | `/api/v1/orgs/{org}/apps` | admin | Create an application (`201`). `env` (`{"NAME":"value"}`) is stored with it. `builds` (`{url, token?}`, operators only) replaces `binary_path` and makes it follow a build store |
+| `GET` | `/api/v1/orgs/{org}/build-stores` | operator | Build stores in use; their `token` can be left out |
+| `PUT` | `/api/v1/orgs/{org}/apps/{id}/builds` | operator | Follow a build store: `{url, token?}` |
+| `DELETE` | `/api/v1/orgs/{org}/apps/{id}/builds` | operator | Stop following; the app keeps its current build |
 | `POST` | `/api/v1/orgs/{org}/apps/preflight` | admin | Validate a draft without writing (`200` always; `ok:false` when `errors` is non-empty; pass `app_id` to preview an edit) |
 | `GET` | `/api/v1/orgs/{org}/apps/{id}` | viewer | Fetch one |
 | `PATCH` | `/api/v1/orgs/{org}/apps/{id}` | admin | Edit fields + placement; port/server/runtime changes reset the slot pointer and answer a redeploy note |
@@ -412,7 +415,8 @@ organization; see [Identity](#identity)).
 
 SSH keys are sealed at rest and never returned. Capacity is the control plane
 sampling its own host (`cpu_pct` normalised 0–100, `mem_bytes`/`mem_total_bytes`);
-remote nodes report no host stats yet, so their capacity reads back as `null`.
+workers push the same sample through their agent. It is `null` until a node has
+reported once.
 See [PLAN-MULTINODE.md](./PLAN-MULTINODE.md).
 
 ## Conventions

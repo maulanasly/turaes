@@ -148,7 +148,7 @@ pub async fn drain_outbox(state: &AppState) {
 
 /// Fire `key` unless already firing, then notify.
 #[allow(clippy::too_many_arguments)]
-async fn fire(
+pub(crate) async fn fire(
     state: &AppState,
     org_id: Option<&str>,
     severity: &str,
@@ -233,7 +233,7 @@ pub async fn queue_resolved(state: &AppState, id: &str) {
 }
 
 /// Resolve the firing row for `key` and queue its resolution event.
-async fn resolve(state: &AppState, key: &str) {
+pub(crate) async fn resolve(state: &AppState, key: &str) {
     let row: Option<(String, String, String, String, Option<String>)> = match sqlx::query_as(
         "SELECT id, severity, kind, subject, detail FROM alerts WHERE key = ? AND status = 'firing'",
     )

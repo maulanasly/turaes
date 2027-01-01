@@ -46,9 +46,6 @@ pub async fn download(
     .execute(&state.pool)
     .await;
 
-    if !state.artifacts.has(&hash) {
-        return Err(Error::NotFound(format!("artifact {hash}")));
-    }
     // Tenancy: the hash must serve this server — pinned by one of its
     // deployments or releases. A bare store hit is not enough; agents must
     // not exfiltrate other tenants' pre-deploy blobs. Same 404 either way
@@ -73,6 +70,9 @@ pub async fn download(
     .fetch_one(&state.pool)
     .await?;
     if serves == 0 {
+        return Err(Error::NotFound(format!("artifact {hash}")));
+    }
+    if !crate::remote::ensure_local(&state, &hash).await? {
         return Err(Error::NotFound(format!("artifact {hash}")));
     }
     let path = state.artifacts.path_for(&hash)?;

@@ -3,8 +3,8 @@
 //! A blob is *referenced* when its hash appears as `deployments.artifact_hash`
 //! (or the never-written `previous_artifact`, included defensively) or is
 //! pinned by the registry metadata table. Anything else under
-//! else under `{artifact_dir}/sha256/` is unreachable — rollback can never
-//! name it — and is safe to delete. Two guards keep collection conservative:
+//! `{artifact_dir}/sha256/` is unreachable — rollback can never name it — and
+//! is safe to delete. Two guards keep collection conservative:
 //! files younger than a grace period are skipped (a deploy stores the blob
 //! *before* writing its deployment row), as are non-regular files. Crashed
 //! uploads leave `.tmp-*` files behind; stale ones are swept too.
@@ -16,6 +16,7 @@ use std::time::{Duration, SystemTime};
 use turaes_core::Result;
 
 use crate::audit;
+use crate::remote;
 use crate::state::AppState;
 
 /// Minimum file age before it becomes collectible.
@@ -39,12 +40,16 @@ pub struct GcReport {
     pub blobs_kept: usize,
     /// Expired unpinned artifact metadata rows deleted.
     pub rows_expired: usize,
+    /// Artifacts deleted from R2.
+    pub remote_removed: usize,
 }
 
 /// Hashes any deployment row still names, plus every blob a release pins
 /// (primary artifact + bundle `files_json` members). Yanked releases keep
-/// their rows, so yanked bytes stay pinned by design.
-async fn referenced_hashes(state: &AppState) -> Result<HashSet<String>> {
+/// their rows, so yanked bytes stay pinned by design. Metadata rows inside the
+/// orphan window count too: a push may be released days later, and another
+/// organization may have pushed the same bytes.
+pub(crate) async fn referenced_hashes(state: &AppState) -> Result<HashSet<String>> {
     let mut rows: Vec<Option<String>> = sqlx::query_scalar(
         "SELECT artifact_hash FROM deployments WHERE artifact_hash IS NOT NULL \
          UNION \
@@ -58,6 +63,12 @@ async fn referenced_hashes(state: &AppState) -> Result<HashSet<String>> {
     .fetch_all(&state.pool)
     .await?;
     rows.extend(release_hashes);
+    let recent: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT hash FROM artifacts WHERE created_at >= datetime('now', ?)")
+            .bind(format!("-{ORPHAN_DAYS} days"))
+            .fetch_all(&state.pool)
+            .await?;
+    rows.extend(recent);
     let files: Vec<Option<String>> = sqlx::query_scalar(
         "SELECT files_json FROM releases WHERE files_json IS NOT NULL AND files_json != ''",
     )
@@ -156,13 +167,14 @@ pub fn store_usage(artifact_dir: &str) -> (usize, u64) {
 pub async fn collect_artifacts(state: &AppState, dry_run: bool) -> Result<GcReport> {
     let referenced = referenced_hashes(state).await?;
     let dir = PathBuf::from(&state.cfg.runtime.artifact_dir).join("sha256");
+    // No local store yet is not a reason to skip R2 and expired rows.
     let entries = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(GcReport::default()),
+        Ok(entries) => Some(entries),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(turaes_core::Error::Io(e)),
     };
     let mut report = GcReport::default();
-    for entry in entries.filter_map(|e| e.ok()) {
+    for entry in entries.into_iter().flatten().filter_map(|e| e.ok()) {
         let path = entry.path();
         let meta = match entry.metadata() {
             Ok(m) if m.is_file() => m,
@@ -207,12 +219,27 @@ pub async fn collect_artifacts(state: &AppState, dry_run: bool) -> Result<GcRepo
     let (rows_expired, orphan_bytes) = expire_orphans(state, &referenced, dry_run).await?;
     report.rows_expired = rows_expired;
     report.bytes_freed += orphan_bytes;
-    if !dry_run && (report.blobs_removed > 0 || report.tmps_swept > 0 || report.rows_expired > 0) {
+    for hash in remote::unreferenced(state, &referenced).await? {
+        if !dry_run {
+            if let Err(e) = remote::delete_artifact(state, &hash).await {
+                tracing::warn!(%hash, error = %e, "failed to delete artifact from R2");
+                continue;
+            }
+        }
+        report.remote_removed += 1;
+    }
+    if !dry_run
+        && (report.blobs_removed > 0
+            || report.tmps_swept > 0
+            || report.rows_expired > 0
+            || report.remote_removed > 0)
+    {
         let meta = serde_json::json!({
             "blobs_removed": report.blobs_removed,
             "bytes_freed": report.bytes_freed,
             "tmps_swept": report.tmps_swept,
             "rows_expired": report.rows_expired,
+            "remote_removed": report.remote_removed,
         })
         .to_string();
         audit::record(
