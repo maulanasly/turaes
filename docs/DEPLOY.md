@@ -227,7 +227,11 @@ control plane stores what it wants and the agent acts at its next poll, so the
 dashboard shows the result a little later. A stopped app stays stopped when the
 worker reboots, as it does on the control plane's own host. Changed variables and resource limits apply at the next deploy,
 which may be of the same build. Update agents together with the control plane:
-an older agent ignores stop, start and restart.
+an older agent ignores stop, start and restart, and sends no logs.
+
+The Logs tab also works for apps on workers. The agent keeps a connection open
+to the control plane and sends an app's lines over it only while somebody has
+the tab open. The control plane passes them on and stores nothing.
 
 #### Transport security
 

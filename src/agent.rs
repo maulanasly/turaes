@@ -66,6 +66,10 @@ impl Installed {
         }
     }
 
+    pub(crate) fn runtime_of(&self, app: &str) -> Option<&str> {
+        self.apps.get(app).map(String::as_str)
+    }
+
     async fn save(&self, path: &Path) {
         let body = serde_json::to_string(self).unwrap_or_default();
         if let Err(e) = write_private(path, &body).await {
@@ -189,6 +193,16 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
     let mut host_cpu: Option<(u64, u64)> = None;
     let installed_path = token_path.with_extension("apps.json");
     let mut installed = Installed::load(&installed_path, &registered.server_id).await;
+    side.spawn(
+        crate::logs::Source {
+            cfg: cfg.clone(),
+            client: client.clone(),
+            agent_token: agent_token.clone(),
+            server_id: registered.server_id.clone(),
+            installed: installed_path.clone(),
+        }
+        .run(),
+    );
 
     // Web addresses are set up on the side; dropping the set stops them.
     let (wants, wanted) = tokio::sync::watch::channel(None);

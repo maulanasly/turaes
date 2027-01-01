@@ -50,6 +50,33 @@ impl ControlService {
 
 #[tonic::async_trait]
 impl Control for ControlService {
+    type LogsStream = futures::stream::BoxStream<'static, Result<pb::LogAsk, Status>>;
+
+    async fn logs(
+        &self,
+        req: Request<tonic::Streaming<pb::LogPart>>,
+    ) -> Result<Response<Self::LogsStream>, Status> {
+        let mut parts = req.into_inner();
+        let first = parts
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("nothing was sent"))?;
+        let server = authenticate(&self.state, &first.agent_token).await?;
+        let hub = self.state.logs.clone();
+        let (conn, asks) = hub.connect(&server.id);
+        tokio::spawn(async move {
+            while let Ok(Some(part)) = parts.message().await {
+                hub.deliver(conn, part);
+            }
+            hub.disconnect(conn);
+        });
+        let asks = futures::stream::unfold(asks, |mut asks| async {
+            let ask = asks.recv().await?;
+            Some((Ok(ask), asks))
+        });
+        Ok(Response::new(Box::pin(asks)))
+    }
+
     async fn register(
         &self,
         req: Request<RegisterRequest>,
@@ -695,6 +722,11 @@ pub async fn heartbeat(
     })
 }
 
+/// Notice a peer that vanished without closing the connection. The wait is long
+/// because a backup on a slow line can hold up the answer.
+const KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(30);
+const KEEPALIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Run the gRPC control server until the process exits.
 pub async fn serve(state: AppState) -> turaes_core::Result<()> {
     let grpc = &state.cfg.grpc;
@@ -717,6 +749,8 @@ pub async fn serve(state: AppState) -> turaes_core::Result<()> {
         None
     };
     let router = tonic::transport::Server::builder()
+        .http2_keepalive_interval(Some(KEEPALIVE))
+        .http2_keepalive_timeout(Some(KEEPALIVE_WAIT))
         .add_service(ControlServer::new(ControlService::new(state)));
     tracing::info!(%addr, tls, "gRPC control listening");
     let result = match tls_cfg {
@@ -744,7 +778,10 @@ pub async fn connect(
     let fail = |e: &dyn std::fmt::Display| {
         turaes_core::Error::Internal(format!("failed to connect to {url}: {e}"))
     };
-    let endpoint = Endpoint::from_shared(url.to_string()).map_err(|e| fail(&e))?;
+    let endpoint = Endpoint::from_shared(url.to_string())
+        .map_err(|e| fail(&e))?
+        .http2_keep_alive_interval(KEEPALIVE)
+        .keep_alive_timeout(KEEPALIVE_WAIT);
     let ca_path = ca_path.filter(|p| !p.is_empty());
     let channel = if url.starts_with("https://") {
         let cfg = crate::grpc_tls::client_config(ca_path)?;

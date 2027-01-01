@@ -1,64 +1,80 @@
 //! Live log streaming over WebSocket.
 //!
-//! Local apps stream `journalctl -f` (systemd) or `tail -f` (proc). Remote apps
-//! are not supported here yet (agent log streaming is a later N-phase).
+//! Local apps stream `journalctl -f` (systemd) or `tail -f` (proc). For apps on
+//! other servers the agent there does the same and sends the lines here.
 
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::response::Response;
 use axum::Extension;
 use futures::{SinkExt, StreamExt};
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
 
 use turaes_core::config::Config;
 use turaes_core::models::Application;
 use turaes_core::{Error, Result};
 
 use crate::authz::{self, CurrentUser, Role};
+use crate::logs::{self, why, Tail, Viewing};
 use crate::routes::apps::fetch_org_app;
 use crate::state::AppState;
 
-/// Program + args used to follow an app's logs.
+/// Program + args used to follow the log of an app on this host.
 pub fn log_argv(cfg: &Config, app: &Application) -> (String, Vec<String>) {
-    match app.runtime.as_str() {
-        "proc" => {
-            let log = format!("{}/{}/{}.log", cfg.runtime.state_dir, app.name, app.name);
-            (
-                turaes_runtime::tools::TAIL.into(),
-                vec!["-n".into(), "50".into(), "-f".into(), log],
-            )
+    // Blue/green units are named `{name}-a` / `{name}-b`; the bare
+    // `{name}.service` never exists, and journalctl matches nothing
+    // for it (empty stream, no error). Tail the active slot, derived
+    // from active_port the same way cutover does; before the first
+    // deploy (active_port None) cover both slots plus the legacy
+    // bare name: journalctl ignores units with no entries.
+    let offset = cfg.runtime.slot_offset as i64;
+    let slots: &[&str] = match app.active_port {
+        Some(ap) if ap == app.port + offset => &["-b"],
+        Some(_) => &["-a"],
+        None => &["", "-a", "-b"],
+    };
+    let units: Vec<String> = slots
+        .iter()
+        .map(|slot| format!("{}{slot}.service", app.name))
+        .collect();
+    logs::follow_argv(cfg, &app.runtime, &app.name, &units)
+}
+
+/// Where the lines come from.
+enum Source {
+    Local(Box<Tail>),
+    Remote(Viewing),
+}
+
+impl Source {
+    async fn open(state: &AppState, app: &Application) -> std::result::Result<Self, &'static str> {
+        if app.server_id == "local" {
+            let (program, args) = log_argv(&state.cfg, app);
+            return Tail::start(&program, &args)
+                .map(|tail| Self::Local(Box::new(tail)))
+                .map_err(|e| {
+                    tracing::warn!(%program, error = %e, "cannot read logs");
+                    why::ENDED
+                });
         }
-        _ => {
-            // Blue/green units are named `{name}-a` / `{name}-b`; the bare
-            // `{name}.service` never exists, and journalctl matches nothing
-            // for it (empty stream, no error). Tail the active slot, derived
-            // from active_port the same way cutover does; before the first
-            // deploy (active_port None) cover both slots plus the legacy
-            // bare name — journalctl ignores units with no entries.
-            let offset = cfg.runtime.slot_offset as i64;
-            let units: Vec<String> = match app.active_port {
-                Some(ap) if ap == app.port + offset => {
-                    vec![format!("{}-b.service", app.name)]
-                }
-                Some(_) => vec![format!("{}-a.service", app.name)],
-                None => vec![
-                    format!("{}.service", app.name),
-                    format!("{}-a.service", app.name),
-                    format!("{}-b.service", app.name),
-                ],
-            };
-            let mut args = Vec::with_capacity(units.len() * 2 + 6);
-            for u in units {
-                args.push("-u".to_string());
-                args.push(u);
+        let opened = state.logs.open(&app.server_id, &app.name);
+        if opened.is_err() {
+            let status: Option<String> =
+                sqlx::query_scalar("SELECT status FROM servers WHERE id = ?")
+                    .bind(&app.server_id)
+                    .fetch_optional(&state.pool)
+                    .await
+                    .unwrap_or_default();
+            if status.as_deref() == Some("offline") {
+                return Err(why::OFFLINE);
             }
-            args.extend(
-                ["-f", "-n", "50", "--no-pager", "-o", "short-iso"]
-                    .iter()
-                    .map(|s| s.to_string()),
-            );
-            (turaes_runtime::tools::JOURNALCTL.into(), args)
+        }
+        opened.map(Self::Remote)
+    }
+
+    async fn next(&mut self) -> std::result::Result<String, String> {
+        match self {
+            Self::Local(tail) => tail.next().await.ok_or_else(|| why::ENDED.into()),
+            Self::Remote(viewing) => viewing.next().await,
         }
     }
 }
@@ -86,7 +102,6 @@ pub async fn stream(
             ));
         }
     }
-    let cfg = state.cfg.clone();
     let _ = crate::audit::record(
         &state,
         Some(&org_id),
@@ -98,7 +113,7 @@ pub async fn stream(
         None,
     )
     .await;
-    Ok(ws.on_upgrade(move |socket| pump(cfg, app, socket)))
+    Ok(ws.on_upgrade(move |socket| pump(state, app, socket)))
 }
 
 /// Whether a WS `Origin` value matches the dashboard origin (scheme, host,
@@ -119,74 +134,59 @@ fn origin_allowed(origin: &str, app_origin: &str) -> bool {
     }
 }
 
-async fn pump(cfg: std::sync::Arc<Config>, app: Application, socket: WebSocket) {
+async fn pump(state: AppState, app: Application, socket: WebSocket) {
     /// Idle streams (no output, no client activity) close with a notice
     /// instead of holding a child process open forever.
     const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+    /// Close code for "no more lines"; the reason is one of `logs::why`.
+    const NO_LINES: u16 = 4000;
     let (mut sender, mut receiver) = socket.split();
+    let close = |why: String| {
+        Message::Close(Some(CloseFrame {
+            code: NO_LINES,
+            reason: why.into(),
+        }))
+    };
 
-    if app.server_id != "local" {
-        let _ = sender
-            .send(Message::Text(
-                "remote logs are not supported yet (agent log streaming pending)".into(),
-            ))
-            .await;
-        return;
-    }
-
-    let (program, args) = log_argv(&cfg, &app);
-    let child = Command::new(&program)
-        .args(&args)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    let mut child = match child {
-        Ok(child) => child,
-        Err(e) => {
-            let _ = sender
-                .send(Message::Text(
-                    format!("failed to start {program}: {e}").into(),
-                ))
-                .await;
+    let mut source = match Source::open(&state, &app).await {
+        Ok(source) => source,
+        Err(why) => {
+            let _ = sender.send(close(why.into())).await;
             return;
         }
     };
-
-    if let Some(stdout) = child.stdout.take() {
-        let mut lines = BufReader::new(stdout).lines();
-        let mut idle = Box::pin(tokio::time::sleep(IDLE_TIMEOUT));
-        let deadline = || tokio::time::Instant::now() + IDLE_TIMEOUT;
-        loop {
-            tokio::select! {
-                incoming = receiver.next() => {
-                    // Client closed (or sent something); either way, stop.
-                    if incoming.is_none() { break; }
-                    idle.as_mut().reset(deadline());
-                }
-                line = lines.next_line() => {
-                    match line {
-                        Ok(Some(text)) => {
-                            idle.as_mut().reset(deadline());
-                            if sender.send(Message::Text(text.into())).await.is_err() {
-                                break;
-                            }
+    let mut idle = Box::pin(tokio::time::sleep(IDLE_TIMEOUT));
+    let deadline = || tokio::time::Instant::now() + IDLE_TIMEOUT;
+    loop {
+        tokio::select! {
+            incoming = receiver.next() => {
+                if !matches!(incoming, Some(Ok(_))) { break; }
+                idle.as_mut().reset(deadline());
+            }
+            line = source.next() => {
+                match line {
+                    Ok(text) => {
+                        idle.as_mut().reset(deadline());
+                        if sender.send(Message::Text(text.into())).await.is_err() {
+                            break;
                         }
-                        _ => break,
+                    }
+                    Err(why) => {
+                        let _ = sender.send(close(why)).await;
+                        break;
                     }
                 }
-                _ = &mut idle => {
-                    let _ = sender
-                        .send(Message::Text(
-                            "idle timeout (15m without output); reconnect to resume".into(),
-                        ))
-                        .await;
-                    break;
-                }
+            }
+            _ = &mut idle => {
+                let _ = sender
+                    .send(Message::Text(
+                        "idle timeout (15m without output); reconnect to resume".into(),
+                    ))
+                    .await;
+                break;
             }
         }
     }
-
-    let _ = child.kill().await;
 }
 
 #[cfg(test)]

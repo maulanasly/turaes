@@ -177,7 +177,7 @@ roles yield `403`.
 | `GET` | `/api/v1/orgs/{org}/apps/{id}/deployments?limit=20` | viewer | Recent deployments (log truncated to 2000 chars) |
 | `GET` | `/api/v1/orgs/{org}/deployments/{id}` | viewer | Full deployment record incl. log |
 | `GET` | `/api/v1/orgs/{org}/audit?app=&action=&limit=50` | viewer | Newest-first audit timeline (actor login resolved; `system` actions have none) |
-| `GET` | `/api/v1/orgs/{org}/apps/{id}/logs` | developer | **WebSocket** live logs (`journalctl -f` / `tail -f`; local apps only) |
+| `GET` | `/api/v1/orgs/{org}/apps/{id}/logs` | developer | **WebSocket** live logs (`journalctl -f` / `tail -f`). For an app on another server its agent sends the lines. Closes with code `4000` and a reason when there are none: `offline`, `not-connected`, `busy`, `lost`, `not-installed`, `ended` |
 | `GET` | `/api/v1/orgs/{org}/apps/{id}/env` | developer | List env var **keys** (values are never returned) |
 | `PUT` | `/api/v1/orgs/{org}/apps/{id}/env/{key}` | developer | Create (`201`) or replace (`204`) an env var (AES-256-GCM sealed) |
 | `DELETE` | `/api/v1/orgs/{org}/apps/{id}/env/{key}` | developer | Remove an env var |

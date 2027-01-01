@@ -9,48 +9,71 @@ const STABLE_MS = 10000;
 
 const MAX_LINES = 500;
 
-// `remoteServer` names the server of a non-local app. The control plane cannot
-// stream those yet, so explain where to look instead of reconnecting forever.
+// Why turaes closed the connection (src/logs.rs, `why`).
+const NO_LINES = 4000;
+const NOTES = {
+  offline: (server) => `${server} is offline. Its logs appear here when it is back.`,
+  "not-connected": (server) => `${server} is not sending logs. If this stays, update turaes on that server.`,
+  busy: (server) => `Too many people are reading logs from ${server} right now.`,
+  lost: (server) => `The connection to ${server} was lost.`,
+  "not-installed": (server) => `This app is not installed on ${server} yet. Deploy it first.`,
+  ended: () => "The log cannot be read right now.",
+};
+
+// `remoteServer` names the server of an app that runs elsewhere.
 export function LogViewer({ appId, remoteServer, height = 300 }) {
   const [lines, setLines] = useState([]);
+  const [note, setNote] = useState("");
   const [status, setStatus] = useState("connecting…");
   const [autoscroll, setAutoscroll] = useState(true);
   const preRef = useRef(null);
 
   useEffect(() => {
-    if (remoteServer) return undefined;
     let closed = false;
     let ws;
     let retry;
+    let settle;
+    const live = () => {
+      clearTimeout(settle);
+      setStatus("live");
+      setNote("");
+    };
     let delay = RETRY_MIN_MS;
-    let connectedBefore = false;
+    let seam = false;
     let openedAt = 0;
 
     // Fresh app, fresh lines: never flash the previous app's logs.
     setLines([]);
+    setNote("");
 
     const connect = () => {
       const proto = location.protocol === "https:" ? "wss" : "ws";
       ws = new WebSocket(`${proto}://${location.host}${orgPath(`/apps/${encodeURIComponent(appId)}/logs`)}`);
-      setStatus("connecting…");
       ws.onopen = () => {
-        setStatus("live");
-        // The server replays its last 50 lines on every connect; mark the seam
-        // so the repeat does not read as the app logging twice.
-        if (connectedBefore) setLines((prev) => prev.concat("--- reconnected, recent lines repeat below ---"));
-        connectedBefore = true;
+        // A refusal follows at once; waiting for it keeps the note steady.
+        settle = setTimeout(live, 500);
         openedAt = Date.now();
       };
+      let received = false;
       ws.onmessage = (ev) => {
+        // The server replays its last 50 lines on every connect; mark the seam
+        // so the repeat does not read as the app logging twice.
+        const mark = seam && !received ? ["--- reconnected, recent lines repeat below ---"] : [];
+        if (!received) live();
+        received = true;
+        seam = true;
         setLines((prev) => {
-          const next = prev.concat(String(ev.data).split("\n"));
+          const next = prev.concat(mark, String(ev.data).split("\n"));
           return next.length > MAX_LINES ? next.slice(next.length - MAX_LINES) : next;
         });
       };
       ws.onerror = () => setStatus("error");
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
+        clearTimeout(settle);
         if (closed) return;
-        setStatus("reconnecting…");
+        const say = ev.code === NO_LINES && NOTES[ev.reason];
+        setNote(say ? say(remoteServer || "This server") : "");
+        setStatus(say ? "waiting" : "reconnecting…");
         if (openedAt && Date.now() - openedAt > STABLE_MS) delay = RETRY_MIN_MS;
         openedAt = 0;
         retry = setTimeout(connect, delay);
@@ -62,6 +85,7 @@ export function LogViewer({ appId, remoteServer, height = 300 }) {
     return () => {
       closed = true;
       clearTimeout(retry);
+      clearTimeout(settle);
       if (ws) ws.close();
     };
   }, [appId, remoteServer]);
@@ -79,14 +103,6 @@ export function LogViewer({ appId, remoteServer, height = 300 }) {
     URL.revokeObjectURL(a.href);
   };
 
-  if (remoteServer) {
-    return html`
-      <div class="callout" role="note">
-        <strong>Logs are not available here for apps on other servers</strong>
-        <p class="muted small">This app runs on <span class="mono">${remoteServer}</span>. Read its logs on that server with <span class="mono">journalctl</span>.</p>
-      </div>`;
-  }
-
   return html`
     <div>
       <div class="panel-head">
@@ -98,6 +114,8 @@ export function LogViewer({ appId, remoteServer, height = 300 }) {
           <button class="btn small ghost" onClick=${download}>Download</button>
         </div>
       </div>
-      <pre class="log" style=${`max-height:${height}px`} ref=${preRef}>${lines.join("\n")}</pre>
+      ${note && html`<div class="callout" role="status">${note} <span class="muted">turaes keeps trying.</span></div>`}
+      ${status === "live" && !lines.length && html`<p class="muted">No lines yet.</p>`}
+      ${lines.length > 0 && html`<pre class="log" style=${`max-height:${height}px`} ref=${preRef}>${lines.join("\n")}</pre>`}
     </div>`;
 }

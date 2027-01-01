@@ -8741,6 +8741,35 @@ async fn agent_follows_the_whole_life_of_an_app() {
     settles(LATEST, "rad running").await;
     settles(APP, "running").await;
 
+    // Its log can be read from here, and nothing keeps reading afterwards.
+    let log = node.join("state/remoteapp/remoteapp.log");
+    std::fs::write(&log, "hello from w1\n").unwrap();
+    let within = std::time::Duration::from_secs(10);
+    let mut viewing = state.logs.open("w1", "remoteapp").unwrap();
+    let line = tokio::time::timeout(within, viewing.next()).await.unwrap();
+    assert_eq!(line, Ok("hello from w1".into()));
+    let mut elsewhere = state.logs.open("w1", "../etc").unwrap();
+    let line = tokio::time::timeout(within, elsewhere.next())
+        .await
+        .unwrap();
+    assert_eq!(line, Err(crate::logs::why::NOT_INSTALLED.into()));
+    let log = log.to_string_lossy().to_string();
+    let reading = || {
+        std::fs::read_dir("/proc").unwrap().flatten().any(|p| {
+            std::fs::read(p.path().join("cmdline"))
+                .is_ok_and(|c| String::from_utf8_lossy(&c).contains(&log))
+        })
+    };
+    assert!(reading());
+    drop(viewing);
+    for _ in 0..100 {
+        if !reading() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(!reading(), "the tail outlived its viewer");
+
     post("stop").await;
     settles(APP, "stopped").await;
     assert!(!pid_file.exists());

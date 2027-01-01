@@ -172,3 +172,11 @@ test("every form on an app's page is guarded against losing edits", () => {
     assert.ok(src.includes("markSaved("), `${file} never marks its form as saved`);
   }
 });
+
+test("the log viewer has words for every reason the server gives", () => {
+  const rust = readFileSync(new URL("../../src/logs.rs", import.meta.url), "utf8");
+  const reasons = [...rust.matchAll(/pub const \w+: &str = "([\w-]+)";/g)].map((m) => m[1]);
+  assert.ok(reasons.length >= 6);
+  const viewer = readFileSync(new URL("../../static/js/components/LogViewer.js", import.meta.url), "utf8");
+  for (const reason of reasons) assert.match(viewer, new RegExp(`^  "?${reason}"?: \\(`, "m"), reason);
+});
