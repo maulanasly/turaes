@@ -188,7 +188,7 @@ function Deployments({ deployments, onRollbackTo, rollbackNote }) {
             <td data-label="Started" class="muted">${fmtTime(d.started_at)}</td>
             <td data-label="Finished" class="muted">${fmtTime(d.finished_at)}</td>
             <td class="controls no-label">
-              ${d.artifact_hash && onRollbackTo && html`<button class="btn small" onClick=${() => onRollbackTo(d.artifact_hash)}>
+              ${d.artifact_hash && onRollbackTo && html`<button class="btn small ghost" onClick=${() => onRollbackTo(d.artifact_hash)}>
                 Roll back to this
               </button>`}
               ${d.log && html`<details><summary class="muted">log</summary><pre class="log">${d.log}</pre></details>`}

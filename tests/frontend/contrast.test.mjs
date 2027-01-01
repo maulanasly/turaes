@@ -56,7 +56,9 @@ for (const [name, t] of Object.entries(THEMES)) {
       ["ok", "bg"], ["ok", "panel"], ["ok", "panel-2"],
       ["warn", "bg"], ["warn", "panel"], ["warn", "panel-2"],
       ["bad", "bg"], ["bad", "panel"], ["bad", "panel-2"],
-      ["signal-ink", "signal"],
+      ["signal-ink", "signal"], ["signal-ink", "bad"],
+      ["bg", "warn"], ["bg", "bad"],
+      ["text", "border"],
     ];
     for (const [fg, bg] of pairs) {
       const r = ratio(t[fg], t[bg]);
@@ -68,6 +70,40 @@ for (const [name, t] of Object.entries(THEMES)) {
     for (const [fg, bg] of NON_TEXT) {
       const r = ratio(t[fg], t[bg]);
       assert.ok(r >= 3, `${name} --${fg} on --${bg} = ${r.toFixed(2)} (< 3)`);
+    }
+  });
+}
+
+// OKLab distance (x100), optionally through a Machado 2009 colour-blindness matrix.
+const VISION = {
+  normal: [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+  protanopia: [[0.152286, 1.052583, -0.204868], [0.114503, 0.786281, 0.099216], [-0.003882, -0.048116, 1.051998]],
+  deuteranopia: [[0.367322, 0.860646, -0.227968], [0.280085, 0.672501, 0.047413], [-0.01182, 0.04294, 0.968881]],
+};
+
+function oklab(hex, matrix) {
+  const rgb = [1, 3, 5].map((i) => channel(parseInt(hex.slice(i, i + 2), 16)));
+  const [r, g, b] = matrix.map((m) => Math.max(0, m[0] * rgb[0] + m[1] * rgb[1] + m[2] * rgb[2]));
+  const l = Math.cbrt(0.4122 * r + 0.5363 * g + 0.0515 * b);
+  const m = Math.cbrt(0.2119 * r + 0.6807 * g + 0.1074 * b);
+  const s = Math.cbrt(0.0883 * r + 0.2817 * g + 0.63 * b);
+  return [0.2105 * l + 0.7936 * m - 0.0041 * s, 1.978 * l - 2.4286 * m + 0.4506 * s, 0.026 * l + 0.7828 * m - 0.8087 * s];
+}
+
+function distance(a, b, matrix) {
+  const [x, y] = [oklab(a, matrix), oklab(b, matrix)];
+  return 100 * Math.hypot(...x.map((v, i) => v - y[i]));
+}
+
+for (const [name, t] of Object.entries(THEMES)) {
+  test(`${name}: status colours stay distinguishable`, () => {
+    for (const [a, b] of [["ok", "warn"], ["ok", "bad"], ["warn", "bad"]]) {
+      for (const [vision, matrix] of Object.entries(VISION)) {
+        // Every status also carries text, so simulated vision gets a lower bar.
+        const min = vision === "normal" ? 13 : 6;
+        const d = distance(t[a], t[b], matrix);
+        assert.ok(d >= min, `${name} --${a} vs --${b} (${vision}) = ${d.toFixed(1)} (< ${min})`);
+      }
     }
   });
 }
