@@ -5132,6 +5132,9 @@ async fn registry_agent_download_scoped_to_placement() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
+    // Larger than one piece of the download.
+    let mut build = elf_bytes(62);
+    build.resize(200_000, 7);
     let pushed = body_json(
         router
             .clone()
@@ -5139,7 +5142,7 @@ async fn registry_agent_download_scoped_to_placement() {
                 Request::builder()
                     .method("POST")
                     .uri("/api/v1/orgs/default/registry/artifacts?app=nodeapp&repo=acme%2Fnodeapp&version=1.0.0")
-                    .body(Body::from(elf_bytes(62)))
+                    .body(Body::from(build.clone()))
                     .unwrap(),
             )
             .await
@@ -5161,6 +5164,11 @@ async fn registry_agent_download_scoped_to_placement() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["content-length"], "200000");
+    let sent = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(sent == build, "the agent gets the build unchanged");
 
     // ...an unplaced node's agent cannot, same 404 as missing.
     let resp = router

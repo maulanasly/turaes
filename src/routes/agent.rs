@@ -1,7 +1,6 @@
 //! Agent-facing HTTP endpoints, authenticated by the agent token (bearer),
 //! not by a user session.
 
-use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap};
 use axum::response::{IntoResponse, Response};
@@ -76,12 +75,15 @@ pub async fn download(
         return Err(Error::NotFound(format!("artifact {hash}")));
     }
     let path = state.artifacts.path_for(&hash)?;
-    let bytes = tokio::fs::read(&path)
-        .await
-        .map_err(|e| Error::Internal(format!("failed to read artifact: {e}")))?;
+    let unreadable = |e| Error::Internal(format!("failed to read artifact: {e}"));
+    let file = tokio::fs::File::open(&path).await.map_err(unreadable)?;
+    let size = file.metadata().await.map_err(unreadable)?.len();
     Ok((
-        [(header::CONTENT_TYPE, "application/octet-stream")],
-        Body::from(bytes),
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (header::CONTENT_LENGTH, size.to_string()),
+        ],
+        crate::builds::file_body(file),
     )
         .into_response())
 }

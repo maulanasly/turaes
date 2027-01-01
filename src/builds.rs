@@ -535,6 +535,18 @@ async fn latest(
         .ok_or_else(|| Error::NotFound(format!("no builds of '{app}' yet")))
 }
 
+/// Sends a file in pieces: a build can be larger than the memory a small server
+/// has free.
+pub fn file_body(file: tokio::fs::File) -> Body {
+    Body::from_stream(futures::stream::try_unfold(file, |mut file| async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0; 64 * 1024];
+        let n = file.read(&mut buf).await?;
+        buf.truncate(n);
+        Ok::<_, std::io::Error>((n > 0).then_some((buf, file)))
+    }))
+}
+
 /// `GET /v1/{app}/files/{sha256}`
 async fn download(
     State(store): State<Arc<Store>>,
@@ -548,16 +560,9 @@ async fn download(
         .find(|b| b.sha256 == sha256)
         .ok_or_else(|| Error::NotFound(format!("build {sha256}")))?;
     let file = tokio::fs::File::open(dir.join(&build.sha256)).await?;
-    let chunks = futures::stream::try_unfold(file, |mut file| async move {
-        use tokio::io::AsyncReadExt;
-        let mut buf = vec![0; 64 * 1024];
-        let n = file.read(&mut buf).await?;
-        buf.truncate(n);
-        Ok::<_, std::io::Error>((n > 0).then_some((buf, file)))
-    });
     Ok((
         [(header::CONTENT_LENGTH, build.size_bytes.to_string())],
-        Body::from_stream(chunks),
+        file_body(file),
     )
         .into_response())
 }
