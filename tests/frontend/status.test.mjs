@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { activityTone, alertSummary, hostOffline, leadAlert, lifecycleActions } from "../../static/js/lib/status.js";
+import { activityTone, alertSummary, hostOffline, leadAlert, lifecycleActions, needsAttention, rollbackTargets } from "../../static/js/lib/status.js";
 import { canSeeTab, roleAtLeast } from "../../static/js/lib/access.js";
 import { serverOptions } from "../../static/js/lib/format.js";
 
@@ -62,4 +62,25 @@ test("server picker always contains the current placement", () => {
   assert.deepEqual(serverOptions([], "w1"), [{ id: "w1", name: "w1" }]);
   const servers = [{ id: "w1", name: "worker-1" }];
   assert.equal(serverOptions(servers, "w1"), servers);
+});
+
+test("a deploy needs attention only once it is stuck", () => {
+  const app = { status: "deploying", updated_at: "2027-01-01 10:00:00" };
+  const at = (time) => Date.parse(`2027-01-01T${time}Z`);
+  assert.equal(needsAttention(app, at("10:05:00")), false);
+  assert.equal(needsAttention(app, at("10:11:00")), true);
+  for (const status of ["unhealthy", "failed", "unknown"]) assert.equal(needsAttention({ status }), true, status);
+  for (const status of ["running", "stopped"]) assert.equal(needsAttention({ status }), false, status);
+});
+
+test("roll back is offered only for builds that ran and are not in use", () => {
+  const d = (id, status, artifact_hash) => ({ id, status, artifact_hash });
+  const ids = (list) => [...rollbackTargets(list)];
+  // "c" redeployed the build in use, so it is no target either.
+  assert.deepEqual(ids([d("a", "running", "h3"), d("b", "failed", "h2"), d("c", "running", "h3"), d("e", "running", "h1")]), ["e"]);
+  // After a failed or pending deploy the last good build is the way back.
+  assert.deepEqual(ids([d("a", "failed", "h3"), d("b", "running", "h2"), d("c", "running", "h1")]), ["b", "c"]);
+  assert.deepEqual(ids([d("a", "queued", "h3"), d("b", "running", "h2")]), ["b"]);
+  assert.deepEqual(ids([d("a", "running", null)]), []);
+  assert.deepEqual(ids(null), []);
 });
