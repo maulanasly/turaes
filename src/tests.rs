@@ -2224,6 +2224,50 @@ async fn csrf_blocks_cookie_mutations_without_json() {
     assert_eq!(resp.status(), StatusCode::CREATED);
 }
 
+/// What a button of the dashboard sends when it has nothing to say: a cookie,
+/// the JSON label and no body. No handler may trip over the empty body.
+#[tokio::test]
+async fn signed_in_changes_without_a_body_are_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let app = "/api/v1/orgs/default/apps/none";
+    for (method, uri) in [
+        ("POST", format!("{app}/deploy")),
+        ("POST", format!("{app}/rollback")),
+        ("POST", format!("{app}/stop")),
+        ("POST", format!("{app}/start")),
+        ("POST", format!("{app}/restart")),
+        ("POST", format!("{app}/backups/run")),
+        ("POST", format!("{app}/web/retry")),
+        ("DELETE", app.to_string()),
+        ("DELETE", format!("{app}/builds")),
+        ("DELETE", format!("{app}/backups")),
+        ("DELETE", format!("{app}/web")),
+        ("DELETE", format!("{app}/domains/a.example.com")),
+        ("DELETE", format!("{app}/env/KEY")),
+        ("DELETE", "/api/v1/orgs/default/tokens/none".into()),
+        ("DELETE", "/api/v1/orgs/default/members/none".into()),
+        ("DELETE", "/api/v1/servers/none".into()),
+        ("POST", "/api/v1/servers/none/validate".into()),
+        ("POST", "/api/v1/servers/none/bootstrap".into()),
+        ("POST", "/api/v1/orgs/default/alerts/none/resolve".into()),
+    ] {
+        let resp = crate::app::build_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(&uri)
+                    .header("cookie", "turaes_session=junk")
+                    .header("content-type", "application/json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+    }
+}
+
 #[tokio::test]
 async fn limits_stored_and_validated() {
     let dir = tempfile::tempdir().unwrap();
