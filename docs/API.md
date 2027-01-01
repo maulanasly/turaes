@@ -152,6 +152,12 @@ roles yield `403`.
 | `GET` | `/api/v1/orgs/{org}/build-stores` | operator | Build stores in use; their `token` can be left out. `managed` lists those with a saved admin key |
 | `PUT` | `/api/v1/orgs/{org}/apps/{id}/builds` | operator | Follow a build store: `{url, token?, repo?, admin_token?}`. `repo` (`{repo, branch, workflow}`) tells the store who may upload; it needs the store's admin key, which is kept after the first use |
 | `DELETE` | `/api/v1/orgs/{org}/apps/{id}/builds` | operator | Stop following; the app keeps its current build. A managed store then refuses its uploads; `note` says so if that failed |
+| `GET` | `/api/v1/orgs/{org}/apps/{id}/backups` | operator | Backup settings, next runs, and the copies and errors the agent reported |
+| `PUT` | `/api/v1/orgs/{org}/apps/{id}/backups` | operator | Turn on or change: `{schedules, time_zone, database, keep_hours, keep_days, offsite, offsite_days, offsite_months, recipient, before_deploy, late_minutes}`, all optional; what is left out gets its default |
+| `DELETE` | `/api/v1/orgs/{org}/apps/{id}/backups` | operator | Stop backups (`204`); copies stay |
+| `POST` | `/api/v1/orgs/{org}/apps/{id}/backups/run` | operator | Back up now |
+| `GET` | `/api/v1/orgs/{org}/apps/{id}/backups/offsite` | operator | Copies in R2, newest first |
+| `POST` | `/api/v1/orgs/{org}/backups/preview` | operator | `{schedules, time_zone}` to the next 3 runs, or `422` with the reason |
 | `GET` | `/api/v1/orgs/{org}/apps/{id}/builds/source` | operator | Repository, branch and workflow the store accepts for the app; `null` when unknown. `fixed` means it is set on the store's server |
 | `PUT` | `/api/v1/orgs/{org}/apps/{id}/web` | operator | Let the server's agent set up nginx and a certificate for the app's domains: `{max_body_mb?}` (default 10) |
 | `DELETE` | `/api/v1/orgs/{org}/apps/{id}/web` | operator | Stop that; the agent removes its nginx file and certificate |

@@ -1,41 +1,47 @@
+/* The turaes is a cicada: silent through the day, loud at dawn and dusk. The
+   dark theme is dusk, the light theme is dawn, and --signal is the sun on the
+   horizon. Spend it on the one action a screen is for and on "you are here",
+   never on filters, repeated row actions or status. */
 :root {
-  --bg: #0f1115;
-  --panel: #171a21;
-  --panel-2: #12141a;
-  --border: #262b36;
-  --control-border: #6b7280;
-  --text: #fef9ef;
-  --muted: #8b93a7;
-  --accent: #32cbff;
-  --signal: #89a1ef;
-  --signal-ink: #191c23;
-  --ok: #4ade80;
-  --warn: #fecef1;
-  --bad: #ef9cda;
-  --cpu: #32cbff;
-  --mem: #c084fc;
-  --visits: #00a5e0;
+  --bg: #111827;
+  --panel: #192233;
+  --panel-2: #141c2b;
+  --border: #2c3850;
+  --control-border: #71809e;
+  --text: #f5eee6;
+  --muted: #a1adc4;
+  --accent: #8fb8ff;
+  --signal: #ff9248;
+  --signal-ink: #2b1406;
+  --ok: #93dba0;
+  --warn: #ffe07a;
+  --bad: #fb6a8c;
+  --cpu: #5f9bf7;
+  --mem: #d9b3f5;
+  --visits: #45bfb0;
+  --horizon: linear-gradient(to top, #8a4a35 0, #573a4c 10%, #2a2f4a 28%, #111827 52%);
   --radius: 8px;
   color-scheme: dark;
 }
 
 [data-theme="light"] {
-  --bg: #f5f6f8;
-  --panel: #ffffff;
-  --panel-2: #f1f3f6;
-  --border: #d9dee6;
-  --control-border: #78828f;
-  --text: #191c23;
-  --muted: #5b6472;
-  --accent: #006f9f;
-  --signal: #006f9f;
+  --bg: #e9eef6;
+  --panel: #fcfdff;
+  --panel-2: #f2f5fa;
+  --border: #cdd6e4;
+  --control-border: #717e95;
+  --text: #1a2337;
+  --muted: #525e76;
+  --accent: #1d55bf;
+  --signal: #bd4a08;
   --signal-ink: #ffffff;
-  --ok: #126b35;
-  --warn: #8a4b08;
-  --bad: #8f2d68;
-  --cpu: #006f9f;
-  --mem: #7c3aed;
-  --visits: #4a5fc0;
+  --ok: #1b7a4b;
+  --warn: #7a5600;
+  --bad: #960f3c;
+  --cpu: #1a4fb5;
+  --mem: #8a4fb5;
+  --visits: #0a766c;
+  --horizon: linear-gradient(to top, #ffc79c 0, #f6d3cc 12%, #e3e3ef 30%, #e9eef6 52%);
   color-scheme: light;
 }
 
@@ -45,6 +51,7 @@ body {
   margin: 0;
   background: var(--bg);
   color: var(--text);
+  accent-color: var(--accent);
   font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif;
 }
 
@@ -60,7 +67,9 @@ a:hover { text-decoration: underline; }
 }
 .brand { display: inline-flex; align-items: center; gap: 8px; font-weight: 700; font-size: 15px; color: var(--text); text-decoration: none; white-space: nowrap; }
 a.brand:hover { text-decoration: none; }
-.brand-mark { flex-shrink: 0; display: block; border-radius: 6px; }
+/* The PNG has opaque white corners outside its tile; clip to the tile so they
+   do not show as a halo on dusk surfaces. */
+.brand-mark { flex-shrink: 0; display: block; clip-path: inset(8% 6% 4% 6% round 24%); }
 .nav { display: flex; margin-right: auto; align-items: center; flex-wrap: wrap; }
 .nav-list { display: flex; gap: 4px; align-items: center; list-style: none; margin: 0; padding: 0; }
 .nav-list li { display: flex; }
@@ -68,8 +77,9 @@ a.brand:hover { text-decoration: none; }
 .nav a:hover { color: var(--text); background: var(--panel-2); text-decoration: none; }
 .nav a.active { color: var(--text); font-weight: 700; background: var(--panel-2); box-shadow: inset 0 -2px 0 var(--signal); }
 .nav-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 20px;
-  padding: 0 6px; border-radius: 999px; background: var(--signal); color: var(--signal-ink);
+  padding: 0 6px; border-radius: 999px; background: var(--warn); color: var(--bg);
   font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.nav-badge.is-critical { background: var(--bad); }
 .fleet-link { display: inline-flex; align-items: center; gap: 8px; color: inherit; text-decoration: none; }
 .fleet-link:hover { text-decoration: underline; }
 .fleet-unavailable { color: var(--muted); }
@@ -244,11 +254,14 @@ h3 { font-size: 13px; margin: 0 0 8px; }
 
 .badge { font-size: 11px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--border); font-weight: 600; white-space: nowrap; }
 .badge-glyph { margin-right: 4px; }
-.badge.running { color: var(--ok); border-color: var(--ok); }
-.badge.stopped { color: var(--muted); }
-.badge.unknown { color: var(--muted); }
-.badge.deploying { color: var(--warn); border-color: var(--warn); }
-.badge.unhealthy, .badge.failed { color: var(--bad); border-color: var(--bad); }
+/* Healthy and idle stay quiet, work in progress is blue, and only states that
+   need a person get a coloured outline and fill. */
+.badge.running { color: var(--ok); }
+.badge.stopped, .badge.unknown, .badge.rolled_back { color: var(--muted); }
+.badge.deploying, .badge.queued, .badge.installing, .badge.starting { color: var(--accent); border-color: var(--accent); }
+.badge.warning { color: var(--warn); border-color: var(--warn); }
+.badge.unhealthy, .badge.failed { color: var(--bad); border-color: var(--bad);
+  background: color-mix(in srgb, var(--bad) 10%, transparent); }
 
 .btn { background: var(--signal); color: var(--signal-ink); border: 0; border-radius: 6px; padding: 7px 13px; font: inherit; font-weight: 700; cursor: pointer; }
 a.btn:not(.login-btn) { display: inline-flex; align-items: center; justify-content: center; }
@@ -320,7 +333,7 @@ input[aria-invalid="true"], select[aria-invalid="true"] { border-color: var(--ba
 .seg button { border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 12px; font-weight: 600;
   padding: 4px 10px; border-radius: 6px; cursor: pointer; }
 .seg button:hover { color: var(--text); }
-.seg button.active { background: var(--signal); color: var(--signal-ink); }
+.seg button.active { background: var(--border); color: var(--text); box-shadow: inset 0 0 0 1px var(--control-border); }
 .seg button:disabled { opacity: .6; cursor: default; }
 .kpi { border: 0; border-radius: 0; background: transparent; padding: 2px 12px 2px 10px;
   border-left: 2px solid var(--border); }
@@ -344,6 +357,8 @@ input[aria-invalid="true"], select[aria-invalid="true"] { border-color: var(--ba
 table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); font-size: 13px; vertical-align: top; }
 th { color: var(--muted); font-weight: 500; }
+/* A flex cell drops out of the row height and breaks the row line. */
+@media (min-width: 641px) { td.controls { display: table-cell; } td.controls > * + * { margin-left: 10px; } td.controls > details { display: inline-block; vertical-align: middle; } }
 
 .pill { font-size: 11px; color: var(--muted); border: 1px solid var(--border); border-radius: 999px; padding: 1px 8px; }
 
@@ -379,7 +394,7 @@ summary { cursor: pointer; color: var(--muted); }
 .sr-details { margin-top: 6px; }
 .sr-details .sr-only-table { max-height: 160px; overflow: auto; }
 
-.login { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; }
+.login { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; background: var(--horizon); }
 .login-card { position: relative; width: 100%; max-width: 360px; text-align: center;
   background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 28px 24px; }
 .login-brand { display: flex; align-items: center; justify-content: center; gap: 10px; font-size: 28px; font-weight: 700; }
@@ -413,13 +428,29 @@ summary { cursor: pointer; color: var(--muted); }
     font-size: 12px; flex-shrink: 0; }
   table.stacked td.no-label::before { content: none; }
   table.stacked td.no-label { justify-content: flex-start; }
+
+  /* The app list is scanned, not read: two lines per app, and the whole row
+     opens it. The last update is left to wider screens. */
+  table.app-list tr { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto;
+    gap: 2px 12px; align-items: center; padding: 10px 0; border-bottom-width: 1px; }
+  table.app-list td { width: auto; min-width: 0; padding: 0; }
+  table.app-list td::before { content: none; }
+  table.app-list td[data-label="Name"] { order: 1; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+  table.app-list td[data-label="Status"] { order: 2; justify-content: flex-end; }
+  table.app-list td[data-label="Route"] { order: 3; color: var(--muted); }
+  table.app-list td[data-label="Server"] { order: 4; justify-content: flex-end; color: var(--muted); font-size: 12px; }
+  table.app-list td[data-label="Updated"] { display: none; }
+  table.app-list td[data-label="Name"] a::after { content: ""; position: absolute; inset: 0; }
 }
 @media (max-width: 720px) {
-  .tabs { flex-wrap: nowrap; overflow-x: auto; }
-  /* Six tabs already scroll here; group captions only push them further off. */
+  /* Two rows of three: a scrolling strip hid Environment and Settings. */
+  .tabs { display: grid; grid-template-columns: repeat(3, auto); gap: 0; }
   .tab-label { display: none; }
-  .tab-group { flex-shrink: 0; }
-  .tab-group + .tab-group { margin-left: 0; padding-left: 4px; }
+  .tab-group { display: contents; }
+  .tabs a { padding: 12px 2px; text-align: center; font-size: 13px; }
+  /* Port and process manager are in Settings; keep the page content close. */
+  .status-strip { display: grid; gap: 4px; padding: 8px 2px; margin-bottom: 0; }
+  .stat-minor { display: none; }
 }
 
 .menu { position: relative; display: inline-block; }
