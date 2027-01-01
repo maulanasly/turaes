@@ -22,14 +22,14 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Unguessable, exclusively created 0700 dir: the helper runs as root,
       # so it must not pass through a fixed world-writable /tmp path.
       - name: Choose a private staging dir
         id: stage
         run: echo "dir=/tmp/turaes-configure-$(openssl rand -hex 16)" >> "$GITHUB_OUTPUT"
       - name: Create the staging dir on the server
-        uses: appleboy/ssh-action@7eaf76671a0d7eec5d98ee897acda4f968735a17 # v1.2.0
+        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
@@ -41,7 +41,7 @@ jobs:
         env:
           STAGE: ${{ steps.stage.outputs.dir }}
       - name: Copy helper to the server
-        uses: appleboy/scp-action@917f8b81dfc1ccd331fef9e2d61bdc6c8be94634 # v0.1.7
+        uses: appleboy/scp-action@ff85246acaad7bdce478db94a363cd2bf7c90345 # v1.0.0
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
@@ -53,7 +53,7 @@ jobs:
           tar_tmp_path: ${{ steps.stage.outputs.dir }}/
           strip_components: 1
       - name: Apply OAuth config and restart
-        uses: appleboy/ssh-action@7eaf76671a0d7eec5d98ee897acda4f968735a17 # v1.2.0
+        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
