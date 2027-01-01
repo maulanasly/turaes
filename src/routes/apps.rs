@@ -680,9 +680,13 @@ pub async fn refresh_proxy_routes(state: &AppState) -> Result<()> {
     // App name + status + maintenance flag per id; parked hosts name the
     // application, not the host.
     let status_rows: Vec<(String, String, String, bool)> =
-        sqlx::query_as("SELECT id, name, status, maintenance FROM applications")
-            .fetch_all(&state.pool)
-            .await?;
+        // A stop parks the host at once, before a worker's agent reports it.
+        sqlx::query_as(
+            "SELECT id, name, CASE desired_state WHEN 'stopped' THEN 'stopped' ELSE status END, \
+             maintenance FROM applications",
+        )
+        .fetch_all(&state.pool)
+        .await?;
     let status_by_app: HashMap<String, (String, String, bool)> = status_rows
         .into_iter()
         .map(|(id, name, status, maintenance)| (id, (name, status, maintenance)))
@@ -1136,8 +1140,8 @@ pub async fn create(
         "INSERT INTO applications \
          (id, org_id, name, description, binary_path, args, port, health_path, metrics_path, domain, \
           server_id, runtime, auto_restart, mem_limit_mb, cpu_quota_pct, kind, command, workdir, \
-          publish_dir, status, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'stopped', datetime('now'), datetime('now')) \
+          publish_dir, status, desired_state, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'stopped', 'stopped', datetime('now'), datetime('now')) \
          RETURNING *",
     )
     .bind(&id)
@@ -1642,7 +1646,8 @@ async fn cutover(
     prev_legacy: bool,
 ) -> Result<()> {
     sqlx::query(
-        "UPDATE applications SET active_port = ?, status = 'running', updated_at = datetime('now') \
+        "UPDATE applications SET active_port = ?, status = 'running', desired_state = 'running', \
+         updated_at = datetime('now') \
          WHERE id = ?",
     )
     .bind(port)
@@ -1840,7 +1845,8 @@ pub async fn rollback_static(
 /// Cut `active_port` over without draining (rollback already runs the target).
 async fn cutover_no_drain(state: &AppState, app: &Application, port: i64) -> Result<()> {
     sqlx::query(
-        "UPDATE applications SET active_port = ?, status = 'running', updated_at = datetime('now') \
+        "UPDATE applications SET active_port = ?, status = 'running', desired_state = 'running', \
+         updated_at = datetime('now') \
          WHERE id = ?",
     )
     .bind(port)
@@ -1964,11 +1970,11 @@ async fn fail_deployment(
     dep_id: &str,
     reason: &str,
 ) -> Result<()> {
-    // A failed replacement should not mark a still-serving previous slot down.
-    let app_status = if app.active_port.is_some() && app.status == "running" {
-        "running"
-    } else {
-        "failed"
+    // A failed replacement changes nothing about the previous slot: it still
+    // serves, or is still stopped.
+    let app_status = match app.status.as_str() {
+        status @ ("running" | "stopped") if app.active_port.is_some() => status,
+        _ => "failed",
     };
     sqlx::query(
         "UPDATE deployments SET status = 'failed', log = ?, finished_at = datetime('now') WHERE id = ?",
@@ -2185,7 +2191,7 @@ pub(crate) async fn auto_restart(state: &AppState, app_id: &str) -> Result<bool>
         return Ok(false);
     };
     let app = reload_app(state, app_id).await?;
-    if app.status == "stopped" || app.server_id != "local" {
+    if app.desired_state == "stopped" || app.server_id != "local" {
         return Ok(false);
     }
     runtime_for(&state.cfg, &app.runtime)
@@ -2254,12 +2260,23 @@ async fn lifecycle(
         "start" => runtime.start(&spec).await?,
         _ => runtime.restart(&spec).await?,
     }
-    let st = runtime.status(&spec).await.unwrap_or(RunState::Unknown);
-    sqlx::query("UPDATE applications SET status = ?, updated_at = datetime('now') WHERE id = ?")
-        .bind(st.as_status())
-        .bind(&app.id)
-        .execute(&state.pool)
-        .await?;
+    let observed = runtime.status(&spec).await.unwrap_or(RunState::Unknown);
+    // systemd calls a unit failed when it exits non-zero on SIGTERM, but an
+    // app that ends after a stop has done what it was asked.
+    let (desired, st) = match (action, observed) {
+        ("stop", RunState::Failed) => ("stopped", RunState::Stopped),
+        ("stop", other) => ("stopped", other),
+        (_, other) => ("running", other),
+    };
+    sqlx::query(
+        "UPDATE applications SET status = ?, desired_state = ?, updated_at = datetime('now') \
+         WHERE id = ?",
+    )
+    .bind(st.as_status())
+    .bind(desired)
+    .bind(&app.id)
+    .execute(&state.pool)
+    .await?;
     // Republish so stop parks the hostnames (maintenance page) and start
     // restores them. Change-detected: restarts are a no-op publish.
     let _ = refresh_proxy_routes(state).await;
@@ -2855,6 +2872,7 @@ mod tests {
             runtime: "systemd".into(),
             auto_restart: true,
             status: "running".into(),
+            desired_state: "running".into(),
             maintenance: false,
             created_at: String::new(),
             updated_at: String::new(),

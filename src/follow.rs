@@ -116,7 +116,7 @@ pub async fn check(state: &AppState, app_id: &str) -> Result<()> {
         .await?;
     let current = deployed(&state.pool, app_id).await?;
     // A build must not start an app someone stopped. It waits for the start.
-    if app.status == "stopped" && current.is_some() {
+    if app.desired_state == "stopped" && current.is_some() {
         return Ok(());
     }
 

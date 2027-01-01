@@ -3962,11 +3962,13 @@ async fn maintenance_toggle_parks_hostnames_in_router() {
     assert_eq!(parked.reason, ParkedReason::Stopped);
 
     // A running app restores routes.
-    sqlx::query("UPDATE applications SET status = 'running' WHERE id = ?")
-        .bind(&id)
-        .execute(&state.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE applications SET status = 'running', desired_state = 'running' WHERE id = ?",
+    )
+    .bind(&id)
+    .execute(&state.pool)
+    .await
+    .unwrap();
     crate::routes::apps::refresh_proxy_routes(&state)
         .await
         .unwrap();
@@ -5484,8 +5486,8 @@ async fn monitor_set_status_never_leaves_stopped() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(dir.path()).await;
     sqlx::query(
-        "INSERT INTO applications (id, name, binary_path, port, server_id, org_id, status) \
-         VALUES ('a1', 'stopped-app', '/bin/true', 19999, 'local', 'default', 'stopped')",
+        "INSERT INTO applications (id, name, binary_path, port, server_id, org_id, status, desired_state) \
+         VALUES ('a1', 'stopped-app', '/bin/true', 19999, 'local', 'default', 'stopped', 'stopped')",
     )
     .execute(&state.pool)
     .await
@@ -5499,10 +5501,12 @@ async fn monitor_set_status_never_leaves_stopped() {
         .unwrap();
     assert_eq!(status, "stopped");
 
-    sqlx::query("UPDATE applications SET status = 'running' WHERE id = 'a1'")
-        .execute(&state.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE applications SET status = 'running', desired_state = 'running' WHERE id = 'a1'",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
     crate::monitor::set_status(&state, "a1", "unhealthy")
         .await
         .unwrap();
@@ -5592,6 +5596,13 @@ async fn agent_report_republishes_parked_routes() {
     )
     .await;
     let app_name = created["application"]["name"].as_str().unwrap().to_string();
+
+    // As a deploy leaves it: wanted running.
+    sqlx::query("UPDATE applications SET desired_state = 'running' WHERE name = ?")
+        .bind(&app_name)
+        .execute(&state.pool)
+        .await
+        .unwrap();
 
     // Agent reports stopped: routes republish with the host parked.
     crate::grpc::report(
@@ -7644,6 +7655,97 @@ async fn monitor_leaves_a_stopped_app_stopped() {
     assert_eq!(slot_state(&state, &app, Slot::A).await, RunState::Stopped);
 }
 
+async fn app_action(router: &axum::Router, id: &str, action: &str) {
+    let resp = post_json(
+        router.clone(),
+        &format!("/api/v1/orgs/default/apps/{id}/{action}"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "{action}");
+}
+
+async fn desired_state(state: &AppState, id: &str) -> String {
+    sqlx::query_scalar("SELECT desired_state FROM applications WHERE id = ?")
+        .bind(id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn local_apps_record_what_was_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let router = app::build_router(state.clone());
+    let _procs = ProcAppGuard::new(&state, "intent");
+    let source = write_health_server(dir.path());
+    let id = create_app(&router, "intent", &source, 9484).await;
+    assert_eq!(desired_state(&state, &id).await, "stopped");
+
+    let deploy =
+        || async { crate::routes::apps::deploy_app(&state, &load_app(&state, &id).await).await };
+    deploy().await.unwrap();
+    assert_eq!(desired_state(&state, &id).await, "running");
+    app_action(&router, &id, "stop").await;
+    assert_eq!(desired_state(&state, &id).await, "stopped");
+
+    // A build that does not start changes nothing about the stopped app.
+    std::fs::write(&source, "#!/bin/sh\nexit 1\n").unwrap();
+    assert!(deploy().await.is_err());
+    assert_eq!(desired_state(&state, &id).await, "stopped");
+    assert_eq!(load_app(&state, &id).await.status, "stopped");
+
+    app_action(&router, &id, "start").await;
+    assert_eq!(desired_state(&state, &id).await, "running");
+}
+
+#[tokio::test]
+async fn a_started_app_is_not_judged_by_checks_from_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let router = app::build_router(state.clone());
+    let _procs = ProcAppGuard::new(&state, "comeback");
+    let source = write_health_server(dir.path());
+    let id = create_app(&router, "comeback", &source, 9485).await;
+    crate::routes::apps::deploy_app(&state, &load_app(&state, &id).await)
+        .await
+        .unwrap();
+    // It went down by itself and the monitor noticed.
+    sqlx::query("UPDATE applications SET auto_restart = 0 WHERE id = ?")
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let app = load_app(&state, &id).await;
+    crate::routes::apps::runtime_for(&state.cfg, "proc")
+        .stop(&crate::routes::apps::active_spec(&state.cfg, &app))
+        .await
+        .unwrap();
+    let mut memo = crate::monitor::AppMemo::default();
+    monitor_passes(&state, &id, &mut memo).await;
+    assert_eq!(load_app(&state, &id).await.status, "unhealthy");
+
+    app_action(&router, &id, "start").await;
+    for _ in 0..50 {
+        if state
+            .http
+            .get("http://127.0.0.1:9485/health")
+            .send()
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // One good check: fewer than it takes to earn "healthy" from scratch.
+    crate::monitor::watch_app(&state, &load_app(&state, &id).await, &mut memo)
+        .await
+        .unwrap();
+    assert_eq!(load_app(&state, &id).await.status, "running");
+}
+
 #[tokio::test]
 async fn monitor_restarts_a_worker_that_died() {
     use turaes_runtime::{RunState, Slot};
@@ -9174,10 +9276,12 @@ async fn followed_app_deploys_new_builds_and_rolls_back() {
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
     // A build does not start an app that was stopped.
-    sqlx::query("UPDATE applications SET status = 'stopped' WHERE id = 'sh'")
-        .execute(&state.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE applications SET status = 'stopped', desired_state = 'stopped' WHERE id = 'sh'",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
     let next = [&good[..], b"\n"].concat();
     assert_eq!(
         put_build(&url, &sign(3, json!({})), &next, &sha256_hex(&next)).await,
