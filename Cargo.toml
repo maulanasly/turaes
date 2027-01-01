@@ -133,15 +133,15 @@ reqwest.workspace = true
 urlencoding.workspace = true
 
 # gRPC (agent/edge control channel)
-tonic = { version = "0.12", features = ["transport"] }
+tonic = { version = "0.14", features = ["transport"] }
+tonic-prost = "0.14"
 # gRPC TLS (src/grpc_tls.rs). All already in the tree via reqwest/hyper-rustls;
-# used directly instead of tonic's `tls` feature, which needs the unmaintained
-# rustls-pemfile.
+# used directly instead of tonic's `tls-*` features.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 webpki-roots = "1"
 hyper-util = { version = "0.1", features = ["tokio"] }
-prost = "0.13"
+prost = "0.14"
 
 rust-embed.workspace = true
 
@@ -149,7 +149,7 @@ flate2.workspace = true
 tar.workspace = true
 
 [build-dependencies]
-tonic-build = "0.12"
+tonic-prost-build = "0.14"
 protoc-bin-vendored = "3"
 
 [dev-dependencies]
