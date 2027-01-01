@@ -479,7 +479,7 @@ minute.
    `/etc/turaes/builds.env` from `deploy/builds.env.example`, install
    `deploy/turaes-builds.service`, and put `deploy/nginx-builds.conf` in front.
 2. In the dashboard, create the app with **Builds from GitHub**, or turn that on
-   under Settings for an existing app. The store's read token is asked for once.
+   under Settings, Builds for an existing app. The store's read token is asked for once.
    The same on the command line: `turaes app follow <app> --url https://builds.example.com
    --token-file <file>`. Without options it shows the last result; `--off` stops.
 3. In the app's repository, a workflow with `permissions: id-token: write`:

@@ -15,7 +15,7 @@ function Row({ site }) {
     <td data-label="Certificate"><span class=${cert.late ? "badge failed" : ""}
       title=${site.cert_expires_at ? `Ends ${fmtTime(site.cert_expires_at)}` : null}>${cert.text}</span></td>
     <td data-label="Managed by">${site.changed
-      ? html`<a href=${`#/apps/${site.app.id}/settings`}>Changed outside turaes</a>`
+      ? html`<a href=${`#/apps/${site.app.id}/settings/web`}>Changed outside turaes</a>`
       : site.managed ? "turaes" : html`<span title=${site.file}>By hand</span>`}</td>
   </tr>`;
 }

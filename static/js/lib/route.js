@@ -8,6 +8,9 @@ export const RANGE_HOURS = { "1h": 1, "6h": 6, "24h": 24, "7d": 168, "30d": 720 
 // Pure route parsing (no framework imports, so it is unit-testable in Node).
 export const APP_TABS = ["overview", "deployments", "activity", "environment", "logs", "settings"];
 
+// Sections of the Settings tab, in order. The first one needs no path segment.
+export const SETTINGS_SECTIONS = ["general", "web", "builds", "backups", "delete"];
+
 export function normalizeRange(v) {
   return RANGES.includes(v) ? v : DEFAULT_RANGE;
 }
@@ -46,7 +49,7 @@ export function parseRoute(hash) {
   const query = qIndex >= 0 ? raw.slice(qIndex + 1) : "";
   const parts = path.split("/").filter(Boolean);
   if (parts.length === 0 || (parts[0] === "apps" && !parts[1])) {
-    // `#/apps?template=` is the pre-wizard-route Catalog link; keep it working.
+    // `#/apps?template=` is the pre-wizard-route template link; keep it working.
     const template = templateParam(query);
     return template ? { view: "newapp", template } : { view: "apps" };
   }
@@ -61,8 +64,9 @@ export function parseRoute(hash) {
   if (parts[0] === "servers") {
     return parts[1] ? { view: "server", id: parts[1] } : { view: "servers" };
   }
+  // The Catalog page is gone: its templates are the choices of the wizard.
   if (parts[0] === "catalog") {
-    return { view: "catalog" };
+    return { view: "newapp" };
   }
   if (parts[0] === "tokens") {
     return { view: "tokens" };
@@ -78,6 +82,9 @@ export function parseRoute(hash) {
     // silently showing the wrong tab. `?range=` is preserved for the overview
     // time filter so chart windows are deep-linkable and back-button safe.
     const tab = parts[2] || "overview";
+    if (tab === "settings" && SETTINGS_SECTIONS.indexOf(parts[3]) > 0) {
+      return { view: "app", id: parts[1], tab, section: parts[3] };
+    }
     const range = parseRangeParam(query);
     return range ? { view: "app", id: parts[1], tab, range } : { view: "app", id: parts[1], tab };
   }
@@ -91,13 +98,13 @@ export function pathFor(route) {
   }
   if (route.view === "alerts") return "#/alerts";
   if (route.view === "servers") return "#/servers";
-  if (route.view === "catalog") return "#/catalog";
   if (route.view === "server") return `#/servers/${route.id}`;
   if (route.view === "tokens") return "#/tokens";
   if (route.view === "org") return "#/org";
   if (route.view === "about") return "#/about";
   if (route.view === "app") {
     const base = `#/apps/${route.id}/${route.tab || "overview"}`;
+    if (route.tab === "settings" && SETTINGS_SECTIONS.indexOf(route.section) > 0) return `${base}/${route.section}`;
     // Only non-default ranges are serialized to keep URLs clean; absence
     // means DEFAULT_RANGE on parse.
     if (route.range && route.range !== DEFAULT_RANGE && RANGES.includes(route.range)) {

@@ -70,10 +70,11 @@ barely surfaced.
 | Route | View |
 |---|---|
 | `#/apps` | Applications |
-| `#/apps/new` | Create wizard (`?template=<slug>` prefills it from the Catalog; the draft survives Back/Forward in memory) |
+| `#/apps/new` | Create wizard (`?template=<slug>` prefills it; the draft survives Back/Forward in memory) |
 | `#/apps/:id/:tab` | App detail — `overview` / `logs` / `deployments` / `activity` / `environment` / `settings` |
 | `#/alerts` | Firing and resolved alerts, with manual resolve |
-| `#/catalog` | Catalog — org apps plus one-click starter templates |
+| `#/apps/:id/settings/:section` | Settings sections: `general` (no segment), `web`, `builds`, `backups`, `delete` |
+| `#/catalog` | Opens the create wizard; the Catalog page was removed |
 | `#/servers` | Servers |
 | `#/servers/:id` | Server detail (agent status + its apps) |
 
@@ -112,6 +113,7 @@ Hand-rolled hash router (`lib/router.js`), deep-link/back/refresh safe.
 | **UX-8 flow & navigation** | settings edits survive polls and validation errors; failed refreshes keep the last data with a note; app/server/alert lists poll; URL-driven time range; `#/apps/new` and `#/alerts` routes; one-line alert banner; controls follow role and app state; next-step prompts (first deploy, env change, new server); server actions moved to server detail; no page overflow at 390px | ✅ |
 | **UX-9 dusk and dawn** | palette from the turaes, one accent per screen, severity-coloured alert count, quiet healthy badges, neutral filters and row actions, sign-in horizon, icon halo and Deployments row lines fixed | ✅ |
 | **UX-10 navigation fixes** | forms on an app's page ask before unsaved edits are lost (`data-unsaved`, `lib/unsaved.js`), all six app tabs visible on phones, shorter app header, routes as links, names first in page titles, attention filter kept, arrow keys in the account menu, server load above its apps | ✅ |
+| **UX-11 simpler layout** | Catalog removed (its app list repeated Applications, its templates repeated the wizard's first step), Settings split into sections with their own links, buttons that say what they turn on | ✅ |
 
 ## Parked backlog (deferred deliberately, not forgotten)
 

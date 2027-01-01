@@ -28,10 +28,19 @@ test("servers and server detail", () => {
   assert.deepEqual(parseRoute("#/servers/s1"), { view: "server", id: "s1" });
 });
 
-test("catalog", () => {
-  assert.deepEqual(parseRoute("#/catalog"), { view: "catalog" });
-  assert.equal(pathFor({ view: "catalog" }), "#/catalog");
-  assert.deepEqual(parseRoute(pathFor({ view: "catalog" })), { view: "catalog" });
+test("the former catalog page opens the wizard", () => {
+  assert.deepEqual(parseRoute("#/catalog"), { view: "newapp" });
+});
+
+test("settings sections have their own links", () => {
+  const web = { view: "app", id: "a", tab: "settings", section: "web" };
+  assert.equal(pathFor(web), "#/apps/a/settings/web");
+  assert.deepEqual(parseRoute("#/apps/a/settings/web"), web);
+  // General is the plain Settings link; anything unknown falls back to it.
+  assert.equal(pathFor({ ...web, section: "general" }), "#/apps/a/settings");
+  for (const hash of ["#/apps/a/settings", "#/apps/a/settings/general", "#/apps/a/settings/nope"]) {
+    assert.deepEqual(parseRoute(hash), { view: "app", id: "a", tab: "settings" });
+  }
 });
 
 test("about view", () => {

@@ -21,7 +21,6 @@ import { ServerDetailView } from "./views/ServerDetailView.js";
 import { TokensView } from "./views/TokensView.js";
 import { OrgView } from "./views/OrgView.js";
 import { AboutView } from "./views/AboutView.js";
-import { CatalogView } from "./views/CatalogView.js";
 import { LoginView } from "./views/LoginView.js";
 
 function useTheme() {
@@ -54,7 +53,6 @@ const VIEW_TITLES = {
   apps: "Applications",
   newapp: "New application",
   alerts: "Alerts",
-  catalog: "Catalog",
   servers: "Servers",
   tokens: "API tokens",
   org: "Organization",
@@ -100,7 +98,7 @@ function Shell() {
     if (mainRef.current) {
       try { mainRef.current.focus({ preventScroll: true }); } catch (e) {}
     }
-  }, [route.view, route.id, route.tab]);
+  }, [route.view, route.id, route.tab, route.section]);
 
   // Mobile nav is a disclosure: focus the first link when it opens, let Escape
   // close it from anywhere, and return focus to the toggle.
@@ -313,7 +311,6 @@ function Shell() {
         onClick=${(e) => { if (e.target && e.target.closest && e.target.closest("a")) setMenuOpen(false); }}>
         <ul class="nav-list">
           <li><${NavLink} route=${route} view="apps" match=${["app", "newapp"]} label="Applications" /></li>
-          <li><${NavLink} route=${route} view="catalog" label="Catalog" /></li>
           ${isOperator && html`<li><${NavLink} route=${route} view="servers" match=${["server"]} label="Servers" /></li>`}
           <li><${NavLink} route=${route} view="alerts" label="Alerts" badge=${attention} critical=${alertCounts(alerts).critical > 0} /></li>
         </ul>
@@ -351,8 +348,7 @@ function Shell() {
       ${route.view === "apps" && html`<${AppsView} key=${org} servers=${servers} role=${orgRole} />`}
       ${route.view === "newapp" && html`<${NewAppView} key=${`${org}/${route.template || ""}`} servers=${servers} isOperator=${isOperator} role=${orgRole} template=${route.template} />`}
       ${route.view === "alerts" && html`<${AlertsView} key=${org} role=${orgRole} onChanged=${loadAlerts} />`}
-      ${route.view === "app" && html`<${AppDetailView} key=${org} id=${route.id} tab=${route.tab} range=${route.range} role=${orgRole} servers=${servers} isOperator=${isOperator} />`}
-      ${route.view === "catalog" && html`<${CatalogView} key=${org} role=${orgRole} servers=${servers} />`}
+      ${route.view === "app" && html`<${AppDetailView} key=${org} id=${route.id} tab=${route.tab} section=${route.section} range=${route.range} role=${orgRole} servers=${servers} isOperator=${isOperator} />`}
       ${(route.view === "servers" || route.view === "server") && !isOperator && html`<section class="panel">
         <h1>Servers</h1>
         <p class="muted">Servers are managed by platform operators. Ask one if you need a change here.</p>

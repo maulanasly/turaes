@@ -8,7 +8,7 @@ import { fmtBytes, parseTs, fmtTime, fmtRangeLabel, timeAgo, shortHash, serverNa
 import { BackupSettings } from "../components/Backups.js";
 import { BuildsSettings } from "../components/Builds.js";
 import { WebBanner, WebSettings } from "../components/WebAddress.js";
-import { APP_TABS, navigate, pageTitle, replaceRoute } from "../lib/router.js";
+import { APP_TABS, SETTINGS_SECTIONS, navigate, pageTitle, pathFor, replaceRoute } from "../lib/router.js";
 import { markSaved } from "../lib/unsaved.js";
 import { canSeeTab, roleAtLeast } from "../lib/access.js";
 import { activityTone, hostOffline, lifecycleActions, rollbackTargets } from "../lib/status.js";
@@ -323,7 +323,7 @@ function Domains({ appId }) {
   return html`
     <div>
       <h2>Domain aliases</h2>
-      <p class="muted small">The primary domain lives in Settings; aliases route here in addition.</p>
+      <p class="muted small">The primary domain is under General. Aliases lead here as well.</p>
       ${!domains || domains.length === 0
         ? html`<p class="muted">No aliases.</p>`
         : html`<table class="stacked"><tbody>${domains.map((d) => html`
@@ -449,7 +449,7 @@ function EditForm({ app, builds, servers, onSaved, isOperator, live, onDeploy, d
   // the DOM on every render, so polls and validation errors would undo edits.
   return html`
     <form ref=${formRef} class="form" data-unsaved noValidate onSubmit=${submit}>
-      <h2>Settings</h2>
+      <h2>General</h2>
       ${needsDeploy ? html`<div class="next-step" role="status">
         <span><strong>Deploy to finish.</strong> The app is not running at its new placement yet.</span>
         <button type="button" class="btn small" disabled=${deploying} onClick=${async () => { if (await onDeploy()) setNeedsDeploy(false); }}>
@@ -555,8 +555,29 @@ function EditForm({ app, builds, servers, onSaved, isOperator, live, onDeploy, d
     </form>`;
 }
 
-function Settings({ app, builds, web, servers, role, onSaved, isOperator, live, onDeploy, deploying }) {
+const SECTION_LABEL = { general: "General", web: "Web address", builds: "Builds", backups: "Backups", delete: "Delete" };
+
+// The sections that apply to this app and this person, in order.
+function settingsSections(app, role, isOperator) {
   const canEdit = roleAtLeast(role, "admin");
+  const operates = canEdit && isOperator;
+  const remote = app.server_id !== "local";
+  const shown = {
+    general: true,
+    web: app.kind !== "worker",
+    builds: operates && app.kind === "service" && !app.command,
+    backups: operates && app.kind !== "static" && remote,
+    delete: canEdit,
+  };
+  return SETTINGS_SECTIONS.filter((s) => shown[s]);
+}
+
+function Settings({ app, section, builds, web, servers, role, onSaved, isOperator, live, onDeploy, deploying }) {
+  const canEdit = roleAtLeast(role, "admin");
+  const remote = app.server_id !== "local";
+  const managesAddress = canEdit && isOperator && app.kind === "service" && remote;
+  const sections = settingsSections(app, role, isOperator);
+  const current = sections.includes(section) ? section : "general";
   const del = async () => {
     if (!(await confirmAction({
       title: `Delete ${app.name}?`,
@@ -575,28 +596,30 @@ function Settings({ app, builds, web, servers, role, onSaved, isOperator, live, 
     }
   };
   return html`
-    ${canEdit ? html`<${EditForm} app=${app} builds=${builds} servers=${servers} onSaved=${onSaved} isOperator=${isOperator}
-      live=${live} onDeploy=${onDeploy} deploying=${deploying} />` : html`<p class="muted">Changing these settings needs the admin role.</p>`}
-    ${canEdit && isOperator && app.kind === "service" && !app.command
-      ? html`<${BuildsSettings} app=${app} builds=${builds} onSaved=${onSaved} />` : null}
-    ${canEdit && isOperator && app.kind === "service" && app.server_id !== "local"
-      ? html`<${WebSettings} app=${app} web=${web} onSaved=${onSaved} />` : null}
-    ${canEdit && isOperator && app.kind !== "static" && app.server_id !== "local"
-      ? html`<${BackupSettings} key=${app.id} app=${app} />` : null}
-    <div class="table-wrap"><table>
-      <tbody>
-        <tr><th>Name</th><td class="mono">${app.name}</td></tr>
-        ${!builds && html`<tr><th>Binary</th><td class="mono break">${app.binary_path}</td></tr>`}
-      </tbody>
-    </table></div>
-    ${app.kind !== "worker" ? html`<${Domains} appId=${app.id} />` : null}
-    ${canEdit && html`<div class="danger-zone">
-      <h3>Danger zone</h3>
+    <nav class="subnav" aria-label="Settings sections">
+      ${sections.map((s) => html`
+        <a class=${s === current ? "active" : ""} aria-current=${s === current ? "page" : null}
+          href=${pathFor({ view: "app", id: app.id, tab: "settings", section: s })}>${SECTION_LABEL[s]}</a>`)}
+    </nav>
+    ${current === "general" && html`
+      ${canEdit ? html`<${EditForm} app=${app} builds=${builds} servers=${servers} onSaved=${onSaved} isOperator=${isOperator}
+        live=${live} onDeploy=${onDeploy} deploying=${deploying} />` : html`
+        <p class="muted">Changing these settings needs the admin role.</p>
+        ${!builds && html`<div class="table-wrap"><table><tbody>
+          <tr><th>Binary</th><td class="mono break">${app.binary_path}</td></tr></tbody></table></div>`}`}`}
+    ${current === "web" && html`
+      ${managesAddress && html`<${WebSettings} app=${app} web=${web} onSaved=${onSaved} />`}
+      <${Domains} appId=${app.id} />`}
+    ${current === "builds" && html`<${BuildsSettings} app=${app} builds=${builds} onSaved=${onSaved} />`}
+    ${current === "backups" && html`<${BackupSettings} key=${app.id} app=${app} />`}
+    ${current === "delete" && html`<div class="danger-zone">
+      <h2>Delete ${app.name}</h2>
+      <p class="muted small">${remote ? "Stops the app and removes it from its server." : "Stops the app and removes it from turaes."} You are asked to confirm first.</p>
       <button class="btn danger" onClick=${del}>Delete application</button>
     </div>`}`;
 }
 
-export function AppDetailView({ id, tab, range: routeRange, role, servers, isOperator }) {
+export function AppDetailView({ id, tab, section, range: routeRange, role, servers, isOperator }) {
   const [app, setApp] = useState(null);
   const [notFound, setNotFound] = useState(false);
   const [error, setError] = useState(null);
@@ -731,9 +754,10 @@ export function AppDetailView({ id, tab, range: routeRange, role, servers, isOpe
   useEffect(() => { loadLatest(); }, [loadLatest]);
 
   const loadedName = app && app.id === id ? app.name : null;
+  const shownSection = loadedName && settingsSections(app, role, isOperator).includes(section) ? section : null;
   useEffect(() => {
-    document.title = pageTitle(loadedName || "Application", tab === "overview" ? "" : TAB_LABEL[tab]);
-  }, [loadedName, tab]);
+    document.title = pageTitle(loadedName || "Application", tab === "overview" ? "" : SECTION_LABEL[shownSection] || TAB_LABEL[tab]);
+  }, [loadedName, tab, shownSection]);
 
   // While a deployment is still queued or installing (typically a remote
   // node reconciling), poll the list so the tab settles into its terminal
@@ -944,7 +968,7 @@ export function AppDetailView({ id, tab, range: routeRange, role, servers, isOpe
           onDeploy=${deploy} deploying=${busy === "deploy"} />`}
         ${tab === "logs" && canSeeTab(role, tab) && html`<${LogViewer} appId=${id}
           remoteServer=${app.server_id === "local" ? null : serverName(servers, app.server_id)} />`}
-        ${tab === "settings" && canSeeTab(role, tab) && html`<${Settings} app=${app} builds=${builds} web=${web} servers=${servers} role=${role} onSaved=${loadApp} isOperator=${isOperator}
+        ${tab === "settings" && canSeeTab(role, tab) && html`<${Settings} app=${app} section=${section} builds=${builds} web=${web} servers=${servers} role=${role} onSaved=${loadApp} isOperator=${isOperator}
           live=${!neverDeployed && app.status !== "stopped"} onDeploy=${deploy} deploying=${busy === "deploy"} />`}
       </div>
     </section>`;

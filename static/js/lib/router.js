@@ -3,7 +3,7 @@ import { useState, useEffect } from "preact/hooks";
 import { parseRoute } from "./route.js";
 import { confirmLeave, hasUnsaved, watchForms } from "./unsaved.js";
 
-export { APP_TABS, RANGES, DEFAULT_RANGE, RANGE_HOURS, normalizeRange, rangeToHours, pageTitle, parseRoute, pathFor } from "./route.js";
+export { APP_TABS, SETTINGS_SECTIONS, RANGES, DEFAULT_RANGE, RANGE_HOURS, normalizeRange, rangeToHours, pageTitle, parseRoute, pathFor } from "./route.js";
 
 // Set while a route change was already agreed to, so it is not asked twice.
 let leaving = false;

@@ -421,7 +421,7 @@ function NewAppForm({ servers, onCreated, initial, isOperator, draftKey, stores,
 }
 
 // The create wizard as its own route, so Back, refresh and links behave.
-// `template` (a Catalog slug) prefills the draft.
+// `template` (a template slug) prefills the draft.
 export function NewAppView({ servers, isOperator, role, template }) {
   const [defaults, setDefaults] = useState(template ? null : {});
   const [error, setError] = useState(null);
