@@ -20,6 +20,8 @@ async function retry(app, web, onSaved) {
   } catch (err) { toast.error(err.message); }
 }
 
+const retryLabel = (web) => web.state === "changed" ? "Restore" : "Try again";
+
 // Shown on every tab until the address works.
 export function WebBanner({ app, web, canRetry, onSaved }) {
   if (!web || web.state === "live") return null;
@@ -27,7 +29,7 @@ export function WebBanner({ app, web, canRetry, onSaved }) {
   return html`<div class="next-step" role="status">
     <span><strong>${app.domain}: ${label}.</strong> ${text}</span>
     ${canRetry && problem && html`<span class="controls">
-      <button class="btn small ghost" onClick=${() => retry(app, web, onSaved)}>Try again</button></span>`}
+      <button class="btn small ghost" onClick=${() => retry(app, web, onSaved)}>${retryLabel(web)}</button></span>`}
   </div>`;
 }
 
@@ -89,7 +91,7 @@ export function WebSettings({ app, web, onSaved }) {
         <div class="controls">
           <button class="btn" type="submit" disabled=${busy}>${busy ? "Saving…" : web ? "Save" : "Turn on"}</button>
           ${web && html`
-            <button class="btn ghost" type="button" disabled=${busy} onClick=${() => retry(app, web, onSaved)}>Try again</button>
+            <button class="btn ghost" type="button" disabled=${busy} onClick=${() => retry(app, web, onSaved)}>${retryLabel(web)}</button>
             <button class="btn ghost" type="button" disabled=${busy} onClick=${stop}>Stop managing</button>`}
         </div>`}
     </form>`;

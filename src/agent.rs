@@ -165,8 +165,9 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
     // Web addresses are set up on the side; dropping the set stops them.
     let (wants, wanted) = tokio::sync::watch::channel(None);
     let (reports, mut web_reports) = tokio::sync::mpsc::unbounded_channel();
+    let host = crate::web::Host::new(&args.public_address);
     let sites = crate::web::Manager::load(
-        crate::web::Host::new(&args.public_address),
+        host.clone(),
         client_builder(args.control_ca.as_deref())
             .await?
             .redirect(reqwest::redirect::Policy::none())
@@ -179,6 +180,28 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
     .await;
     let mut side = tokio::task::JoinSet::new();
     side.spawn(sites.run(wanted));
+    let (found, mut inventories) = tokio::sync::mpsc::unbounded_channel();
+    side.spawn(crate::sites::run(host, found));
+    let (mut sites_client, sites_token) = (client.clone(), agent_token.clone());
+    side.spawn(async move {
+        while let Some(inventory) = inventories.recv().await {
+            let sites = inventory.sites.into_iter().map(|s| pb::Site {
+                https: s.cert.is_some(),
+                domain: s.domain,
+                file: s.file,
+                port: s.port.into(),
+                cert_expires_at: s.cert_expires_at,
+            });
+            let report = pb::SitesReport {
+                agent_token: sites_token.clone(),
+                sites: sites.collect(),
+                error: inventory.error,
+            };
+            if let Err(e) = sites_client.report_sites(report).await {
+                tracing::warn!(error = %e.message(), "site list report failed");
+            }
+        }
+    });
     let (mut web_client, web_token) = (client.clone(), agent_token.clone());
     side.spawn(async move {
         while let Some((app_name, status)) = web_reports.recv().await {

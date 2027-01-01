@@ -516,11 +516,15 @@ gets the certificate and writes `/etc/nginx/sites-enabled/turaes-app-<name>.conf
 
 - It only writes that file. A domain that another site already uses is refused,
   and a configuration nginx does not accept is rolled back.
-- A file edited by hand is left alone until someone presses **Try again**.
+- A file edited by hand is left alone until someone presses
+  **Restore**.
 - After a failed certificate the agent waits 15 minutes, then 1 hour, then 6.
 - Set `TURAES_AGENT_PUBLIC_ADDRESS` in `/etc/turaes/agent.env` (ansible:
   `turaes_public_address`, by default the address it connects to) so the dashboard can name the DNS record a new
   domain needs.
+- The server's page lists every nginx site on it, also those set up by hand
+  (names, ports and certificate dates only). A certificate with less than 14
+  days left raises an alert, because certbot should have renewed it by then.
 - To go back to an agent without this feature, just replace the binary. The
   sites and their renewals keep working.
 

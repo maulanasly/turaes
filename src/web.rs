@@ -314,7 +314,7 @@ impl Manager {
         if edited && !site.overwrite {
             return Ok(Status::new(
                 "changed",
-                "The nginx file was changed outside turaes, so turaes leaves it alone. Try again replaces it with turaes' version.",
+                "The nginx file was changed outside turaes, so turaes leaves it alone. Restore replaces it with turaes' version.",
             ));
         }
         let has_cert = host.cert_dir(&app).join("fullchain.pem").exists()
@@ -741,7 +741,7 @@ fn live_domains(content: &str) -> Option<Vec<String>> {
 }
 
 /// Split `nginx -T` output into its files.
-fn sections(config: &str) -> impl Iterator<Item = (&str, &str)> {
+pub(crate) fn sections(config: &str) -> impl Iterator<Item = (&str, &str)> {
     config
         .split("# configuration file ")
         .skip(1)
@@ -793,7 +793,7 @@ async fn run(tool: &Path, args: &[&str], limit: Duration) -> Result<Output> {
 }
 
 /// Test the configuration and return it in full.
-async fn nginx_config(host: &Host) -> Result<String> {
+pub(crate) async fn nginx_config(host: &Host) -> Result<String> {
     let out = run(&host.nginx, &["-T"], Duration::from_secs(30)).await?;
     if out.ok {
         return Ok(out.stdout);
@@ -854,7 +854,7 @@ fn shorten(text: &str) -> String {
     text.chars().take(400).collect()
 }
 
-fn plain(e: &Error) -> String {
+pub(crate) fn plain(e: &Error) -> String {
     match e {
         Error::Internal(m) | Error::BadRequest(m) => m.clone(),
         other => other.to_string(),
@@ -889,7 +889,7 @@ async fn write_site(path: &Path, content: &str) -> Result<()> {
 }
 
 /// Expiry of a certificate, in UTC like every other time in the database.
-async fn expiry(cert: &Path) -> Option<String> {
+pub(crate) async fn expiry(cert: &Path) -> Option<String> {
     if !cert.exists() {
         return None;
     }

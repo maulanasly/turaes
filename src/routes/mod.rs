@@ -36,6 +36,7 @@ pub mod orgs;
 pub mod quotas;
 pub mod registry;
 pub mod servers;
+pub mod sites;
 pub mod static_assets;
 pub mod tokens;
 pub mod web;

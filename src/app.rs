@@ -128,6 +128,7 @@ pub fn build_router_with_limits(state: AppState, limiter: security::RateLimiter)
             "/servers/{id}",
             get(routes::servers::get).delete(routes::servers::delete),
         )
+        .route("/servers/{id}/sites", get(routes::sites::list))
         .route("/servers/{id}/stats", get(routes::servers::stats))
         .route("/servers/{id}/validate", post(routes::servers::validate))
         .route("/servers/{id}/bootstrap", post(routes::servers::bootstrap))

@@ -6,6 +6,7 @@ import { confirmAction } from "../lib/confirm.js";
 import { navigate } from "../lib/router.js";
 import { fmtTime, fmtBytes, parseTs, fmtRangeLabel } from "../lib/format.js";
 import { StatusBadge } from "../components/StatusBadge.js";
+import { ServerSites } from "../components/ServerSites.js";
 import { Chart } from "../components/Chart.js";
 
 const RANGES = [["1h", 1], ["6h", 6], ["24h", 24], ["7d", 168]];
@@ -158,6 +159,7 @@ export function ServerDetailView({ id, onChanged }) {
             <tbody>${apps.map((a) => html`<tr>
               <td data-label="Name"><a class="mono" href=${`#/apps/${a.id}/overview`}>${a.name}</a></td>
               <td data-label="Status"><${StatusBadge} status=${a.status} offline=${server.status === "offline"} /></td></tr>`)}</tbody></table></div>`}
+      ${!server.is_local && html`<${ServerSites} id=${id} refreshKey=${reloadKey} />`}
       <h2 style="margin-top:16px">Capacity <span class="muted small">· host CPU / memory</span></h2>
       <div class="range-bar">
         <div class="seg" role="radiogroup" aria-label="Capacity range">
