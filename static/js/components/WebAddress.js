@@ -3,6 +3,7 @@ import { useState } from "preact/hooks";
 import { oapi } from "../lib/api.js";
 import { toast } from "../lib/toast.js";
 import { confirmAction } from "../lib/confirm.js";
+import { markSaved } from "../lib/unsaved.js";
 import { webOffConsequences, webSummary } from "../lib/appForm.js";
 import { fmtTime } from "../lib/format.js";
 
@@ -46,6 +47,7 @@ export function WebSettings({ app, web, onSaved }) {
     try {
       await oapi(path, { method: "PUT", body: JSON.stringify({ max_body_mb: limit }) });
       toast.success(web ? "Saved" : `Setting up ${app.domain}`);
+      markSaved(e.target);
       onSaved();
     } catch (err) { setError(err.message); } finally { setBusy(false); }
   };
@@ -65,7 +67,7 @@ export function WebSettings({ app, web, onSaved }) {
   };
   const state = web && webSummary(web);
   return html`
-    <form class="form" noValidate onSubmit=${save}>
+    <form class="form" data-unsaved noValidate onSubmit=${save}>
       <h2>Web address</h2>
       ${web ? html`
         <div class="table-wrap"><table><tbody>

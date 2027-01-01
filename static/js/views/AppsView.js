@@ -10,7 +10,7 @@ import { Skeleton } from "../components/Skeleton.js";
 
 function AppList({ apps, servers }) {
   return html`
-    <div class="table-wrap"><table class="stacked">
+    <div class="table-wrap"><table class="stacked app-list">
       <thead><tr><th>Status</th><th>Name</th><th>Server</th><th>Route</th><th>Updated</th></tr></thead>
       <tbody>
         ${apps.map((a) => html`
@@ -50,7 +50,9 @@ export function AppsView({ servers, role }) {
   const [sortKey, setSortKey] = useState(() => {
     try { return sessionStorage.getItem("turaes-apps-sort") || "name"; } catch { return "name"; }
   });
-  const [filter, setFilter] = useState("all");
+  const [filter, setFilter] = useState(() => {
+    try { return sessionStorage.getItem("turaes-apps-filter") || "all"; } catch { return "all"; }
+  });
   const [view, setView] = useState(() => {
     try { return sessionStorage.getItem("turaes-apps-view") || "list"; } catch { return "list"; }
   });
@@ -68,6 +70,9 @@ export function AppsView({ servers, role }) {
   useEffect(() => {
     try { sessionStorage.setItem("turaes-apps-view", view); } catch {}
   }, [view]);
+  useEffect(() => {
+    try { sessionStorage.setItem("turaes-apps-filter", filter); } catch {}
+  }, [filter]);
 
   const load = useCallback(async () => {
     try {

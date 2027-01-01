@@ -1,7 +1,24 @@
 // Pure status rules shared by the app list, app detail and alerts.
 
-export function needsAttention(app) {
-  return ["unhealthy", "failed", "deploying", "unknown"].includes(app.status);
+import { parseTs } from "./format.js";
+
+// A queued deploy normally lands within a check-in or two of the worker.
+const DEPLOY_STUCK_MS = 10 * 60 * 1000;
+
+// A deploy in progress is routine; one that never lands is not.
+export function needsAttention(app, now = Date.now()) {
+  if (app.status === "deploying") return now - parseTs(app.updated_at) > DEPLOY_STUCK_MS;
+  return ["unhealthy", "failed", "unknown"].includes(app.status);
+}
+
+// Ids of the deployments worth rolling back to: builds that ran, except the
+// one in use. `deployments` is newest first. When the newest one failed or is
+// still pending, the last good build stays on offer as the way back.
+export function rollbackTargets(deployments) {
+  const ran = (d) => !!d.artifact_hash && (d.status === "running" || d.status === "rolled_back");
+  const list = deployments || [];
+  const inUse = list[0] && ran(list[0]) ? list[0].artifact_hash : null;
+  return new Set(list.filter((d) => ran(d) && d.artifact_hash !== inUse).map((d) => d.id));
 }
 
 // True when the app is placed on a server known to be offline, so its last

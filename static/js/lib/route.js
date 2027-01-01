@@ -34,6 +34,11 @@ function templateParam(query) {
   return new URLSearchParams(query || "").get("template") || "";
 }
 
+// The name comes first, so browser tabs and history stay tellable apart.
+export function pageTitle(name, section) {
+  return [name, section, "turaes"].filter(Boolean).join(" · ");
+}
+
 export function parseRoute(hash) {
   const raw = String(hash || "").replace(/^#/, "");
   const qIndex = raw.indexOf("?");

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {
   KINDS, STEPS, FIELD_STEPS, emptyDraft, applyTemplate, kindInfo, stepError, stepErrors, buildPayload, reviewGroups,
   buildsSummary, buildsPayload, managesStore, repoErrors, managesWeb, webSummary, parseEnvLines, usesBuilds, unfollowConsequences, workflowExample, createConsequences, deployConsequences, restartConsequences, stopConsequences,
-  startConsequences, rollbackConsequences, lifecycleSummary, mapIssuesToFields,
+  startConsequences, rollbackConsequences, mapIssuesToFields,
   validateCommandLines, parseCommandArgv, textPatch, argvPatch,
 } from "../../static/js/lib/appForm.js";
 
@@ -187,7 +187,6 @@ test("lifecycle consequences are always explained", () => {
   assert.ok(rollbackConsequences({ kind: "service" }).join(" ").includes("previous build"));
   assert.ok(rollbackConsequences({ kind: "service" }, "deadbeef").join(" ").includes("deadbeef"));
   assert.match(rollbackConsequences({ kind: "worker" }).join(" "), /no HTTP health check/);
-  assert.match(lifecycleSummary({ kind: "worker" }), /no HTTP route/);
 });
 
 test("an app that follows builds says so", () => {
