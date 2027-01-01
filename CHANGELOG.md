@@ -7,6 +7,18 @@ contain breaking changes.
 
 ## [Unreleased]
 
+### Changed
+
+- Apps are checked side by side, so one that hangs no longer delays noticing
+  that another one fails.
+- Events are deleted after `retention_days`, like other history, and deleting
+  old history no longer reads whole tables.
+
+### Fixed
+
+- Unique visitors show the latest estimate instead of the highest one in the
+  selected period.
+
 ## [0.2.0] - 2027-01-01
 
 The first version on crates.io.

@@ -913,15 +913,9 @@ async fn show(state: &AppState, org_id: &str, name: &str, json: bool) -> Result<
         None => println!("cpu        (no samples yet)"),
     }
 
-    let visits = sqlx::query(
-        "SELECT COALESCE(SUM(visits),0) AS v, COALESCE(MAX(uniques),0) AS u \
-         FROM visit_metrics WHERE application_id = ? AND recorded_at >= datetime('now','-24 hours')",
-    )
-    .bind(&app.id)
-    .fetch_one(&state.pool)
-    .await?;
-    println!("visits_24h {}", visits.try_get::<i64, _>("v").unwrap_or(0));
-    println!("unique_24h {}", visits.try_get::<i64, _>("u").unwrap_or(0));
+    let (visits, uniques) = visits_24h(&state.pool, &app.id).await?;
+    println!("visits_24h {visits}");
+    println!("unique_24h {uniques}");
 
     let health = sqlx::query(
         "SELECT status, status_code, response_time_ms, checked_at FROM health_results \
@@ -942,4 +936,19 @@ async fn show(state: &AppState, org_id: &str, name: &str, json: bool) -> Result<
         );
     }
     Ok(())
+}
+
+/// Visits of the last day, and the unique visitors of the largest region. Those
+/// are estimates that cannot be added up, so each region counts with its latest.
+pub(crate) async fn visits_24h(pool: &turaes_core::db::Pool, app_id: &str) -> Result<(i64, i64)> {
+    // SQLite takes `uniques` from the row that has the max() time.
+    Ok(sqlx::query_as(
+        "SELECT COALESCE(SUM(v), 0), COALESCE(MAX(uniques), 0) FROM ( \
+           SELECT SUM(visits) AS v, uniques, MAX(recorded_at) FROM visit_metrics \
+           WHERE application_id = ? AND recorded_at >= datetime('now', '-24 hours') \
+           GROUP BY region)",
+    )
+    .bind(app_id)
+    .fetch_one(pool)
+    .await?)
 }

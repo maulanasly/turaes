@@ -8282,6 +8282,42 @@ async fn monitor_leaves_a_stopped_app_stopped() {
 }
 
 #[tokio::test]
+async fn unique_visitors_are_the_latest_estimate_not_the_highest() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    sqlx::query("INSERT INTO applications (id, name, binary_path, port) VALUES ('a', 'a', '', 1)")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::commands::visits_24h(&state.pool, "a").await.unwrap(),
+        (0, 0)
+    );
+    for (region, visits, uniques, age) in [
+        ("ID", 5, 40, "-3 hours"),
+        ("ID", 2, 7, "-1 hours"),
+        ("SG", 1, 9, "-2 hours"),
+        ("SG", 1, 90, "-25 hours"),
+    ] {
+        sqlx::query(
+            "INSERT INTO visit_metrics (id, application_id, region, visits, uniques, recorded_at) \
+             VALUES (lower(hex(randomblob(8))), 'a', ?, ?, ?, datetime('now', ?))",
+        )
+        .bind(region)
+        .bind(visits)
+        .bind(uniques)
+        .bind(age)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        crate::commands::visits_24h(&state.pool, "a").await.unwrap(),
+        (8, 9)
+    );
+}
+
+#[tokio::test]
 async fn old_history_is_deleted() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(dir.path()).await;

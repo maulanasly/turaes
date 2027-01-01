@@ -395,7 +395,7 @@ async fn scrape_metrics(state: &AppState, app: &Application, base: &str, memo: &
             .insert(visit.region.clone(), visit.visits);
         let entry = memo.bucket.visits.entry(visit.region).or_insert((0, 0));
         entry.0 += delta;
-        entry.1 = entry.1.max(visit.uniques);
+        entry.1 = visit.uniques;
     }
 }
 
