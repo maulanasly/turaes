@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   KINDS, STEPS, FIELD_STEPS, emptyDraft, applyTemplate, kindInfo, stepError, stepErrors, buildPayload, reviewGroups,
-  buildsSummary, managesWeb, webSummary, parseEnvLines, usesBuilds, unfollowConsequences, workflowExample, createConsequences, deployConsequences, restartConsequences, stopConsequences,
+  buildsSummary, buildsPayload, managesStore, repoErrors, managesWeb, webSummary, parseEnvLines, usesBuilds, unfollowConsequences, workflowExample, createConsequences, deployConsequences, restartConsequences, stopConsequences,
   startConsequences, rollbackConsequences, lifecycleSummary, mapIssuesToFields,
   validateCommandLines, parseCommandArgv, textPatch, argvPatch,
 } from "../../static/js/lib/appForm.js";
@@ -291,4 +291,28 @@ test("a domain on a server with an agent gets nginx and HTTPS", () => {
   assert.match(webSummary({ state: "waiting", checked_at: null }).text, /update/);
   assert.equal(webSummary({ state: "live", checked_at: "x", message: "" }).problem, false);
   assert.equal(webSummary({ state: "dns", checked_at: "x", message: "Add" }).text, "Add");
+});
+
+test("a store turaes can manage asks for the repository", () => {
+  const store = "https://builds.example.com";
+  const d = { ...emptyDraft("w1"), name: "shop", launchMode: "builds", port: "8000", builds_url: `${store}/` };
+  assert.equal(managesStore(d, []), false);
+  assert.equal(managesStore(d, [store]), true);
+  assert.equal(managesStore({ ...d, builds_admin_token: "k" }, []), true);
+  assert.deepEqual(stepErrors(d, 1), {});
+  assert.match(stepErrors(d, 1, [store]).builds_repo, /owner\/repository/);
+  const full = { ...d, builds_repo: "https://github.com/me/shop", builds_workflow: "ship.yaml" };
+  assert.deepEqual(stepErrors(full, 1, [store]), {});
+  assert.deepEqual(Object.keys(repoErrors({ ...full, builds_repo: "shop", builds_branch: "", builds_workflow: "a.sh" })),
+    ["builds_repo", "builds_branch", "builds_workflow"]);
+  assert.deepEqual(buildPayload(full, [store]).builds.repo, { repo: full.builds_repo, branch: "main", workflow: "ship.yaml" });
+  assert.equal("repo" in buildPayload(full).builds, false);
+  assert.equal(buildsPayload({ ...full, builds_admin_token: " k " }, true).admin_token, "k");
+  // The key never shows up in the review.
+  const review = JSON.stringify(reviewGroups({ ...full, builds_admin_token: "hunter2" }, "w1", [store]));
+  assert.match(review, /me\/shop, branch main, ship\.yaml/);
+  assert.doesNotMatch(review, /hunter2/);
+  const yaml = workflowExample("shop", store, "dev", "ship.yaml");
+  assert.match(yaml, /workflows\/ship\.yaml/);
+  assert.match(yaml, /branches: \[dev\][\s\S]*refs\/heads\/dev'/);
 });

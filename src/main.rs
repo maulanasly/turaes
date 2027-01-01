@@ -28,6 +28,7 @@ mod security;
 mod serve_static;
 mod sites;
 mod state;
+mod store_admin;
 mod web;
 
 #[cfg(test)]
@@ -65,6 +66,7 @@ async fn main() {
         bind,
         url,
         read_token_sha256,
+        admin_token_sha256,
         sources,
     }) = &cli.command
     {
@@ -73,6 +75,7 @@ async fn main() {
             dir: dir.clone(),
             url: url.trim_end_matches('/').to_string(),
             read_token_sha256: read_token_sha256.to_ascii_lowercase(),
+            admin_token_sha256: admin_token_sha256.to_ascii_lowercase(),
             sources,
             issuer: "https://token.actions.githubusercontent.com".into(),
         };

@@ -49,7 +49,8 @@ export const STEPS = ["Workload", "Process", "Placement", "Review"];
 // can jump straight to the input that caused them.
 export const FIELD_STEPS = {
   name: 1, binary_path: 1, publish_dir: 1, args: 1, command: 1, workdir: 1,
-  port: 1, health_path: 1, builds_url: 1, builds_token: 1, env: 1,
+  port: 1, health_path: 1, builds_url: 1, builds_token: 1,
+  builds_admin_token: 1, builds_repo: 1, builds_branch: 1, builds_workflow: 1, env: 1,
   server_id: 2, domain: 2, web: 2, max_body_mb: 2, runtime: 2, mem_limit_mb: 2, cpu_quota_pct: 2,
 };
 
@@ -81,6 +82,10 @@ export function emptyDraft(serverId = "local") {
     binary_path: "",
     builds_url: "",
     builds_token: "",
+    builds_admin_token: "",
+    builds_repo: "",
+    builds_branch: "main",
+    builds_workflow: "deploy.yml",
     env: "",
     args: "",
     command: "",
@@ -180,13 +185,48 @@ export function storeSource(name) {
   return `${name || "my-app"}=owner/repository@main:deploy.yml`;
 }
 
-export function workflowExample(name, url) {
-  const store = String(url || "https://builds.example.com").trim().replace(/\/+$/, "");
-  return `# .github/workflows/deploy.yml
+export function storeUrl(url) {
+  return String(url || "").trim().replace(/\/+$/, "");
+}
+
+// True when turaes can tell the store which repository uploads the app.
+export function managesStore(draft, managed) {
+  return managed.includes(storeUrl(draft.builds_url)) || !!draft.builds_admin_token.trim();
+}
+
+// Problems with the repository fields, which only count when they are shown.
+export function repoErrors(draft) {
+  const errors = {};
+  const repo = draft.builds_repo.trim().replace(/^https:\/\/github\.com\//, "");
+  if (!/^[^/\s]+\/[^/\s]+\/?$/.test(repo)) errors.builds_repo = "Enter it as owner/repository.";
+  if (!draft.builds_branch.trim()) errors.builds_branch = "Enter the branch to deploy.";
+  if (!/\.ya?ml$/.test(draft.builds_workflow.trim())) errors.builds_workflow = "Enter a file name like deploy.yml.";
+  return errors;
+}
+
+// The `builds` object of the API. `repo` is left out when the store's list is
+// edited by hand.
+export function buildsPayload(draft, withRepo) {
+  const builds = { url: draft.builds_url.trim() };
+  if (draft.builds_token.trim()) builds.token = draft.builds_token.trim();
+  if (draft.builds_admin_token.trim()) builds.admin_token = draft.builds_admin_token.trim();
+  if (withRepo) {
+    builds.repo = {
+      repo: draft.builds_repo.trim(),
+      branch: draft.builds_branch.trim(),
+      workflow: draft.builds_workflow.trim(),
+    };
+  }
+  return builds;
+}
+
+export function workflowExample(name, url, branch = "main", workflow = "deploy.yml") {
+  const store = storeUrl(url) || "https://builds.example.com";
+  return `# .github/workflows/${workflow}
 name: Deploy
 on:
   push:
-    branches: [main]
+    branches: [${branch}]
   workflow_dispatch: {}
 permissions:
   contents: read
@@ -196,7 +236,7 @@ env:
   PROGRAM: path/to/your/program
 jobs:
   build:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/${branch}'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -276,7 +316,7 @@ export function resourceLimitErrors(runtime, memLimit, cpuLimit) {
 
 // Blocking errors keyed by payload field. Ranges and kind/runtime constraints
 // mirror the API so review never knowingly submits an invalid draft.
-export function stepErrors(draft, step) {
+export function stepErrors(draft, step, managed = []) {
   const errors = {};
   if (step === 0) {
     if (!KINDS.some((k) => k.id === draft.kind)) errors.kind = "Choose a workload type.";
@@ -299,6 +339,7 @@ export function stepErrors(draft, step) {
     } else if (usesBuilds(draft)) {
       const error = buildsUrlError(draft.builds_url);
       if (error) errors.builds_url = error;
+      if (managesStore(draft, managed)) Object.assign(errors, repoErrors(draft));
     } else if (!draft.binary_path.trim()) {
       errors.binary_path = "A prebuilt binary path is required.";
     }
@@ -332,7 +373,7 @@ export function stepError(draft, step) {
 }
 
 // API payload for POST /apps. Only sends fields that apply to the workload.
-export function buildPayload(draft) {
+export function buildPayload(draft, managed = []) {
   const kind = draft.kind;
   const payload = { kind, name: draft.name.trim() };
   if (draft.description.trim()) payload.description = draft.description.trim();
@@ -343,8 +384,7 @@ export function buildPayload(draft) {
     const { lines } = validateCommandLines(draft.command);
     payload.command = lines;
   } else if (usesBuilds(draft)) {
-    payload.builds = { url: draft.builds_url.trim() };
-    if (draft.builds_token.trim()) payload.builds.token = draft.builds_token.trim();
+    payload.builds = buildsPayload(draft, managesStore(draft, managed));
   } else {
     payload.binary_path = draft.binary_path.trim();
   }
@@ -371,7 +411,7 @@ export function buildPayload(draft) {
 }
 
 // Grouped rows for the review-before-create summary.
-export function reviewGroups(draft, serverLabel) {
+export function reviewGroups(draft, serverLabel, managed = []) {
   const kind = kindInfo(draft.kind);
   const identity = [["Name", draft.name.trim() || "n/a"]];
   if (draft.description.trim()) identity.push(["Description", draft.description.trim()]);
@@ -383,7 +423,12 @@ export function reviewGroups(draft, serverLabel) {
   else if (useCommand) {
     const { lines } = validateCommandLines(draft.command);
     process.push(["Command", lines.length > 0 ? lines.join(" ") : "n/a"]);
-  } else if (usesBuilds(draft)) process.push(["Build store", draft.builds_url.trim() || "n/a"]);
+  } else if (usesBuilds(draft)) {
+    process.push(["Build store", draft.builds_url.trim() || "n/a"]);
+    if (managesStore(draft, managed)) {
+      process.push(["Repository", `${draft.builds_repo.trim()}, branch ${draft.builds_branch.trim()}, ${draft.builds_workflow.trim()}`]);
+    }
+  }
   else process.push(["Binary", draft.binary_path.trim() || "n/a"]);
   if (!useCommand && draft.args.trim()) process.push(["Arguments", draft.args.trim()]);
   if (draft.workdir.trim()) process.push(["Working directory", draft.workdir.trim()]);
@@ -479,10 +524,11 @@ export function webSummary(web) {
 }
 
 // What changes when an app stops following builds.
-export function unfollowConsequences(app) {
+export function unfollowConsequences(app, managed = false) {
   return [
     "The app keeps running the build it has now.",
     "New builds from GitHub are no longer deployed.",
+    ...(managed ? ["The store refuses further uploads for it and deletes its builds. Builds already on turaes stay."] : []),
     `Deploy goes back to using the file ${app.binary_path} on turaes' own server.`,
   ];
 }

@@ -35,13 +35,79 @@ const KEEP: usize = 20;
 /// Unknown key ids refetch the key set at most this often.
 const KEYS_MIN_AGE: Duration = Duration::from_secs(60);
 const INDEX: &str = "index.json";
+/// App names have no dot, so this never clashes with an app's directory.
+const SOURCES: &str = "sources.json";
 
 /// The only workflow allowed to upload an app.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Source {
     pub repo: String,
     pub branch: String,
     pub workflow: String,
+}
+
+impl Source {
+    /// Clean up what a person typed and refuse what GitHub would not accept.
+    pub fn checked(&self) -> Result<Self> {
+        let refuse = |field: &str, detail: &str| Error::FieldValidation {
+            field: field.into(),
+            detail: detail.into(),
+        };
+        let plain = |text: &str, extra: &str| {
+            !text.is_empty()
+                && text.len() <= 200
+                && !text.contains("..")
+                && !text.starts_with(['-', '/', '.'])
+                && !text.ends_with(['/', '.'])
+                && text
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c) || extra.contains(c))
+        };
+        let repo = self.repo.trim();
+        let repo = repo.strip_prefix("https://github.com/").unwrap_or(repo);
+        let repo = repo.trim_end_matches('/');
+        let repo = repo.strip_suffix(".git").unwrap_or(repo);
+        let named = repo
+            .split_once('/')
+            .is_some_and(|(owner, name)| plain(owner, "") && plain(name, ""));
+        if !named {
+            return Err(refuse("builds_repo", "must look like owner/repository"));
+        }
+        let branch = self.branch.trim();
+        if !plain(branch, "/") {
+            return Err(refuse("builds_branch", "must be a branch name like main"));
+        }
+        let workflow = self.workflow.trim();
+        let workflow = workflow
+            .strip_prefix(".github/workflows/")
+            .unwrap_or(workflow);
+        let yaml = workflow.ends_with(".yml") || workflow.ends_with(".yaml");
+        if !yaml || !plain(workflow, "") {
+            return Err(refuse(
+                "builds_workflow",
+                "must be a file name like deploy.yml",
+            ));
+        }
+        Ok(Self {
+            repo: repo.into(),
+            branch: branch.into(),
+            workflow: workflow.into(),
+        })
+    }
+
+    /// GitHub counts runs per workflow, so only the same one keeps its numbers.
+    fn same_numbers(&self, other: &Self) -> bool {
+        self.repo.eq_ignore_ascii_case(&other.repo) && self.workflow == other.workflow
+    }
+}
+
+/// An entry of the store's list, as the control plane sees it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Allowed {
+    #[serde(flatten)]
+    pub source: Source,
+    /// Comes from the store's own settings and can only be changed there.
+    pub fixed: bool,
 }
 
 /// Parse `app=owner/repo@branch:workflow.yml`, comma separated.
@@ -68,9 +134,6 @@ pub fn parse_sources(text: &str) -> Result<HashMap<String, Source>> {
             ))
         })?;
         out.insert(app, source);
-    }
-    if out.is_empty() {
-        return Err(Error::Config("no build sources configured".into()));
     }
     Ok(out)
 }
@@ -103,6 +166,9 @@ pub struct BuildsConfig {
     pub url: String,
     /// SHA-256 of the token readers present.
     pub read_token_sha256: String,
+    /// SHA-256 of the token that may change who uploads. Empty turns that off.
+    pub admin_token_sha256: String,
+    /// Sources set on this host. They win over the ones set through the API.
     pub sources: HashMap<String, Source>,
     /// OIDC issuer: GitHub, except in tests.
     pub issuer: String,
@@ -112,7 +178,9 @@ struct Store {
     cfg: BuildsConfig,
     http: reqwest::Client,
     keys: Mutex<Option<(Instant, JwkSet)>>,
-    /// Held while an index changes.
+    /// Sources set through the API, kept in `sources.json`.
+    added: std::sync::RwLock<HashMap<String, Source>>,
+    /// Held while an index or the sources change.
     index: Mutex<()>,
 }
 
@@ -142,7 +210,23 @@ pub fn router(cfg: BuildsConfig) -> Result<Router> {
             "the read token must be given as a SHA-256 hash".into(),
         ));
     }
+    let admin = &cfg.admin_token_sha256;
+    if !admin.is_empty() && (admin.len() != 64 || *admin == cfg.read_token_sha256) {
+        return Err(Error::Config(
+            "the admin token must be given as a SHA-256 hash and differ from the read token".into(),
+        ));
+    }
+    if admin.is_empty() && cfg.sources.is_empty() {
+        return Err(Error::Config("no build sources configured".into()));
+    }
+    let added = match std::fs::read(cfg.dir.join(SOURCES)) {
+        Ok(body) => serde_json::from_slice(&body)
+            .map_err(|e| Error::Config(format!("unreadable {SOURCES}: {e}")))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+        Err(e) => return Err(e.into()),
+    };
     let store = Arc::new(Store {
+        added: std::sync::RwLock::new(added),
         cfg,
         http: reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
@@ -156,6 +240,8 @@ pub fn router(cfg: BuildsConfig) -> Result<Router> {
         .route("/v1/{app}", put(upload).layer(DefaultBodyLimit::disable()))
         .route("/v1/{app}/latest", get(latest))
         .route("/v1/{app}/files/{sha256}", get(download))
+        .route("/admin/sources", get(list_sources))
+        .route("/admin/sources/{app}", put(allow).delete(forbid))
         .with_state(store))
 }
 
@@ -193,12 +279,41 @@ impl Store {
             .map_err(internal)
     }
 
+    fn source(&self, app: &str) -> Option<Source> {
+        let added = || self.added.read().ok()?.get(app).cloned();
+        self.cfg.sources.get(app).cloned().or_else(added)
+    }
+
+    fn admin(&self, headers: &HeaderMap) -> Result<()> {
+        if self.cfg.admin_token_sha256.is_empty() {
+            return Err(Error::NotFound("managing sources is turned off".into()));
+        }
+        if !secrets_equal(&token_hash(bearer(headers)?), &self.cfg.admin_token_sha256) {
+            return Err(Error::Unauthorized("invalid token".into()));
+        }
+        Ok(())
+    }
+
+    /// Change the list on disk first, then in memory.
+    async fn change(&self, app: &str, source: Option<Source>) -> Result<()> {
+        let mut next = self.added.read().map_err(internal)?.clone();
+        match source {
+            Some(source) => next.insert(app.to_string(), source),
+            None => next.remove(app),
+        };
+        tokio::fs::create_dir_all(&self.cfg.dir).await?;
+        let tmp = self.cfg.dir.join(".tmp-sources");
+        tokio::fs::write(&tmp, serde_json::to_vec_pretty(&next).map_err(internal)?).await?;
+        tokio::fs::rename(&tmp, self.cfg.dir.join(SOURCES)).await?;
+        *self.added.write().map_err(internal)? = next;
+        Ok(())
+    }
+
     /// Check that an upload comes from the workflow configured for `app`.
-    async fn uploader(&self, app: &str, token: &str) -> Result<Claims> {
+    /// Returns that workflow too, since it may change during a long upload.
+    async fn uploader(&self, app: &str, token: &str) -> Result<(Claims, Source)> {
         let source = self
-            .cfg
-            .sources
-            .get(app)
+            .source(app)
             .ok_or_else(|| Error::NotFound(format!("app '{app}'")))?;
         let refused = |why: String| Error::Unauthorized(format!("upload token refused: {why}"));
         let kid = jsonwebtoken::decode_header(token)
@@ -215,28 +330,29 @@ impl Store {
             .map_err(|e| refused(e.to_string()))?
             .claims;
         let git_ref = format!("refs/heads/{}", source.branch);
+        // Repository names do not depend on case at GitHub.
         let workflow = format!(
             "{}/.github/workflows/{}@{git_ref}",
-            source.repo, source.workflow
+            claims.repository, source.workflow
         );
-        if claims.repository != source.repo
+        if !claims.repository.eq_ignore_ascii_case(&source.repo)
             || claims.git_ref != git_ref
             || claims.workflow_ref != workflow
             || !matches!(claims.event_name.as_str(), "push" | "workflow_dispatch")
         {
             return Err(Error::Forbidden(format!(
-                "'{app}' takes builds only from {workflow}, not {} ({})",
-                claims.workflow_ref, claims.event_name
+                "'{app}' takes builds only from {}/.github/workflows/{}@{git_ref}, not {} ({})",
+                source.repo, source.workflow, claims.workflow_ref, claims.event_name
             )));
         }
-        Ok(claims)
+        Ok((claims, source))
     }
 
     fn reader(&self, app: &str, headers: &HeaderMap) -> Result<PathBuf> {
         if !secrets_equal(&token_hash(bearer(headers)?), &self.cfg.read_token_sha256) {
             return Err(Error::Unauthorized("invalid token".into()));
         }
-        if !self.cfg.sources.contains_key(app) {
+        if self.source(app).is_none() {
             return Err(Error::NotFound(format!("app '{app}'")));
         }
         Ok(self.cfg.dir.join(app))
@@ -259,7 +375,7 @@ async fn upload(
     headers: HeaderMap,
     body: Body,
 ) -> Result<(StatusCode, Json<Build>)> {
-    let claims = store.uploader(&app, bearer(&headers)?).await?;
+    let (claims, source) = store.uploader(&app, bearer(&headers)?).await?;
     let number: i64 = claims.run_number.parse().map_err(internal)?;
     let expected = headers
         .get("x-sha256")
@@ -303,6 +419,11 @@ async fn upload(
         created_at: chrono::Utc::now().to_rfc3339(),
     };
     let _guard = store.index.lock().await;
+    if store.source(&app).as_ref() != Some(&source) {
+        return Err(Error::Forbidden(format!(
+            "'{app}' stopped taking builds from this workflow during the upload"
+        )));
+    }
     tokio::fs::rename(&tmp.0, dir.join(&build.sha256)).await?;
     let mut builds = read_index(&dir).await?;
     builds.retain(|b| b.number != number);
@@ -319,6 +440,75 @@ async fn upload(
     }
     tracing::info!(%app, number, commit = %build.commit, "build stored");
     Ok((StatusCode::CREATED, Json(build)))
+}
+
+/// `GET /admin/sources`
+async fn list_sources(
+    State(store): State<Arc<Store>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>> {
+    store.admin(&headers)?;
+    let added = store.added.read().map_err(internal)?.clone();
+    let entry = |fixed| move |(app, source)| (app, Allowed { source, fixed });
+    let mut all: HashMap<String, Allowed> = added.into_iter().map(entry(false)).collect();
+    all.extend(store.cfg.sources.clone().into_iter().map(entry(true)));
+    Ok(Json(serde_json::json!({ "sources": all })))
+}
+
+fn changeable(store: &Store, app: &str) -> Result<()> {
+    if !valid_app(app) {
+        return Err(Error::BadRequest(format!("'{app}' is not an app name")));
+    }
+    if store.cfg.sources.contains_key(app) {
+        return Err(Error::Conflict(format!(
+            "'{app}' is set in the store's own settings (TURAES_BUILDS_SOURCES) and can only be changed there"
+        )));
+    }
+    Ok(())
+}
+
+async fn drop_builds(store: &Store, app: &str) -> Result<()> {
+    match tokio::fs::remove_dir_all(store.cfg.dir.join(app)).await {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+/// `PUT /admin/sources/{app}`: let one workflow upload an app.
+async fn allow(
+    State(store): State<Arc<Store>>,
+    UrlPath(app): UrlPath<String>,
+    headers: HeaderMap,
+    Json(source): Json<Source>,
+) -> Result<Json<serde_json::Value>> {
+    store.admin(&headers)?;
+    changeable(&store, &app)?;
+    let source = source.checked()?;
+    let _guard = store.index.lock().await;
+    let reset = store
+        .source(&app)
+        .is_some_and(|before| !before.same_numbers(&source));
+    store.change(&app, Some(source.clone())).await?;
+    if reset {
+        drop_builds(&store, &app).await?;
+    }
+    tracing::info!(%app, repo = %source.repo, branch = %source.branch, workflow = %source.workflow, reset, "source allowed");
+    Ok(Json(serde_json::json!({ "reset": reset })))
+}
+
+/// `DELETE /admin/sources/{app}`: refuse further uploads and drop the builds.
+async fn forbid(
+    State(store): State<Arc<Store>>,
+    UrlPath(app): UrlPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>> {
+    store.admin(&headers)?;
+    changeable(&store, &app)?;
+    let _guard = store.index.lock().await;
+    store.change(&app, None).await?;
+    drop_builds(&store, &app).await?;
+    tracing::info!(%app, "source removed");
+    Ok(Json(serde_json::json!({})))
 }
 
 /// Removes an upload that was not kept.

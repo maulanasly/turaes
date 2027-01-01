@@ -70,8 +70,12 @@ pub async fn run(state: &AppState, cmd: AppCommand, org: Option<&str>, json: boo
             name,
             url,
             token_file,
+            admin_token_file,
             off,
-        } => follow(state, &org_id, &name, url.zip(token_file), off).await,
+        } => match admin_token_file {
+            Some(file) => save_admin_token(state, &org_id, &name, &file).await,
+            None => follow(state, &org_id, &name, url.zip(token_file), off).await,
+        },
         AppCommand::Remove { name } => remove(state, &org_id, &name).await,
         AppCommand::List => list(&state.pool, &org_id, json).await,
         AppCommand::Show { name } => show(state, &org_id, &name, json).await,
@@ -695,6 +699,31 @@ async fn rollback(state: &AppState, org_id: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Save the admin key of the store an app follows, once the store accepts it.
+async fn save_admin_token(
+    state: &AppState,
+    org_id: &str,
+    name: &str,
+    file: &std::path::Path,
+) -> Result<()> {
+    let app = secrets_app(state, org_id, name).await?;
+    let follows = crate::follow::status(&state.pool, &app.id)
+        .await?
+        .ok_or_else(|| Error::BadRequest(format!("'{name}' does not follow a build store")))?;
+    let token = tokio::fs::read_to_string(file)
+        .await
+        .map_err(|e| Error::BadRequest(format!("cannot read {}: {e}", file.display())))?;
+    let admin = crate::store_admin::Admin::new(&follows.url, &token);
+    let known = admin.list().await?;
+    admin.save(state).await?;
+    println!(
+        "{} can be managed from the dashboard ({} apps allowed)",
+        follows.url,
+        known.len()
+    );
+    Ok(())
+}
+
 async fn follow(
     state: &AppState,
     org_id: &str,
@@ -709,6 +738,8 @@ async fn follow(
             let source = crate::follow::Source {
                 url: url.clone(),
                 token: Some(token),
+                repo: None,
+                admin_token: None,
             };
             crate::follow::set(state, &app, &source).await?;
             Some(serde_json::json!({"url": url, "via": "cli"}))

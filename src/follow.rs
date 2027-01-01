@@ -15,6 +15,7 @@ use crate::audit;
 use crate::builds::Build;
 use crate::routes::apps::deploy_app_hash;
 use crate::state::AppState;
+use crate::store_admin::Admin;
 
 const INTERVAL: Duration = Duration::from_secs(60);
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
@@ -258,6 +259,11 @@ pub struct Source {
     pub url: String,
     /// Read token. May be left out for a store another app already follows.
     pub token: Option<String>,
+    /// Workflow the store should take builds from. May be left out when the
+    /// store already knows the app.
+    pub repo: Option<crate::builds::Source>,
+    /// Admin key of the store. May be left out once it is saved.
+    pub admin_token: Option<String>,
 }
 
 /// A checked [`Source`]: normalized URL and sealed token.
@@ -265,17 +271,43 @@ pub struct Source {
 pub struct Checked {
     pub url: String,
     token_enc: String,
+    /// The workflow to allow at the store, unless it already is.
+    allow: Option<crate::builds::Source>,
+    /// A key the store accepted.
+    admin: Option<Admin>,
 }
 
-/// Check a source before anything is written.
-pub async fn resolve(state: &AppState, source: &Source) -> Result<Checked> {
+impl Checked {
+    /// Tell the store, before the app relies on it. Returns whether the store
+    /// dropped the app's builds.
+    pub async fn allow(&self, state: &AppState, app: &str) -> Result<bool> {
+        let Some(admin) = &self.admin else {
+            return Ok(false);
+        };
+        let reset = match &self.allow {
+            Some(source) => admin.allow(app, source).await?,
+            None => false,
+        };
+        admin.save(state).await?;
+        Ok(reset)
+    }
+
+    pub fn repo(&self) -> Option<&crate::builds::Source> {
+        self.allow.as_ref()
+    }
+}
+
+/// Check a source for `app` before anything is written. A `new` app may not
+/// take over a name the store already uses for another repository.
+pub async fn resolve(state: &AppState, app: &str, source: &Source, new: bool) -> Result<Checked> {
     let refuse = |field: &str, detail: &str| Error::FieldValidation {
         field: field.into(),
         detail: detail.into(),
     };
     let url = source.url.trim().trim_end_matches('/');
     let plain = reqwest::Url::parse(url).is_ok_and(|u| {
-        u.scheme() == "https"
+        // Tests run their store on loopback.
+        (u.scheme() == "https" || cfg!(test) && u.host_str() == Some("127.0.0.1"))
             && u.username().is_empty()
             && u.password().is_none()
             && u.query().is_none()
@@ -302,9 +334,52 @@ pub async fn resolve(state: &AppState, source: &Source) -> Result<Checked> {
     } else {
         state.secrets.seal(token)?
     };
+    let given = source.admin_token.as_deref().map(str::trim);
+    let admin = match given.filter(|t| !t.is_empty()) {
+        Some(token) => Some(Admin::new(url, token)),
+        None => Admin::saved(state, url).await?,
+    };
+    let repo = source.repo.as_ref().map(|r| r.checked()).transpose()?;
+    let allow = match (repo, &admin) {
+        (None, None) => None,
+        (Some(_), None) => {
+            return Err(refuse(
+                "builds_admin_token",
+                "is required the first time, to change who may upload",
+            ))
+        }
+        (None, Some(admin)) => {
+            if !admin.list().await?.contains_key(app) {
+                return Err(refuse(
+                    "builds_repo",
+                    "is required, because the store does not know this app yet",
+                ));
+            }
+            None
+        }
+        (Some(repo), Some(admin)) => {
+            let known = admin.list().await?.remove(app);
+            match known {
+                // Nothing to change; a fixed entry could not be anyway.
+                Some(known) if known.source == repo => None,
+                Some(known) if new => {
+                    return Err(refuse(
+                        "builds_repo",
+                        &format!(
+                            "the store already takes builds of '{app}' from {}; choose another app name or that repository",
+                            known.source.repo
+                        ),
+                    ))
+                }
+                _ => Some(repo),
+            }
+        }
+    };
     Ok(Checked {
         url: url.to_string(),
         token_enc,
+        allow,
+        admin,
     })
 }
 
@@ -331,8 +406,17 @@ pub async fn set(state: &AppState, app: &Application, source: &Source) -> Result
             "only web services that run a prebuilt binary can follow builds".into(),
         ));
     }
-    let source = resolve(state, source).await?;
-    save(&mut *state.pool.acquire().await?, &app.id, &source).await
+    let source = resolve(state, &app.name, source, false).await?;
+    let reset = source.allow(state, &app.name).await?;
+    save(&mut *state.pool.acquire().await?, &app.id, &source).await?;
+    if reset {
+        // The new workflow's builds start at 1 again.
+        sqlx::query("UPDATE build_sources SET last_number = 0 WHERE application_id = ?")
+            .bind(&app.id)
+            .execute(&state.pool)
+            .await?;
+    }
+    Ok(())
 }
 
 /// Stop following. The app keeps running the build it has.

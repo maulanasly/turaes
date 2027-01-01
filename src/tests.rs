@@ -8812,6 +8812,7 @@ async fn build_store(
         dir: dir.join("builds"),
         url: url.clone(),
         read_token_sha256: turaes_core::crypto::token_hash("reader"),
+        admin_token_sha256: turaes_core::crypto::token_hash("admin"),
         sources: crate::builds::parse_sources("shop=me/shop@main:dev.yml").unwrap(),
         issuer: issuer_url.clone(),
     };
@@ -9273,7 +9274,7 @@ async fn app_following_builds_is_created_from_the_dashboard() {
     assert_eq!((status, &body["field"]), (422, &json!("command")));
 
     let (status, _) = send("DELETE", builds, json!(null)).await;
-    assert_eq!(status, 204);
+    assert_eq!(status, 200);
     let (_, shown) = send("GET", format!("/apps/{id}"), json!(null)).await;
     assert_eq!(shown["builds"], json!(null));
 }
@@ -9607,6 +9608,169 @@ async fn server_sites_are_listed_and_expiring_certificates_alert() {
         Some(&tenant),
         "GET",
         "/api/v1/servers/w1/sites",
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+/// With the store's admin key, creating an app lets its repository upload, a
+/// new workflow starts over, and removing the app shuts the door again.
+#[tokio::test]
+async fn the_control_plane_manages_who_uploads() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((url, sign)) = build_store(dir.path()).await else {
+        return;
+    };
+    let http = reqwest::Client::new();
+    // The list is closed to readers and strangers.
+    for token in ["reader", "nope"] {
+        let list = http.get(format!("{url}/admin/sources"));
+        assert_eq!(list.bearer_auth(token).send().await.unwrap().status(), 401);
+        let put = http.put(format!("{url}/admin/sources/blog"));
+        let put = put.json(&json!({"repo": "a/b", "branch": "main", "workflow": "d.yml"}));
+        assert_eq!(put.bearer_auth(token).send().await.unwrap().status(), 401);
+    }
+
+    let state = test_state(dir.path()).await;
+    let send = |method: &'static str, path: String, body: serde_json::Value| {
+        let router = app::build_router(state.clone());
+        async move {
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("/api/v1/orgs/default{path}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let resp = router.oneshot(request).await.unwrap();
+            (resp.status().as_u16(), body_json(resp).await)
+        }
+    };
+    let upload = |number: i64, repo: &str, workflow: &str| {
+        let token = sign(
+            number,
+            json!({
+                "repository": repo,
+                "workflow_ref": format!("{repo}/.github/workflows/{workflow}@refs/heads/main"),
+            }),
+        );
+        let request = http
+            .put(format!("{url}/v1/blog"))
+            .bearer_auth(token)
+            .header("x-sha256", turaes_core::crypto::token_hash("build"))
+            .body("build");
+        async move { request.send().await.unwrap().status().as_u16() }
+    };
+    let repo =
+        |repo: &str, workflow: &str| json!({"repo": repo, "branch": "main", "workflow": workflow});
+    let draft = |name: &str, builds: serde_json::Value| json!({"name": name, "kind": "service", "port": 9650, "builds": builds});
+
+    assert_eq!(upload(1, "Me/blog", "deploy.yml").await, 404);
+    for (name, builds, field) in [
+        // No key yet, a wrong key, no repository, and bad names.
+        (
+            "blog",
+            json!({"url": url, "token": "reader", "repo": repo("me/blog", "deploy.yml")}),
+            "builds_admin_token",
+        ),
+        (
+            "blog",
+            json!({"url": url, "token": "reader", "admin_token": "x", "repo": repo("me/blog", "deploy.yml")}),
+            "builds_admin_token",
+        ),
+        (
+            "blog",
+            json!({"url": url, "token": "reader", "admin_token": "admin"}),
+            "builds_repo",
+        ),
+        (
+            "blog",
+            json!({"url": url, "token": "reader", "admin_token": "admin", "repo": repo("blog", "deploy.yml")}),
+            "builds_repo",
+        ),
+        (
+            "blog",
+            json!({"url": url, "token": "reader", "admin_token": "admin", "repo": repo("me/blog", "deploy.sh")}),
+            "builds_workflow",
+        ),
+        // The store already takes this name from another repository.
+        (
+            "shop",
+            json!({"url": url, "token": "reader", "admin_token": "admin", "repo": repo("me/other", "dev.yml")}),
+            "builds_repo",
+        ),
+    ] {
+        let (status, error) = send("POST", "/apps".into(), draft(name, builds)).await;
+        assert_eq!((status, &error["field"]), (422, &json!(field)), "{error}");
+    }
+    let (_, stores) = send("GET", "/build-stores".into(), json!(null)).await;
+    assert_eq!(stores["managed"], json!([]), "a refused key is not kept");
+
+    // What people paste is cleaned up.
+    let given = repo(
+        "https://github.com/me/blog.git",
+        ".github/workflows/deploy.yml",
+    );
+    let builds = json!({"url": url, "token": "reader", "admin_token": "admin", "repo": given});
+    let (status, created) = send("POST", "/apps".into(), draft("blog", builds)).await;
+    assert_eq!(status, 201, "{created}");
+    let id = created["application"]["id"].as_str().unwrap().to_string();
+    let (_, stores) = send("GET", "/build-stores".into(), json!(null)).await;
+    assert_eq!(stores["managed"], json!([url]));
+    let (_, shown) = send("GET", format!("/apps/{id}/builds/source"), json!(null)).await;
+    assert_eq!(
+        shown["source"],
+        json!({"repo": "me/blog", "branch": "main", "workflow": "deploy.yml", "fixed": false})
+    );
+    // GitHub reports the name as its owner writes it.
+    assert_eq!(upload(7, "Me/blog", "deploy.yml").await, 201);
+    assert_eq!(upload(8, "me/other", "deploy.yml").await, 403);
+
+    // Same workflow: nothing starts over. Another one: its numbers start at 1.
+    sqlx::query("UPDATE build_sources SET last_number = 7")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let path = format!("/apps/{id}/builds");
+    let same = json!({"url": url, "repo": repo("me/blog", "deploy.yml")});
+    let (_, body) = send("PUT", path.clone(), same).await;
+    assert_eq!(body["builds"]["last_number"], 7);
+    let moved = json!({"url": url, "repo": repo("me/blog", "ship.yml")});
+    let (_, body) = send("PUT", path.clone(), moved).await;
+    assert_eq!(body["builds"]["last_number"], 0);
+    assert_eq!(upload(9, "me/blog", "deploy.yml").await, 403);
+    let latest = || {
+        let request = http
+            .get(format!("{url}/v1/blog/latest"))
+            .bearer_auth("reader");
+        async move { request.send().await.unwrap().status().as_u16() }
+    };
+    assert_eq!(latest().await, 404, "the old workflow's builds are gone");
+    assert_eq!(upload(1, "me/blog", "ship.yml").await, 201);
+    assert_eq!(latest().await, 200);
+
+    // The list survives a restart of the store.
+    let saved = std::fs::read_to_string(dir.path().join("builds/sources.json")).unwrap();
+    assert!(saved.contains("ship.yml"));
+
+    // An entry from the store's own settings cannot be changed from here.
+    let put = http
+        .put(format!("{url}/admin/sources/shop"))
+        .bearer_auth("admin");
+    let put = put.json(&repo("me/evil", "dev.yml")).send().await.unwrap();
+    assert_eq!(put.status(), 409);
+
+    let path = format!("/api/v1/orgs/default/apps/{id}");
+    let resp = send_as(&state, None, "DELETE", &path, None).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(upload(2, "me/blog", "ship.yml").await, 404);
+
+    let tenant = seeded_token(&state, 880061, "tenant", "acme", "admin", "admin").await;
+    let resp = send_as(
+        &state,
+        Some(&tenant),
+        "GET",
+        "/api/v1/orgs/acme/build-stores",
         None,
     )
     .await;

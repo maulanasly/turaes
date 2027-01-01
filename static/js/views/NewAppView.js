@@ -6,10 +6,10 @@ import { toast } from "../lib/toast.js";
 import { serverName, serverOptions } from "../lib/format.js";
 import { roleAtLeast } from "../lib/access.js";
 import {
-  KINDS, STEPS, emptyDraft, applyTemplate, kindInfo, stepErrors, buildPayload, reviewGroups, createConsequences,
+  KINDS, STEPS, managesStore, storeUrl, emptyDraft, applyTemplate, kindInfo, stepErrors, buildPayload, reviewGroups, createConsequences,
   mapIssuesToFields, usesBuilds, managesWeb, canManageWeb,
 } from "../lib/appForm.js";
-import { BuildsHelp } from "../components/Builds.js";
+import { AdminKeyField, BuildsHelp, RepoFields } from "../components/Builds.js";
 import { Skeleton } from "../components/Skeleton.js";
 
 // Static constraints/consequences explainer reused across steps.
@@ -43,7 +43,7 @@ function ArgsField({ draft, set, fieldErrors }) {
 // written to storage: launch arguments can contain secrets.
 const drafts = new Map();
 
-function NewAppForm({ servers, onCreated, initial, isOperator, draftKey, stores, proxy }) {
+function NewAppForm({ servers, onCreated, initial, isOperator, draftKey, stores, managed, proxy }) {
   const saved = drafts.get(draftKey);
   const [draft, setDraft] = useState(() => {
     if (saved) return saved.draft;
@@ -85,7 +85,7 @@ function NewAppForm({ servers, onCreated, initial, isOperator, draftKey, stores,
   }, [focusField, step]);
 
   const next = () => {
-    const errors = stepErrors(draft, step);
+    const errors = stepErrors(draft, step, managed);
     const firstField = Object.keys(errors)[0];
     setFieldErrors(errors);
     if (firstField) {
@@ -133,7 +133,7 @@ function NewAppForm({ servers, onCreated, initial, isOperator, draftKey, stores,
     try {
       report = await oapi("/apps/preflight", {
         method: "POST",
-        body: JSON.stringify(buildPayload(draft)),
+        body: JSON.stringify(buildPayload(draft, managed)),
       });
     } catch (e) {
       // The preflight itself failed (auth, network): surface it globally and
@@ -159,7 +159,7 @@ function NewAppForm({ servers, onCreated, initial, isOperator, draftKey, stores,
       // Recheck immediately before writing: ports, quotas and domains may
       // have been claimed since the Review step ran its own check.
       if (!(await runPreflight())) return;
-      const r = await oapi("/apps", { method: "POST", body: JSON.stringify(buildPayload(draft)) });
+      const r = await oapi("/apps", { method: "POST", body: JSON.stringify(buildPayload(draft, managed)) });
       toast.success(`Created ${r.application.name}`);
       drafts.delete(draftKey);
       onCreated(r.application);
@@ -272,7 +272,7 @@ function NewAppForm({ servers, onCreated, initial, isOperator, draftKey, stores,
               <span class="muted small">GitHub uploads builds there, and turaes deploys each new one.</span>
               <${FieldError} errors=${fieldErrors} name="builds_url" />
             </label>
-            ${!stores.includes(draft.builds_url.trim().replace(/\/+$/, "")) ? html`
+            ${!stores.includes(storeUrl(draft.builds_url)) ? html`
               <label>Read token of the store
                 <input name="builds_token" type="password" autocomplete="off" value=${draft.builds_token}
                   aria-invalid=${fieldErrors.builds_token ? "true" : null}
@@ -281,7 +281,10 @@ function NewAppForm({ servers, onCreated, initial, isOperator, draftKey, stores,
                 <span class="muted small">Needed the first time a store is used. turaes remembers it for other apps.</span>
                 <${FieldError} errors=${fieldErrors} name="builds_token" />
               </label>` : null}
-            <${BuildsHelp} name=${draft.name.trim()} url=${draft.builds_url} />
+            ${!managed.includes(storeUrl(draft.builds_url)) ? html`
+              <${AdminKeyField} draft=${draft} set=${set} errors=${fieldErrors} />` : null}
+            ${managesStore(draft, managed) ? html`<${RepoFields} draft=${draft} set=${set} errors=${fieldErrors} />` : null}
+            <${BuildsHelp} name=${draft.name.trim()} draft=${draft} managed=${managesStore(draft, managed)} />
             <${ArgsField} draft=${draft} set=${set} fieldErrors=${fieldErrors} />` : html`
             <label>Binary path
               <input name="binary_path" placeholder="/srv/beruang/target/release/beruang-gateway" value=${draft.binary_path}
@@ -389,7 +392,7 @@ function NewAppForm({ servers, onCreated, initial, isOperator, draftKey, stores,
       ${step === 3 ? html`
         <div class="section-band"><h2>Review before you create</h2><span class="muted small">nothing has been created yet</span></div>
         <div class="review">
-          ${reviewGroups(draft, serverName(servers, draft.server_id)).map((g) => html`
+          ${reviewGroups(draft, serverName(servers, draft.server_id), managed).map((g) => html`
             <div class="review-group">
               <h3>${g.title}</h3>
               <table><tbody>
@@ -424,12 +427,17 @@ export function NewAppView({ servers, isOperator, role, template }) {
   const [error, setError] = useState(null);
   // Both only adjust the form, so a failed request falls back to the defaults.
   const [stores, setStores] = useState(isOperator ? null : []);
+  const [managed, setManaged] = useState([]);
   const [proxy, setProxy] = useState(null);
 
   useEffect(() => {
     let live = true;
     if (isOperator) {
-      oapi("/build-stores").then((r) => live && setStores(r.stores || [])).catch(() => live && setStores([]));
+      oapi("/build-stores").then((r) => {
+        if (!live) return;
+        setManaged(r.managed || []);
+        setStores(r.stores || []);
+      }).catch(() => live && setStores([]));
     }
     api("/health").then((r) => live && setProxy(r.proxy !== false)).catch(() => live && setProxy(true));
     return () => { live = false; };
@@ -460,7 +468,7 @@ export function NewAppView({ servers, isOperator, role, template }) {
           <div><a class="btn ghost" href="#/apps/new">Start blank</a></div>`
         : defaults === null || stores === null || proxy === null
         ? html`<${Skeleton} lines=${4} height=${28} />`
-        : html`<${NewAppForm} servers=${servers} initial=${defaults} isOperator=${isOperator} stores=${stores} proxy=${proxy}
+        : html`<${NewAppForm} servers=${servers} initial=${defaults} isOperator=${isOperator} stores=${stores} managed=${managed} proxy=${proxy}
             draftKey=${`${getOrg()}/${template || ""}`}
             onCreated=${(app) => replaceRoute(`#/apps/${app.id}/overview`)} />`}
     </section>`;
