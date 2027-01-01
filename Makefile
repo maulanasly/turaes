@@ -52,7 +52,10 @@ proxy-build: ## Release build with the Pingora proxy enabled (Linux)
 	$(CARGO) build --release --features proxy
 
 package-check: ## Build every crate from its crates.io package (publishes nothing)
-	$(CARGO) package --workspace --locked
+	@# A fresh target directory: cargo would otherwise check against the crates
+	@# it packaged last time under the same version.
+	dir="$$(mktemp -d)"; trap 'rm -rf "$$dir"' EXIT; \
+		CARGO_TARGET_DIR="$$dir" $(CARGO) package --workspace --locked
 
 verify: lint fmt-check test-all js-check test-js certs-check ## The gate: lint + fmt + tests + frontend + certs
 
