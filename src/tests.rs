@@ -3806,7 +3806,7 @@ async fn static_rollback_needs_a_previous_slot() {
             .unwrap();
 
     // Never deployed: nothing to cut back to.
-    let err = crate::deploy::rollback_static(&state, &app)
+    let err = crate::deploy::queue_static_rollback(&state, &app)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("never deployed"));
@@ -7607,6 +7607,313 @@ async fn drain_never_stops_the_slot_a_later_deploy_made_active() {
     assert_slot_serves(&state, 9481).await;
 }
 
+/// A second process on the same database: nothing in memory is shared.
+fn other_process(state: &AppState) -> AppState {
+    AppState::for_test(state.cfg.clone(), state.pool.clone())
+}
+
+/// End a server the way a crash does.
+async fn kill(server: tokio::task::JoinHandle<()>) {
+    server.abort();
+    let _ = server.await;
+}
+
+/// Statuses of an app's deployments, oldest first.
+async fn deploy_statuses(state: &AppState, id: &str) -> Vec<String> {
+    sqlx::query_scalar("SELECT status FROM deployments WHERE application_id = ? ORDER BY rowid")
+        .bind(id)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap()
+}
+
+async fn wait_for_statuses(state: &AppState, id: &str, want: &[&str]) {
+    let mut got = Vec::new();
+    for _ in 0..200 {
+        got = deploy_statuses(state, id).await;
+        if got == want {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("deployments are {got:?}, not {want:?}");
+}
+
+/// A build that never answers its health check.
+fn write_hanging_build(dir: &std::path::Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("hangs");
+    std::fs::write(&path, "#!/bin/sh\nexec /bin/sleep 60\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+#[tokio::test]
+async fn interrupted_deploy_is_finished_after_a_restart() {
+    use turaes_runtime::{RunState, Slot};
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let router = app::build_router(state.clone());
+    let _procs = ProcAppGuard::new(&state, "cutoff");
+    let good = write_health_server(dir.path());
+    let id = create_app(&router, "cutoff", &good, 9486).await;
+    crate::deploy::deploy_app(&state, &load_app(&state, &id).await)
+        .await
+        .unwrap();
+    crate::reconcile::finish(&state).await;
+
+    // Hangs in its health gate until the marker exists.
+    let marker = dir.path().join("ready");
+    let slow = dir.path().join("slow");
+    std::fs::write(
+        &slow,
+        format!(
+            "#!/bin/sh\nwhile [ ! -e {} ]; do sleep 0.1; done\nexec {good}\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    let hash = state.artifacts.put_file(&slow).await.unwrap();
+
+    let first = other_process(&state);
+    let server = tokio::spawn(crate::reconcile::run(first.clone()));
+    crate::deploy::queue_hash(
+        &first,
+        &load_app(&state, &id).await,
+        &hash,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    wait_for_statuses(&state, &id, &["running", "installing"]).await;
+    kill(server).await;
+    assert_eq!(load_app(&state, &id).await.active_port, Some(9486));
+
+    std::fs::write(&marker, "").unwrap();
+    let server = tokio::spawn(crate::reconcile::run(other_process(&state)));
+    wait_for_statuses(&state, &id, &["running", "running"]).await;
+    let app = load_app(&state, &id).await;
+    assert_eq!(app.active_port, Some(10486));
+    wait_until_stopped(&state, &app, Slot::A).await;
+    assert_eq!(slot_state(&state, &app, Slot::B).await, RunState::Running);
+    kill(server).await;
+}
+
+#[tokio::test]
+async fn deploy_interrupted_twice_is_given_up() {
+    use turaes_runtime::{RunState, Slot};
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let router = app::build_router(state.clone());
+    let _procs = ProcAppGuard::new(&state, "twice");
+    let source = write_health_server(dir.path());
+    let id = create_app(&router, "twice", &source, 9487).await;
+    crate::deploy::deploy_app(&state, &load_app(&state, &id).await)
+        .await
+        .unwrap();
+    crate::reconcile::finish(&state).await;
+    let app = load_app(&state, &id).await;
+    let hash = state
+        .artifacts
+        .put_file(std::path::Path::new(&write_hanging_build(dir.path())))
+        .await
+        .unwrap();
+    crate::deploy::queue_hash(&state, &app, &hash, Default::default())
+        .await
+        .unwrap();
+    for attempt in 1..=2 {
+        let server = tokio::spawn(crate::reconcile::run(other_process(&state)));
+        // The status alone may still be from the attempt before.
+        for _ in 0..200 {
+            let attempts: i64 = sqlx::query_scalar("SELECT max(attempts) FROM deployments")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+            if attempts == attempt {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        wait_for_statuses(&state, &id, &["running", "installing"]).await;
+        for _ in 0..100 {
+            if slot_state(&state, &app, Slot::B).await == RunState::Running {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        kill(server).await;
+    }
+
+    let server = tokio::spawn(crate::reconcile::run(other_process(&state)));
+    wait_for_statuses(&state, &id, &["running", "failed"]).await;
+    wait_until_stopped(&state, &app, Slot::B).await;
+    let app = load_app(&state, &id).await;
+    assert_eq!(
+        (app.status.as_str(), app.active_port),
+        ("running", Some(9487))
+    );
+    assert_slot_serves(&state, 9487).await;
+    kill(server).await;
+}
+
+#[tokio::test]
+async fn deploy_outlives_the_request_that_asked_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let router = app::build_router(state.clone());
+    let _procs = ProcAppGuard::new(&state, "hangup");
+    let source = write_health_server(dir.path());
+    let id = create_app(&router, "hangup", &source, 9488).await;
+    let server = tokio::spawn(crate::reconcile::run(other_process(&state)));
+
+    let uri = format!("/api/v1/orgs/default/apps/{id}/deploy");
+    let request = tokio::spawn(async move { post_json(router, &uri, json!({})).await });
+    for _ in 0..200 {
+        let audited: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = 'app.deploy'")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        if audited == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+
+    wait_for_statuses(&state, &id, &["running"]).await;
+    assert_slot_serves(&state, 9488).await;
+    kill(server).await;
+}
+
+#[tokio::test]
+async fn only_the_newest_queued_deploy_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let router = app::build_router(state.clone());
+    let _procs = ProcAppGuard::new(&state, "newest");
+    let source = write_health_server(dir.path());
+    let id = create_app(&router, "newest", &source, 9489).await;
+    let app = load_app(&state, &id).await;
+    let hanging = state
+        .artifacts
+        .put_file(std::path::Path::new(&write_hanging_build(dir.path())))
+        .await
+        .unwrap();
+    let older = crate::deploy::queue_hash(&state, &app, &hanging, Default::default())
+        .await
+        .unwrap();
+    // As from the command line next to a running server.
+    let cli = other_process(&state);
+    let newer = crate::deploy::queue_app(&cli, &app).await.unwrap();
+    let server = tokio::spawn(crate::reconcile::run(state.clone()));
+    let (older, newer) = tokio::join!(
+        crate::reconcile::wait(&state, &older),
+        crate::reconcile::wait(&cli, &newer)
+    );
+    assert!(matches!(
+        older.unwrap_err(),
+        turaes_core::Error::Conflict(_)
+    ));
+    newer.unwrap();
+    assert_eq!(
+        deploy_statuses(&state, &id).await,
+        ["superseded", "running"]
+    );
+    // It never ran, so there is nothing to go back to.
+    let resp = post_json(
+        router,
+        &format!("/api/v1/orgs/default/apps/{id}/rollback"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    kill(server).await;
+}
+
+#[tokio::test]
+async fn command_without_a_server_stops_the_replaced_slot_before_it_exits() {
+    use turaes_runtime::{RunState, Slot};
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let router = app::build_router(state.clone());
+    let _procs = ProcAppGuard::new(&state, "oneshot");
+    let source = write_health_server(dir.path());
+    let id = create_app(&router, "oneshot", &source, 9490).await;
+    for _ in 0..2 {
+        let deploy = crate::cli::AppCommand::Deploy {
+            name: "oneshot".into(),
+        };
+        crate::commands::run(&other_process(&state), deploy, None, false)
+            .await
+            .unwrap();
+    }
+    let app = load_app(&state, &id).await;
+    assert_eq!(app.active_port, Some(10490));
+    assert_eq!(slot_state(&state, &app, Slot::A).await, RunState::Stopped);
+    assert_eq!(slot_state(&state, &app, Slot::B).await, RunState::Running);
+}
+
+#[tokio::test]
+async fn deploy_queued_for_another_server_does_not_start_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let router = app::build_router(state.clone());
+    let source = write_health_server(dir.path());
+    let id = create_app(&router, "movedin", &source, 9492).await;
+    sqlx::query("INSERT INTO servers (id, name, address) VALUES ('w9', 'w9', '')")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let move_to = |server: &'static str| {
+        router.clone().oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/orgs/default/apps/{id}"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "server_id": server }).to_string()))
+                .unwrap(),
+        )
+    };
+    assert_eq!(move_to("w9").await.unwrap().status(), StatusCode::OK);
+    crate::deploy::queue_app(&state, &load_app(&state, &id).await)
+        .await
+        .unwrap();
+    assert_eq!(deploy_statuses(&state, &id).await, ["queued"]);
+    assert_eq!(move_to("local").await.unwrap().status(), StatusCode::OK);
+    assert_eq!(deploy_statuses(&state, &id).await, ["superseded"]);
+}
+
+#[tokio::test]
+async fn refused_settings_stay_a_client_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let router = app::build_router(state.clone());
+    let pubdir = dir.path().join("site");
+    std::fs::create_dir(&pubdir).unwrap();
+    let yaml = format!(
+        "name: nosite\nkind: static\nport: 9491\npublish_dir: {}\n",
+        pubdir.display()
+    );
+    apply_manifest(&state, "default", &yaml, dir.path(), false)
+        .await
+        .unwrap();
+    std::fs::remove_dir(&pubdir).unwrap();
+    let id: String = sqlx::query_scalar("SELECT id FROM applications WHERE name = 'nosite'")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    let uri = format!("/api/v1/orgs/default/apps/{id}/deploy");
+    let resp = post_json(router, &uri, json!({})).await;
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(body_json(resp).await["detail"]
+        .as_str()
+        .unwrap()
+        .contains("is not a directory"));
+    assert_eq!(deploy_statuses(&state, &id).await, ["failed"]);
+}
+
 /// Enough monitor passes to cross the unhealthy threshold.
 async fn monitor_passes(state: &AppState, id: &str, memo: &mut crate::monitor::AppMemo) {
     for _ in 0..5 {
@@ -8321,6 +8628,14 @@ async fn agent_follows_the_whole_life_of_an_app() {
     cfg.runtime.bin_dir = node.join("bin").to_string_lossy().into();
     cfg.runtime.state_dir = node.join("state").to_string_lossy().into();
     cfg.runtime.env_dir = node.join("env").to_string_lossy().into();
+    let _procs = ProcAppGuard {
+        state_dir: node.join("state/remoteapp"),
+        name: "remoteapp".into(),
+    };
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .unwrap()
+        .port();
     let script = write_health_server(dir.path());
     let hash = state
         .artifacts
@@ -8333,15 +8648,17 @@ async fn agent_follows_the_whole_life_of_an_app() {
         .unwrap();
     sqlx::query(
         "INSERT INTO applications (id, name, binary_path, port, args, runtime, server_id) \
-         VALUES ('ra', 'remoteapp', '/srv/remoteapp', 9620, '60', 'proc', 'w1')",
+         VALUES ('ra', 'remoteapp', '/srv/remoteapp', ?, '60', 'proc', 'w1')",
     )
+    .bind(port)
     .execute(&state.pool)
     .await
     .unwrap();
     sqlx::query(
         "INSERT INTO app_servers (id, application_id, server_id, port) \
-         VALUES ('ras', 'ra', 'w1', 9620)",
+         VALUES ('ras', 'ra', 'w1', ?)",
     )
+    .bind(port)
     .execute(&state.pool)
     .await
     .unwrap();
@@ -8410,8 +8727,10 @@ async fn agent_follows_the_whole_life_of_an_app() {
                 )
                 .await
                 .unwrap();
-            assert_eq!(resp.status(), StatusCode::OK, "{action}");
-            assert_eq!(body_json(resp).await["state"], "unknown", "{action}");
+            let status = resp.status();
+            let body = body_json(resp).await;
+            assert_eq!(status, StatusCode::OK, "{action}: {body}");
+            assert_eq!(body["state"], "unknown", "{action}");
         }
     };
     let pid = || std::fs::read_to_string(&pid_file).unwrap_or_default();

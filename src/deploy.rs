@@ -1,7 +1,7 @@
 //! Deploys and the lifecycle of installed apps: which blue/green slot runs,
 //! cutting over between slots, draining, rollback, stop, start and restart.
 //!
-//! Shared by the HTTP handlers, the CLI, the monitor and the build follower.
+//! Deploys are queued here and carried out by the reconciler (`reconcile.rs`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -17,6 +17,7 @@ use turaes_runtime::proc::ProcRuntime;
 use turaes_runtime::systemd::SystemdRuntime;
 use turaes_runtime::{AppSpec, DeployOutcome, Deployer, RunState, Runtime, Slot};
 
+use crate::reconcile::Job;
 use crate::routing::refresh_proxy_routes;
 use crate::state::AppState;
 
@@ -187,19 +188,18 @@ pub(crate) fn command_identity_hash(app: &Application) -> Result<String> {
     Ok(format!("cmd:{hex}"))
 }
 
-/// What gets installed: a stored file, or an argv identity (command apps
-/// execute in place — argv[0] may be a bare `PATH` name, never stored).
-enum Artifact {
-    File(String),
-    Command(String),
+/// Which registry release a deploy pins, or how else its build is called.
+#[derive(Debug, Default)]
+pub struct Label<'a> {
+    pub release_id: Option<&'a str>,
+    pub version: Option<&'a str>,
 }
 
-/// Install + restart an app, persisting the deployment record.
+/// Deploy an app as it is configured. Returns the queued deployment's id.
 ///
-/// Stores the current binary in the artifact store first, then deploys from the
-/// stored (content-addressed) copy — so rollback and remote agents can reuse it.
-/// Shared by the HTTP handler and the `turaes app deploy` CLI command.
-pub async fn deploy_app(state: &AppState, app: &Application) -> Result<(String, DeployOutcome)> {
+/// Stores the current binary in the artifact store first, then deploys the
+/// stored (content-addressed) copy, so rollback and remote agents can reuse it.
+pub async fn queue_app(state: &AppState, app: &Application) -> Result<String> {
     // Static apps sync directories, not files; remote agents only speak files.
     if app.kind == "static" {
         if app.server_id != "local" {
@@ -208,14 +208,19 @@ pub async fn deploy_app(state: &AppState, app: &Application) -> Result<(String, 
                 app.name
             )));
         }
-        return deploy_static(state, app).await;
+        crate::exec_policy::ensure_source_still_managed(
+            &state.cfg.runtime,
+            &app.name,
+            static_source(app)?,
+        )?;
+        return enqueue(state, app, DEPLOY, None, Label::default()).await;
     }
 
     // Command apps execute in place; remote agents only speak files.
     if app.command.is_some() {
         let hash = command_identity_hash(app)?;
         if app.server_id == "local" {
-            return deploy_artifact(state, app, Artifact::Command(hash)).await;
+            return enqueue(state, app, DEPLOY, Some(&hash), Label::default()).await;
         }
         return Err(Error::BadRequest(format!(
             "remote deploy of command app '{}' is not implemented yet (agent transport carries files, not argv)",
@@ -239,7 +244,7 @@ pub async fn deploy_app(state: &AppState, app: &Application) -> Result<(String, 
                 "build {hash} is no longer in the store"
             )));
         }
-        return deploy_app_hash(state, app, &hash).await;
+        return queue_hash(state, app, &hash, Label::default()).await;
     }
 
     crate::exec_policy::ensure_source_still_managed(
@@ -251,60 +256,62 @@ pub async fn deploy_app(state: &AppState, app: &Application) -> Result<(String, 
         .artifacts
         .put_file(std::path::Path::new(&app.binary_path))
         .await?;
-
-    deploy_app_hash(state, app, &hash).await
+    queue_hash(state, app, &hash, Label::default()).await
 }
 
-/// Deploy an already-stored content hash, sharing the local/remote branch
-/// between classic redeploys (hash just snapshotted) and registry version
-/// pins (hash resolved from a release). Callers must ensure the blob is in
-/// the store.
-pub async fn deploy_app_hash(
+/// Deploy an already-stored content hash: a build just snapshotted, a registry
+/// release or an earlier build. Callers must ensure the blob is in the store.
+pub async fn queue_hash(
     state: &AppState,
     app: &Application,
     hash: &str,
-) -> Result<(String, DeployOutcome)> {
-    let (id, out) = deploy_hash(state, app, hash).await?;
+    label: Label<'_>,
+) -> Result<String> {
+    enqueue(state, app, DEPLOY, Some(hash), label).await
+}
+
+/// Roll back a `static` app by cutting back to the slot whose public
+/// directory still exists (the generic artifact store holds no file trees).
+pub async fn queue_static_rollback(state: &AppState, app: &Application) -> Result<String> {
+    previous_static_slot(&state.cfg, app).await?;
+    enqueue(state, app, SWITCH_BACK, None, Label::default()).await
+}
+
+/// `deployments.action`: install a build into the inactive slot.
+const DEPLOY: &str = "deploy";
+/// `deployments.action`: run what the inactive slot still has.
+const SWITCH_BACK: &str = "switch_back";
+
+/// Add a deployment for the reconciler, or for the agent of the app's server.
+async fn enqueue(
+    state: &AppState,
+    app: &Application,
+    action: &str,
+    hash: Option<&str>,
+    label: Label<'_>,
+) -> Result<String> {
+    let dep_id = uuid::Uuid::new_v4().to_string();
     // The same build keeps its name when it is deployed again or rolled back to.
     sqlx::query(
-        "UPDATE deployments SET resolved_version = (SELECT resolved_version FROM deployments \
-          WHERE application_id = ?1 AND artifact_hash = ?2 AND resolved_version IS NOT NULL \
-          ORDER BY rowid DESC LIMIT 1) \
-         WHERE id = ?3 AND resolved_version IS NULL",
-    )
-    .bind(&app.id)
-    .bind(hash)
-    .bind(&id)
-    .execute(&state.pool)
-    .await?;
-    Ok((id, out))
-}
-
-async fn deploy_hash(
-    state: &AppState,
-    app: &Application,
-    hash: &str,
-) -> Result<(String, DeployOutcome)> {
-    if app.server_id == "local" {
-        let source = state
-            .artifacts
-            .path_for(hash)?
-            .to_string_lossy()
-            .to_string();
-        return deploy_app_source(state, app, source).await;
-    }
-
-    // Remote: queue the artifact for the node's agent to reconcile.
-    let dep_id = uuid::Uuid::new_v4().to_string();
-    sqlx::query(
-        "INSERT INTO deployments (id, application_id, status, artifact_hash, started_at) \
-         VALUES (?, ?, 'queued', ?, datetime('now'))",
+        "INSERT INTO deployments \
+         (id, application_id, status, action, artifact_hash, release_id, resolved_version, started_at) \
+         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, coalesce(?6, \
+          (SELECT resolved_version FROM deployments \
+           WHERE application_id = ?2 AND artifact_hash = ?4 AND resolved_version IS NOT NULL \
+           ORDER BY rowid DESC LIMIT 1)), datetime('now'))",
     )
     .bind(&dep_id)
     .bind(&app.id)
+    .bind(action)
     .bind(hash)
+    .bind(label.release_id)
+    .bind(label.version)
     .execute(&state.pool)
     .await?;
+    if app.server_id == "local" {
+        state.queue_changed.notify_one();
+        return Ok(dep_id);
+    }
     sqlx::query(
         "UPDATE applications SET status = 'deploying', desired_state = 'running', \
          updated_at = datetime('now') WHERE id = ?",
@@ -312,19 +319,18 @@ async fn deploy_hash(
     .bind(&app.id)
     .execute(&state.pool)
     .await?;
-    tracing::info!(app = %app.name, server = %app.server_id, hash = %hash, "deploy queued for agent");
-    Ok((
-        dep_id,
-        DeployOutcome {
-            artifact_hash: hash.to_string(),
-            state: RunState::Unknown,
-            log: "queued for agent".into(),
-        },
-    ))
+    tracing::info!(app = %app.name, server = %app.server_id, hash, "deploy queued for agent");
+    Ok(dep_id)
 }
 
-/// Re-read an app row by id. Deploy paths call this under the per-app deploy
-/// lock: a row read before the lock predates any deploy that held it, and its
+fn static_source(app: &Application) -> Result<&str> {
+    app.publish_dir
+        .as_deref()
+        .ok_or_else(|| Error::BadRequest("static app is missing publish_dir".into()))
+}
+
+/// Re-read an app row by id, under the per-app deploy lock: a row read before
+/// the lock predates any deploy that held it, and its
 /// stale `active_port` would pick the live slot as the "inactive" one.
 async fn reload_app(state: &AppState, app_id: &str) -> Result<Application> {
     sqlx::query_as::<_, Application>("SELECT * FROM applications WHERE id = ?")
@@ -334,16 +340,18 @@ async fn reload_app(state: &AppState, app_id: &str) -> Result<Application> {
         .ok_or_else(|| Error::NotFound("application not found".into()))
 }
 
+/// `applications.drain_slot` for an install from before there were slots.
+const LEGACY: &str = "legacy";
+
 /// Pick the inactive blue/green slot for the next deploy.
-/// Returns (target slot, target port, previous spec, previous is legacy).
+/// Returns (target slot, target port, what to drain afterwards).
 async fn pick_inactive_slot(
     state: &AppState,
     app: &Application,
     runtime: &Arc<dyn Runtime>,
-) -> (Slot, i64, Option<AppSpec>, bool) {
-    let offset = state.cfg.runtime.slot_offset as i64;
+) -> (Slot, i64, Option<&'static str>) {
     let port_a = app.port;
-    let port_b = app.port + offset;
+    let port_b = app.port + state.cfg.runtime.slot_offset as i64;
     match app.active_port {
         None => {
             // Migrate a running legacy (unslotted) unit to slot B without a
@@ -351,23 +359,13 @@ async fn pick_inactive_slot(
             let legacy = spec_for(&state.cfg, app);
             let running = matches!(runtime.status(&legacy).await, Ok(RunState::Running));
             if running {
-                (Slot::B, port_b, Some(legacy), true)
+                (Slot::B, port_b, Some(LEGACY))
             } else {
-                (Slot::A, port_a, None, false)
+                (Slot::A, port_a, None)
             }
         }
-        Some(active) if active == port_b => (
-            Slot::A,
-            port_a,
-            Some(spec_for_slot(&state.cfg, app, Some(Slot::B), port_b as u16)),
-            false,
-        ),
-        Some(_) => (
-            Slot::B,
-            port_b,
-            Some(spec_for_slot(&state.cfg, app, Some(Slot::A), port_a as u16)),
-            false,
-        ),
+        Some(active) if active == port_b => (Slot::A, port_a, Some(Slot::B.as_str())),
+        Some(_) => (Slot::B, port_b, Some(Slot::A.as_str())),
     }
 }
 
@@ -427,321 +425,216 @@ async fn dir_content_hash(publish_dir: &str) -> Result<String> {
     Ok(format!("dir:{hex}"))
 }
 
-/// Finish a successful slot deploy: cut `active_port` over, record history,
-/// refresh the proxy, then drain the previous slot.
-#[allow(clippy::too_many_arguments)]
-async fn cutover(
-    state: &AppState,
-    app: &Application,
-    dep_id: &str,
+/// A slot that is up and ready to take over.
+struct Ready {
     port: i64,
-    artifact_hash: &str,
-    log: &str,
-    previous: Option<AppSpec>,
-    prev_legacy: bool,
-) -> Result<()> {
-    sqlx::query(
-        "UPDATE applications SET active_port = ?, status = 'running', desired_state = 'running', \
-         updated_at = datetime('now') \
-         WHERE id = ?",
-    )
-    .bind(port)
-    .bind(&app.id)
-    .execute(&state.pool)
-    .await?;
-    sqlx::query(
-        "UPDATE deployments SET status = 'running', artifact_hash = ?, log = ?, \
-         finished_at = datetime('now') WHERE id = ?",
-    )
-    .bind(artifact_hash)
-    .bind(log)
-    .bind(dep_id)
-    .execute(&state.pool)
-    .await?;
-    let _ = refresh_proxy_routes(state).await;
-
-    // Drain/replace the previous instance after a short window, off the
-    // request path: holding the deploy response (or a client disconnect
-    // cancelling it) must never strand both slots running.
-    if let Some(prev) = previous {
-        let runtime = runtime_for(&state.cfg, &app.runtime);
-        tokio::spawn(drain_previous(
-            state.clone(),
-            app.id.clone(),
-            runtime,
-            prev,
-            prev_legacy,
-        ));
-    }
-    Ok(())
+    artifact_hash: String,
+    log: String,
+    replaces: Option<&'static str>,
 }
 
-/// Stop the slot a deploy replaced, once `drain_secs` have passed.
-///
-/// The sleep runs outside the deploy lock so a deploy queued behind it is
-/// never held up by the window. The stop runs inside it, after re-reading the
-/// app: a later deploy may have cut traffic back over to this very slot, and
-/// stopping it then would take the live slot down.
-async fn drain_previous(
-    state: AppState,
-    app_id: String,
-    runtime: Arc<dyn Runtime>,
-    prev: AppSpec,
-    prev_legacy: bool,
-) {
-    tokio::time::sleep(std::time::Duration::from_secs(state.cfg.runtime.drain_secs)).await;
-    let _guard = state.deploy_lock(&app_id).await;
-    let Ok(current) = reload_app(&state, &app_id).await else {
-        // Deleted meanwhile; delete already removed every unit.
-        return;
-    };
-    if prev_legacy {
-        // The unslotted unit is superseded by the slots and never becomes
-        // active again (deploys only start slotted units).
-        let _ = runtime.remove(&prev).await;
-    } else if active_slot(&state.cfg, &current) == prev.slot {
-        tracing::info!(
-            app = %current.name,
-            instance = %prev.instance(),
-            "drain skipped: a later deploy made this slot active again"
-        );
-    } else {
-        let _ = runtime.stop(&prev).await;
+/// Carry out a claimed deployment and record how it ended. Needs the app's
+/// deploy lock. An error means it could not be recorded.
+pub(crate) async fn carry_out(state: &AppState, app_id: &str, job: &Job) -> Result<()> {
+    let app = reload_app(state, app_id).await?;
+    match bring_up(state, &app, job).await {
+        Ok(ready) => cut_over(state, &app, job, ready).await,
+        Err(e) => {
+            tracing::warn!(app = %app.name, deployment = %job.id, error = %e, "deploy failed");
+            fail_deployment(state, &app, &job.id, e).await
+        }
     }
 }
 
-/// Deploy a `static` app: sync the publish dir into the inactive slot's public
-/// directory, serve it, gate on the always-200 health endpoint, then cut over.
-pub async fn deploy_static(state: &AppState, app: &Application) -> Result<(String, DeployOutcome)> {
-    // Same per-app serialization as binary deploys (see deploy_artifact).
-    let _guard = state.deploy_lock(&app.id).await;
-    let app = &reload_app(state, &app.id).await?;
-    let publish_dir = app
-        .publish_dir
-        .as_deref()
-        .ok_or_else(|| Error::BadRequest("static app is missing publish_dir".into()))?;
-    crate::exec_policy::ensure_source_still_managed(&state.cfg.runtime, &app.name, publish_dir)?;
-    let hash = dir_content_hash(publish_dir).await?;
+/// Start the inactive slot and health-gate it. The live slot is not touched,
+/// so this can be repeated after an interruption.
+async fn bring_up(state: &AppState, app: &Application, job: &Job) -> Result<Ready> {
     let env = load_env(state, &app.id).await?;
     let runtime = runtime_for(&state.cfg, &app.runtime);
-    let (slot, port, previous, prev_legacy) = pick_inactive_slot(state, app, &runtime).await;
-    let spec = spec_for_slot(&state.cfg, app, Some(slot), port as u16);
-    let dep_id = uuid::Uuid::new_v4().to_string();
-    sqlx::query(
-        "INSERT INTO deployments (id, application_id, status, started_at) \
-         VALUES (?, ?, 'installing', datetime('now'))",
-    )
-    .bind(&dep_id)
-    .bind(&app.id)
-    .execute(&state.pool)
-    .await?;
+    if job.action == SWITCH_BACK {
+        previous_static_slot(&state.cfg, app).await?;
+    }
+    let (slot, port, replaces) = pick_inactive_slot(state, app, &runtime).await;
+    let mut spec = spec_for_slot(&state.cfg, app, Some(slot), port as u16);
 
-    let outcome = Deployer::new(runtime.clone())
-        .deploy_static(&spec, &env)
-        .await;
-    let out = match outcome {
+    let started = async {
+        let deployer = Deployer::new(runtime.clone());
+        if job.action == SWITCH_BACK {
+            runtime.start(&spec).await?;
+            return Ok(DeployOutcome {
+                artifact_hash: dir_content_hash(&spec.public_dir()).await?,
+                state: RunState::Running,
+                log: "cut back to previous static slot".into(),
+            });
+        }
+        if app.kind == "static" {
+            let source = static_source(app)?;
+            crate::exec_policy::ensure_source_still_managed(&state.cfg.runtime, &app.name, source)?;
+            let hash = dir_content_hash(source).await?;
+            let mut out = deployer.deploy_static(&spec, &env).await?;
+            out.log = format!("static {hash}\nsynced {source}\n{}", out.log);
+            out.artifact_hash = hash;
+            return Ok(out);
+        }
+        // Argv identities execute in place (argv[0] may be a bare `PATH` name,
+        // never stored); files deploy from the stored copy.
+        if app.command.is_some() {
+            return deployer
+                .deploy_with_hash(&spec, &env, command_identity_hash(app)?)
+                .await;
+        }
+        let hash = job
+            .artifact_hash
+            .as_deref()
+            .ok_or_else(|| Error::Internal("the deployment names no build".into()))?;
+        spec.binary_path = state
+            .artifacts
+            .path_for(hash)?
+            .to_string_lossy()
+            .into_owned();
+        deployer.deploy(&spec, &env).await
+    }
+    .await;
+    let out = match started {
         Ok(out) => out,
         Err(e) => {
             let _ = runtime.stop(&spec).await;
-            fail_deployment(state, app, &dep_id, &format!("start failed: {e}")).await?;
             return Err(e);
         }
     };
 
-    // The file server always answers 200; the gate still proves it serves.
-    if !health_gate(state, app, port).await {
+    // Zero-downtime only if the new slot is up. Workers bind nothing: a clean
+    // start is success.
+    if app.kind != "worker" && !health_gate(state, app, port).await {
         let _ = runtime.stop(&spec).await;
-        fail_deployment(state, app, &dep_id, "new slot failed health check").await?;
         return Err(Error::Internal(
             "deploy failed health check; previous slot kept".into(),
         ));
     }
-
-    let log = format!("static {hash}\nsynced {publish_dir}\n{}", out.log);
-    cutover(
-        state,
-        app,
-        &dep_id,
+    Ok(Ready {
         port,
-        &hash,
-        &log,
-        previous,
-        prev_legacy,
-    )
-    .await?;
-    Ok((
-        dep_id,
-        DeployOutcome {
-            artifact_hash: hash,
-            state: RunState::Running,
-            log,
-        },
-    ))
+        artifact_hash: out.artifact_hash,
+        log: out.log,
+        replaces,
+    })
 }
 
-/// Roll back a `static` app by cutting back to the slot whose public
-/// directory still exists (the generic artifact store holds no file trees).
-pub async fn rollback_static(
-    state: &AppState,
-    app: &Application,
-) -> Result<(String, DeployOutcome)> {
-    // Picks the slot to cut back to from active_port: serialize with deploys
-    // and drains, and read it fresh.
-    let _guard = state.deploy_lock(&app.id).await;
-    let app = &reload_app(state, &app.id).await?;
-    let offset = state.cfg.runtime.slot_offset as i64;
-    let other = match app.active_port {
-        Some(ap) if ap == app.port + offset => (Slot::A, app.port),
-        Some(_) => (Slot::B, app.port + offset),
-        None => {
-            return Err(Error::BadRequest(
-                "static app was never deployed; nothing to roll back to".into(),
-            ));
-        }
+/// Point the app at its new slot and schedule the stop of the old one, which
+/// keeps running until the proxy has moved on. One transaction, so that an
+/// interruption leaves the deploy either undone or done.
+async fn cut_over(state: &AppState, app: &Application, job: &Job, ready: Ready) -> Result<()> {
+    let mut tx = state.pool.begin().await?;
+    sqlx::query(
+        "UPDATE applications SET active_port = ?1, status = 'running', desired_state = 'running', \
+         drain_slot = ?2, drain_at = iif(?2 IS NULL, NULL, datetime('now', ?3)), \
+         updated_at = datetime('now') WHERE id = ?4",
+    )
+    .bind(ready.port)
+    .bind(ready.replaces)
+    .bind(format!("+{} seconds", state.cfg.runtime.drain_secs))
+    .bind(&app.id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE deployments SET status = ?, artifact_hash = ?, log = ?, \
+         finished_at = datetime('now') WHERE id = ?",
+    )
+    .bind(if job.action == SWITCH_BACK {
+        "rolled_back"
+    } else {
+        "running"
+    })
+    .bind(&ready.artifact_hash)
+    .bind(&ready.log)
+    .bind(&job.id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let _ = refresh_proxy_routes(state).await;
+    Ok(())
+}
+
+/// Stop the slot the last deploy replaced, if its time has come. Needs the
+/// app's deploy lock.
+pub(crate) async fn drain(state: &AppState, app_id: &str) -> Result<()> {
+    let due: Option<String> = sqlx::query_scalar(
+        "SELECT drain_slot FROM applications \
+         WHERE id = ? AND server_id = 'local' AND drain_at <= datetime('now')",
+    )
+    .bind(app_id)
+    .fetch_optional(&state.pool)
+    .await?
+    .flatten();
+    let Some(slot) = due else {
+        return Ok(());
     };
-    let spec = spec_for_slot(&state.cfg, app, Some(other.0), other.1 as u16);
-    if tokio::fs::metadata(spec.public_dir()).await.is_err() {
+    let app = reload_app(state, app_id).await?;
+    let runtime = runtime_for(&state.cfg, &app.runtime);
+    let stopped = if slot == LEGACY {
+        // The unslotted unit never becomes active again: deploys only start
+        // slotted ones.
+        runtime.remove(&spec_for(&state.cfg, &app)).await
+    } else if let Some(spec) =
+        inactive_slot_spec(&state.cfg, &app).filter(|s| s.slot.is_some_and(|s| s.as_str() == slot))
+    {
+        runtime.stop(&spec).await
+    } else {
+        Ok(())
+    };
+    if let Err(e) = stopped {
+        tracing::warn!(app = %app.name, %slot, error = %e, "cannot stop the replaced slot; the next start of turaes tries again");
+    }
+    sqlx::query("UPDATE applications SET drain_slot = NULL, drain_at = NULL WHERE id = ?")
+        .bind(app_id)
+        .execute(&state.pool)
+        .await?;
+    Ok(())
+}
+
+/// Give up on a deploy that was cut off: stop what it may have started. Needs
+/// the app's deploy lock.
+pub(crate) async fn abandon(state: &AppState, app_id: &str, dep_id: &str) -> Result<()> {
+    let app = reload_app(state, app_id).await?;
+    let runtime = runtime_for(&state.cfg, &app.runtime);
+    let (slot, port, _) = pick_inactive_slot(state, &app, &runtime).await;
+    let _ = runtime
+        .stop(&spec_for_slot(&state.cfg, &app, Some(slot), port as u16))
+        .await;
+    fail_deployment(
+        state,
+        &app,
+        dep_id,
+        Error::Internal("interrupted twice; previous slot kept".into()),
+    )
+    .await
+}
+
+/// What the supervisor says about the live slot.
+pub(crate) async fn observed(state: &AppState, app_id: &str) -> Result<RunState> {
+    let app = reload_app(state, app_id).await?;
+    Ok(runtime_for(&state.cfg, &app.runtime)
+        .status(&active_spec(&state.cfg, &app))
+        .await
+        .unwrap_or(RunState::Unknown))
+}
+
+/// Refuse a static rollback that has nothing to go back to.
+async fn previous_static_slot(cfg: &Config, app: &Application) -> Result<()> {
+    if app.active_port.is_none() {
+        return Err(Error::BadRequest(
+            "static app was never deployed; nothing to roll back to".into(),
+        ));
+    }
+    let survives = match inactive_slot_spec(cfg, app) {
+        Some(spec) => tokio::fs::metadata(spec.public_dir()).await.is_ok(),
+        None => false,
+    };
+    if !survives {
         return Err(Error::BadRequest(
             "no previous static slot survives to roll back to".into(),
         ));
     }
-    let runtime = runtime_for(&state.cfg, &app.runtime);
-    runtime.start(&spec).await?;
-    if !health_gate(state, app, other.1).await {
-        let _ = runtime.stop(&spec).await;
-        return Err(Error::Internal(
-            "previous static slot failed health check".into(),
-        ));
-    }
-    let dep_id = uuid::Uuid::new_v4().to_string();
-    let hash = dir_content_hash(app.publish_dir.as_deref().unwrap_or_default())
-        .await
-        .unwrap_or_else(|_| "dir:unknown".into());
-    sqlx::query(
-        "INSERT INTO deployments (id, application_id, status, artifact_hash, log, started_at, finished_at) \
-         VALUES (?, ?, 'rolled_back', ?, 'cut back to previous static slot', datetime('now'), datetime('now'))",
-    )
-    .bind(&dep_id)
-    .bind(&app.id)
-    .bind(&hash)
-    .execute(&state.pool)
-    .await?;
-    cutover_no_drain(state, app, other.1).await?;
-    Ok((
-        dep_id,
-        DeployOutcome {
-            artifact_hash: hash,
-            state: RunState::Running,
-            log: "cut back to previous static slot".into(),
-        },
-    ))
-}
-
-/// Cut `active_port` over without draining (rollback already runs the target).
-async fn cutover_no_drain(state: &AppState, app: &Application, port: i64) -> Result<()> {
-    sqlx::query(
-        "UPDATE applications SET active_port = ?, status = 'running', desired_state = 'running', \
-         updated_at = datetime('now') \
-         WHERE id = ?",
-    )
-    .bind(port)
-    .bind(&app.id)
-    .execute(&state.pool)
-    .await?;
-    let _ = refresh_proxy_routes(state).await;
     Ok(())
-}
-
-/// Deploy an app from an explicit on-disk artifact `source`, using blue/green
-/// slots: start the inactive slot, health-gate it, then cut the route over and
-/// drain the previous slot. The previous slot is left installed for rollback.
-///
-/// Workers skip the health gate (nothing listens): a clean start is success.
-pub async fn deploy_app_source(
-    state: &AppState,
-    app: &Application,
-    source: String,
-) -> Result<(String, DeployOutcome)> {
-    deploy_artifact(state, app, Artifact::File(source)).await
-}
-
-/// Shared slot-deploy body for stored files and argv identities.
-async fn deploy_artifact(
-    state: &AppState,
-    app: &Application,
-    artifact: Artifact,
-) -> Result<(String, DeployOutcome)> {
-    // Serialize with concurrent deploys of the same app: without this, two
-    // deploys can pick the same inactive slot and restart the live one.
-    // The caller's row predates the lock, so the slot pick reads it again.
-    let _guard = state.deploy_lock(&app.id).await;
-    let app = &reload_app(state, &app.id).await?;
-    let env = load_env(state, &app.id).await?;
-
-    // Target the inactive slot; remember the previous slot to drain on success.
-    let runtime = runtime_for(&state.cfg, &app.runtime);
-
-    // (target slot, target port, previous spec, previous is legacy-unslotted)
-    let (slot, port, previous, prev_legacy) = pick_inactive_slot(state, app, &runtime).await;
-
-    let mut spec = spec_for_slot(&state.cfg, app, Some(slot), port as u16);
-    // Files deploy from the stored copy; argv identities keep executing the
-    // command in place (runtimes skip the install for `command` specs).
-    let precomputed_hash = match artifact {
-        Artifact::File(source) => {
-            spec.binary_path = source;
-            None
-        }
-        Artifact::Command(hash) => Some(hash),
-    };
-    let dep_id = uuid::Uuid::new_v4().to_string();
-
-    sqlx::query(
-        "INSERT INTO deployments (id, application_id, status, started_at) \
-         VALUES (?, ?, 'installing', datetime('now'))",
-    )
-    .bind(&dep_id)
-    .bind(&app.id)
-    .execute(&state.pool)
-    .await?;
-
-    let deployer = Deployer::new(runtime.clone());
-    let outcome = match precomputed_hash {
-        Some(hash) => deployer.deploy_with_hash(&spec, &env, hash).await,
-        None => deployer.deploy(&spec, &env).await,
-    };
-    let out = match outcome {
-        Ok(out) => out,
-        Err(e) => {
-            let _ = runtime.stop(&spec).await;
-            fail_deployment(state, app, &dep_id, &format!("start failed: {e}")).await?;
-            return Err(e);
-        }
-    };
-
-    // Health-gate the new slot before cutting over (zero-downtime only if it
-    // is up). Workers bind nothing: a clean start is success.
-    if app.kind != "worker" && !health_gate(state, app, port).await {
-        let _ = runtime.stop(&spec).await;
-        fail_deployment(state, app, &dep_id, "new slot failed health check").await?;
-        return Err(Error::Internal(
-            "deploy failed health check; previous slot kept".into(),
-        ));
-    }
-
-    cutover(
-        state,
-        app,
-        &dep_id,
-        port,
-        &out.artifact_hash,
-        &out.log,
-        previous,
-        prev_legacy,
-    )
-    .await?;
-
-    Ok((dep_id, out))
 }
 
 /// Poll the app's health endpoint on `port` until healthy (bounded).
@@ -763,18 +656,29 @@ async fn fail_deployment(
     state: &AppState,
     app: &Application,
     dep_id: &str,
-    reason: &str,
+    error: Error,
 ) -> Result<()> {
+    // The waiter rebuilds the error from the row, possibly in another process.
+    let refused = matches!(error, Error::BadRequest(_) | Error::FieldValidation { .. });
+    let reason = match error {
+        Error::BadRequest(detail)
+        | Error::FieldValidation { detail, .. }
+        | Error::Internal(detail) => detail,
+        other => other.to_string(),
+    };
     // A failed replacement changes nothing about the previous slot: it still
     // serves, or is still stopped.
     let app_status = match app.status.as_str() {
         status @ ("running" | "stopped") if app.active_port.is_some() => status,
         _ => "failed",
     };
+    // The hash goes: rollback must not pick a build that never took over.
     sqlx::query(
-        "UPDATE deployments SET status = 'failed', log = ?, finished_at = datetime('now') WHERE id = ?",
+        "UPDATE deployments SET status = 'failed', log = ?, refused = ?, artifact_hash = NULL, \
+         finished_at = datetime('now') WHERE id = ?",
     )
     .bind(reason)
+    .bind(refused)
     .bind(dep_id)
     .execute(&state.pool)
     .await?;
@@ -847,15 +751,14 @@ pub(crate) async fn auto_restart(state: &AppState, app_id: &str) -> Result<bool>
     Ok(true)
 }
 
-/// Stop slots that should not be running. A drain is lost when its process
-/// exits first (a CLI deploy, a control-plane restart), and units deployed by
-/// older versions stay enabled after a drain, so a reboot starts both slots.
+/// Stop slots that should not be running, unless a drain is about to. Older
+/// versions lost drains and left units enabled, so a reboot starts both slots.
 /// For a worker that means the old build works alongside the new one.
 pub async fn stop_inactive_slots(state: &AppState) -> Result<()> {
     // systemd only: a `proc` pid file may name an unrelated process by now.
     let ids: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM applications WHERE server_id = 'local' AND runtime = 'systemd' \
-         AND active_port IS NOT NULL",
+         AND active_port IS NOT NULL AND drain_at IS NULL",
     )
     .fetch_all(&state.pool)
     .await?;
@@ -928,6 +831,14 @@ pub(crate) async fn lifecycle(
     // restores them. Change-detected: restarts are a no-op publish.
     let _ = refresh_proxy_routes(state).await;
     Ok(Json(serde_json::json!({ "state": st })))
+}
+
+/// Queue a deploy and wait for it, as the handlers and the CLI do.
+#[cfg(test)]
+pub async fn deploy_app(state: &AppState, app: &Application) -> Result<(String, DeployOutcome)> {
+    let id = queue_app(state, app).await?;
+    let out = crate::reconcile::wait(state, &id).await?;
+    Ok((id, out))
 }
 
 #[cfg(test)]

@@ -16,10 +16,11 @@ use turaes_runtime::Slot;
 use crate::audit;
 use crate::authz::{self, CurrentUser, Role};
 use crate::deploy::{
-    deploy_app, deploy_app_hash, lifecycle, remove_local_install, rollback_static, runtime_for,
-    select_previous_artifact, spec_for, spec_for_slot,
+    lifecycle, queue_app, queue_hash, queue_static_rollback, remove_local_install, runtime_for,
+    select_previous_artifact, spec_for, spec_for_slot, Label,
 };
 use crate::extract::OptionalJson;
+use crate::reconcile;
 use crate::routes::app_validation::{self, CheckedDraft, PreflightReport};
 use crate::routes::registry::{self, DeployBody};
 use crate::routes::{quotas, web};
@@ -1031,11 +1032,8 @@ pub async fn deploy(
         (None, None) => None,
         (version, channel) => Some((version, channel)),
     });
-    let (dep_id, out, version) = match pinned {
-        None => {
-            let (dep_id, out) = deploy_app(&state, &app).await?;
-            (dep_id, out, None)
-        }
+    let (dep_id, version) = match pinned {
+        None => (queue_app(&state, &app).await?, None),
         Some((version, channel)) => {
             // A pushed release is new code; on a proc app it would run as root.
             crate::exec_policy::require_runtime_allowed(&user, &app.runtime)?;
@@ -1064,18 +1062,18 @@ pub async fn deploy(
                     release.version, hash
                 )));
             }
-            let (dep_id, out) = deploy_app_hash(&state, &app, &hash).await?;
             // Pin provenance: which release (and human version) this deploy
             // resolved, so yanked builds stay answerable after the fact.
-            sqlx::query("UPDATE deployments SET release_id = ?, resolved_version = ? WHERE id = ?")
-                .bind(&release.id)
-                .bind(&release.version)
-                .bind(&dep_id)
-                .execute(&state.pool)
-                .await?;
-            (dep_id, out, Some(release.version))
+            let label = Label {
+                release_id: Some(&release.id),
+                version: Some(&release.version),
+            };
+            let dep_id = queue_hash(&state, &app, &hash, label).await?;
+            (dep_id, Some(release.version))
         }
     };
+    // Before waiting, which ends early if the client goes away.
+    let artifact = queued_hash(&state, &dep_id).await?;
     audit::record(
         &state,
         Some(&org_id),
@@ -1084,9 +1082,10 @@ pub async fn deploy(
         "app.deploy",
         Some("deployment"),
         Some(&dep_id),
-        Some(&serde_json::json!({"artifact": out.artifact_hash, "version": version}).to_string()),
+        Some(&serde_json::json!({"artifact": artifact, "version": version}).to_string()),
     )
     .await?;
+    let out = reconcile::wait(&state, &dep_id).await?;
     Ok(Json(serde_json::json!({
         "deployment_id": dep_id,
         "state": out.state,
@@ -1094,6 +1093,16 @@ pub async fn deploy(
         "version": version,
         "log": out.log,
     })))
+}
+
+async fn queued_hash(state: &AppState, dep_id: &str) -> Result<Option<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT artifact_hash FROM deployments WHERE id = ?")
+            .bind(dep_id)
+            .fetch_optional(&state.pool)
+            .await?
+            .flatten(),
+    )
 }
 
 /// `POST /api/v1/orgs/{org}/apps/{id}/rollback` — redeploy a build (previous by default).
@@ -1121,7 +1130,7 @@ pub async fn rollback(
                 detail: "static rollback switches to the previous retained slot; an explicit build target is not supported".into(),
             });
         }
-        let (dep_id, out) = rollback_static(&state, &app).await?;
+        let dep_id = queue_static_rollback(&state, &app).await?;
         audit::record(
             &state,
             Some(&org_id),
@@ -1130,9 +1139,10 @@ pub async fn rollback(
             "app.rollback",
             Some("deployment"),
             Some(&dep_id),
-            Some(&serde_json::json!({"rolled_back_to": out.artifact_hash}).to_string()),
+            Some(&serde_json::json!({"rolled_back_to": "previous slot"}).to_string()),
         )
         .await?;
+        let out = reconcile::wait(&state, &dep_id).await?;
         return Ok(Json(serde_json::json!({
             "deployment_id": dep_id,
             "rolled_back_to": out.artifact_hash,
@@ -1223,7 +1233,7 @@ pub async fn rollback(
             "build {previous} is no longer in the store"
         )));
     }
-    let (dep_id, out) = deploy_app_hash(&state, &app, &previous).await?;
+    let dep_id = queue_hash(&state, &app, &previous, Label::default()).await?;
     audit::record(
         &state,
         Some(&org_id),
@@ -1235,6 +1245,7 @@ pub async fn rollback(
         Some(&serde_json::json!({"rolled_back_to": previous}).to_string()),
     )
     .await?;
+    let out = reconcile::wait(&state, &dep_id).await?;
     Ok(Json(serde_json::json!({
         "deployment_id": dep_id,
         "rolled_back_to": previous,
@@ -1634,11 +1645,22 @@ pub async fn update(
     let (prev_port, prev_server, prev_runtime) = prev_placement;
     if updated.port != prev_port || server_id != prev_server || runtime != prev_runtime {
         sqlx::query(
-            "UPDATE applications SET active_port = NULL, updated_at = datetime('now') WHERE id = ?",
+            "UPDATE applications SET active_port = NULL, drain_slot = NULL, drain_at = NULL, \
+             updated_at = datetime('now') WHERE id = ?",
         )
         .bind(&id)
         .execute(&state.pool)
         .await?;
+        if server_id == "local" && prev_server != "local" {
+            // What the other server never got to must not start here by itself.
+            sqlx::query(
+                "UPDATE deployments SET status = 'superseded', finished_at = datetime('now') \
+                 WHERE application_id = ? AND status = 'queued'",
+            )
+            .bind(&id)
+            .execute(&state.pool)
+            .await?;
+        }
         updated.active_port = None;
         if prev_server == "local" && server_id != "local" {
             let mut prev_app = updated.clone();

@@ -57,7 +57,10 @@
 ### Deploy (prebuilt binary)
 
 ```
-POST /api/v1/apps/{id}/deploy
+POST /api/v1/apps/{id}/deploy   (or `turaes app deploy`, or a followed build)
+  → store the build, add a `queued` deployments row, wait for it to end
+reconciler (src/reconcile.rs; one process per database, held by a file lock)
+  → claim the newest queued row per app
   → load app + decrypt env_vars
   → build AppSpec (installed_path, state_dir, env_file, PORT)
   → Deployer::deploy
@@ -65,9 +68,14 @@ POST /api/v1/apps/{id}/deploy
        2. Runtime::apply   (copy binary, write env file, render unit/pid)
        3. Runtime::restart
        4. Runtime::status
-  → persist deployment row + app.status
-  → (M2) publish new RouteTable snapshot
+  → health gate, then one transaction: active_port, deployment row, drain time
+  → publish new RouteTable snapshot
+  → stop the replaced slot once `applications.drain_at` has passed
 ```
+
+The server normally holds the lock. Without one, `turaes app deploy` takes it
+and exits once the replaced slot is stopped. A deploy that was cut off goes back
+to `queued` once and fails the second time.
 
 `AppSpec` is the only contract between the control plane and the runtime. A
 deploy is idempotent: re-running it re-installs and restarts.

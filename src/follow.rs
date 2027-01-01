@@ -13,7 +13,7 @@ use turaes_core::{Error, Result};
 
 use crate::audit;
 use crate::builds::Build;
-use crate::deploy::deploy_app_hash;
+use crate::deploy::{queue_hash, Label};
 use crate::state::AppState;
 use crate::store_admin::Admin;
 
@@ -220,14 +220,11 @@ async fn deploy(
     if !crate::remote::ensure_local(state, hash).await? {
         return Err(Error::NotFound(format!("build {hash} is not in the store")));
     }
-    let (id, _) = deploy_app_hash(state, app, hash).await?;
-    if let Some(label) = label {
-        sqlx::query("UPDATE deployments SET resolved_version = ? WHERE id = ?")
-            .bind(label)
-            .bind(&id)
-            .execute(&state.pool)
-            .await?;
-    }
+    let named = Label {
+        version: label,
+        ..Label::default()
+    };
+    let id = queue_hash(state, app, hash, named).await?;
     audit::record(
         state,
         Some(&app.org_id),
@@ -239,6 +236,13 @@ async fn deploy(
         Some(&serde_json::json!({"artifact": hash, "version": label, "via": "builds"}).to_string()),
     )
     .await?;
+    if app.server_id == "local" {
+        return match crate::reconcile::wait(state, &id).await {
+            Ok(_) => Ok("running".into()),
+            Err(Error::Conflict(_)) => Ok("replaced by a newer deploy".into()),
+            Err(e) => Err(e),
+        };
+    }
     let mut status = String::new();
     for _ in 0..REPORT_POLLS {
         status = sqlx::query_scalar("SELECT status FROM deployments WHERE id = ?")
