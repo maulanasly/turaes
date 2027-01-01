@@ -9,11 +9,15 @@
 #![allow(clippy::result_large_err)]
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
+use prost::Message;
+use sha2::{Digest, Sha256};
 use tonic::{Request, Response, Status};
 
 use turaes_core::crypto::{random_token, secrets_equal, token_hash};
 use turaes_core::models::Server;
+use turaes_proxy::ParkedReason;
 
 use crate::routing::refresh_proxy_routes;
 use crate::state::AppState;
@@ -26,9 +30,10 @@ pub mod pb {
 
 use pb::control_server::{Control, ControlServer};
 use pb::{
-    DesiredApp, EdgeCert, EdgeCertsRequest, EdgeCertsResponse, EdgeRoute, EdgeRoutesRequest,
-    EdgeRoutesResponse, HeartbeatRequest, HeartbeatResponse, MetricsRequest, MetricsResponse,
-    PollRequest, PollResponse, RegisterRequest, RegisterResponse, ReportRequest, ReportResponse,
+    DesiredApp, EdgeCert, EdgeCertsRequest, EdgeCertsResponse, EdgeParked, EdgeRoute,
+    EdgeRoutesRequest, EdgeRoutesResponse, HeartbeatRequest, HeartbeatResponse, MetricsRequest,
+    MetricsResponse, PollRequest, PollResponse, RegisterRequest, RegisterResponse, ReportRequest,
+    ReportResponse,
 };
 
 fn internal(e: impl std::fmt::Display) -> Status {
@@ -208,7 +213,7 @@ fn authenticate_edge(state: &AppState, token: &str) -> Result<(), Status> {
     Ok(())
 }
 
-/// Return certificate material (PEM) for app + dashboard hosts the control
+/// Return certificate material (PEM) for app, alias and dashboard hosts the control
 /// plane has on disk (certbot layout), for an edge to install locally.
 pub async fn edge_certs(
     state: &AppState,
@@ -217,7 +222,8 @@ pub async fn edge_certs(
     authenticate_edge(state, &req.token)?;
 
     let mut hosts: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT domain FROM applications WHERE domain IS NOT NULL AND domain != ''",
+        "SELECT lower(domain) FROM applications WHERE domain IS NOT NULL AND domain != '' \
+         UNION SELECT lower(domain) FROM domains",
     )
     .fetch_all(&state.pool)
     .await
@@ -248,71 +254,75 @@ pub async fn edge_certs(
     Ok(EdgeCertsResponse { certs })
 }
 
-/// Return the current route table for the edge role (host → backend address).
+/// How often a waiting edge's routes are compared. Not a notification, since a
+/// CLI command may change them from another process.
+const EDGE_RECHECK: Duration = Duration::from_secs(1);
+const EDGE_MAX_WAIT: Duration = Duration::from_secs(60);
+
+/// Return the route table for the edge role (host to backend address), waiting
+/// for a change if the edge has the current one. A deploy stops the old version
+/// after a short drain, so an edge has to learn of the new one before that.
 pub async fn edge_routes(
     state: &AppState,
     req: EdgeRoutesRequest,
 ) -> Result<EdgeRoutesResponse, Status> {
-    use sqlx::Row;
-
     authenticate_edge(state, &req.token)?;
+    let wait = Duration::from_secs(req.wait_seconds.into()).min(EDGE_MAX_WAIT);
+    let deadline = Instant::now() + wait;
+    loop {
+        let table = edge_table(state).await.map_err(internal)?;
+        if table.version != req.known_version || Instant::now() >= deadline {
+            return Ok(table);
+        }
+        tokio::time::sleep(EDGE_RECHECK).await;
+    }
+}
 
-    // One EdgeRoute per (host, backend): app domains + aliases over placements.
+async fn edge_table(state: &AppState) -> turaes_core::Result<EdgeRoutesResponse> {
     let mut routes = Vec::new();
-
-    let primaries = sqlx::query(
-        "SELECT a.domain AS host, s.address AS address, COALESCE(a.active_port, p.port) AS port \
-         FROM app_servers p \
-         JOIN servers s ON s.id = p.server_id \
-         JOIN applications a ON a.id = p.application_id \
-         WHERE a.kind != 'worker' AND a.domain IS NOT NULL AND a.domain != ''",
-    )
-    .fetch_all(&state.pool)
-    .await
-    .map_err(internal)?;
-    for row in primaries {
-        let host: String = row.try_get("host").map_err(internal)?;
-        routes.push(EdgeRoute {
-            host: host.to_lowercase(),
-            address: row.try_get("address").map_err(internal)?,
-            port: row.try_get::<i64, _>("port").map_err(internal)? as u32,
-            tls: false,
-        });
+    for host in crate::routing::host_routes(&state.pool).await? {
+        let (parked, app) = match host.parked {
+            None => (EdgeParked::None, String::new()),
+            Some(p) => (
+                match p.reason {
+                    ParkedReason::Stopped => EdgeParked::Stopped,
+                    ParkedReason::Unhealthy => EdgeParked::Unhealthy,
+                    ParkedReason::Maintenance => EdgeParked::Maintenance,
+                },
+                p.app,
+            ),
+        };
+        // One per backend.
+        routes.extend(host.upstreams.into_iter().map(|u| EdgeRoute {
+            host: host.host.clone(),
+            address: u.host,
+            port: u.port.into(),
+            tls: u.tls,
+            parked: parked.into(),
+            app: app.clone(),
+        }));
     }
-
-    let aliases = sqlx::query(
-        "SELECT d.domain AS host, s.address AS address, COALESCE(a.active_port, p.port) AS port \
-         FROM domains d \
-         JOIN app_servers p ON p.application_id = d.application_id \
-         JOIN servers s ON s.id = p.server_id \
-         JOIN applications a ON a.id = p.application_id \
-         WHERE a.kind != 'worker'",
-    )
-    .fetch_all(&state.pool)
-    .await
-    .map_err(internal)?;
-    for row in aliases {
-        let host: String = row.try_get("host").map_err(internal)?;
-        routes.push(EdgeRoute {
-            host: host.to_lowercase(),
-            address: row.try_get("address").map_err(internal)?,
-            port: row.try_get::<i64, _>("port").map_err(internal)? as u32,
-            tls: false,
-        });
-    }
-
     if !state.cfg.proxy.control_address.is_empty() {
         if let Some(dashboard) = state.cfg.dashboard_host() {
+            let dashboard = dashboard.to_lowercase();
+            routes.retain(|r| r.host != dashboard);
             routes.push(EdgeRoute {
-                host: dashboard.to_lowercase(),
+                host: dashboard,
                 address: state.cfg.proxy.control_address.clone(),
                 port: state.cfg.server.port as u32,
-                tls: false,
+                ..Default::default()
             });
         }
     }
-
-    Ok(EdgeRoutesResponse { routes })
+    let mut table = EdgeRoutesResponse {
+        routes,
+        version: String::new(),
+    };
+    table.version = Sha256::digest(table.encode_to_vec())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(table)
 }
 
 /// Store agent-pushed app metrics into the same 1-minute rollups as the local

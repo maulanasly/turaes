@@ -189,7 +189,7 @@ pub enum Command {
         /// agent join token is not accepted).
         #[arg(long, env = "TURAES_EDGE_TOKEN")]
         token: String,
-        /// Route refresh interval in seconds.
+        /// Longest time between refreshes in seconds. Changed routes arrive sooner.
         #[arg(long, default_value_t = 10)]
         interval: u64,
         /// PEM CA bundle to trust for an https:// control plane with a
