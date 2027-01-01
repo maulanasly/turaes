@@ -543,8 +543,8 @@ async fn add(
     let app = sqlx::query_as::<_, Application>(
         "INSERT INTO applications \
          (id, org_id, name, binary_path, args, port, health_path, metrics_path, domain, runtime, \
-          auto_restart, kind, command, workdir, publish_dir, status) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 'stopped') RETURNING *",
+          auto_restart, kind, command, workdir, publish_dir, status, desired_state) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 'stopped', 'stopped') RETURNING *",
     )
     .bind(&id)
     .bind(org_id)
@@ -604,7 +604,8 @@ async fn deploy(state: &AppState, org_id: &str, name: &str) -> Result<()> {
     .fetch_optional(&state.pool)
     .await?
     .ok_or_else(|| scoped_not_found(name, org_id))?;
-    let (dep_id, out) = apps::deploy_app(state, &app).await?;
+    let dep_id = crate::deploy::queue_app(state, &app).await?;
+    let out = finish_deploy(state, &dep_id).await?;
     audit::record(
         state,
         Some(org_id),
@@ -625,6 +626,17 @@ async fn deploy(state: &AppState, org_id: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Wait for a queued deploy. Without a running server this process does the
+/// work, and must not exit before the replaced version is stopped.
+async fn finish_deploy(state: &AppState, dep_id: &str) -> Result<turaes_runtime::DeployOutcome> {
+    let out = crate::reconcile::wait(state, dep_id).await;
+    if out.is_ok() && crate::reconcile::is_draining(state, dep_id).await? {
+        eprintln!("the new version is up; stopping the previous one");
+    }
+    crate::reconcile::finish(state).await;
+    out
+}
+
 async fn rollback(state: &AppState, org_id: &str, name: &str) -> Result<()> {
     let app = sqlx::query_as::<_, Application>(
         "SELECT * FROM applications WHERE name = ? AND org_id = ?",
@@ -636,7 +648,8 @@ async fn rollback(state: &AppState, org_id: &str, name: &str) -> Result<()> {
     .ok_or_else(|| scoped_not_found(name, org_id))?;
     // Static trees roll back by cutting to the surviving slot.
     if app.kind == "static" {
-        let (dep_id, out) = apps::rollback_static(state, &app).await?;
+        let dep_id = crate::deploy::queue_static_rollback(state, &app).await?;
+        let out = finish_deploy(state, &dep_id).await?;
         audit::record(
             state,
             Some(org_id),
@@ -653,7 +666,8 @@ async fn rollback(state: &AppState, org_id: &str, name: &str) -> Result<()> {
     }
     // Command apps version config, not bytes: redeploy the current argv.
     if app.command.is_some() {
-        let (dep_id, out) = apps::deploy_app(state, &app).await?;
+        let dep_id = crate::deploy::queue_app(state, &app).await?;
+        let out = finish_deploy(state, &dep_id).await?;
         audit::record(
             state,
             Some(org_id),
@@ -682,7 +696,7 @@ async fn rollback(state: &AppState, org_id: &str, name: &str) -> Result<()> {
     .bind(&app.id)
     .fetch_all(&state.pool)
     .await?;
-    let previous = apps::select_previous_artifact(&hashes).ok_or_else(|| {
+    let previous = crate::deploy::select_previous_artifact(&hashes).ok_or_else(|| {
         Error::BadRequest("no previous build to roll back to (deploy at least twice first)".into())
     })?;
     if !crate::remote::ensure_local(state, &previous).await? {
@@ -690,7 +704,8 @@ async fn rollback(state: &AppState, org_id: &str, name: &str) -> Result<()> {
             "build {previous} is no longer in the store"
         )));
     }
-    let (dep_id, out) = apps::deploy_app_hash(state, &app, &previous).await?;
+    let dep_id = crate::deploy::queue_hash(state, &app, &previous, Default::default()).await?;
+    let out = finish_deploy(state, &dep_id).await?;
     audit::record(
         state,
         Some(org_id),
@@ -815,12 +830,12 @@ async fn remove(state: &AppState, org_id: &str, name: &str) -> Result<()> {
         Some(&serde_json::json!({"name": app.name, "via": "cli"}).to_string()),
     )
     .await?;
-    apps::remove_local_install(&state.cfg, &app).await;
+    crate::deploy::remove_local_install(&state.cfg, &app).await;
     sqlx::query("DELETE FROM applications WHERE id = ?")
         .bind(&app.id)
         .execute(&state.pool)
         .await?;
-    let _ = apps::refresh_proxy_routes(state).await;
+    let _ = crate::routing::refresh_proxy_routes(state).await;
     println!("removed {}", app.name);
     Ok(())
 }

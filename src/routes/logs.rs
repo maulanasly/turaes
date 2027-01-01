@@ -218,6 +218,7 @@ mod tests {
             runtime: runtime.into(),
             auto_restart: true,
             status: "running".into(),
+            desired_state: "running".into(),
             maintenance: false,
             created_at: String::new(),
             updated_at: String::new(),

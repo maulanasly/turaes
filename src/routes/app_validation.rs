@@ -305,7 +305,7 @@ pub(crate) async fn ensure_install_path_free(
         // The UNIQUE name constraint reports this clash with a clearer message.
         return Ok(());
     }
-    for path in apps::installed_paths(&state.cfg, name) {
+    for path in crate::deploy::installed_paths(&state.cfg, name) {
         // symlink_metadata: a dangling symlink still occupies the path.
         if std::fs::symlink_metadata(&path).is_ok() {
             return Err(Error::FieldConflict {

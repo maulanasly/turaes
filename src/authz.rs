@@ -212,7 +212,9 @@ async fn ensure_bootstrap_membership(state: &AppState, user_id: &str) -> Result<
     if is_bootstrapped(state, user_id).await? {
         return Ok(());
     }
-    let mut tx = state.pool.begin().await?;
+    // Take the write lock up front. A transaction that reads first fails with
+    // "database is locked", without waiting, if anything else writes meanwhile.
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
     let owned: i64 = sqlx::query_scalar("SELECT count(*) FROM memberships WHERE user_id = ?")
         .bind(user_id)
         .fetch_one(&mut *tx)

@@ -315,6 +315,7 @@ Response (`201`):
     "runtime": "systemd",
     "auto_restart": true,
     "status": "stopped",
+    "desired_state": "stopped",
     "created_at": "2026-10-01 15:54:24",
     "updated_at": "2026-10-01 15:54:24"
   }
@@ -338,6 +339,14 @@ curl -X POST localhost:8787/api/v1/orgs/default/apps/5cffb37d-…/deploy
 
 The deploy is idempotent. On failure the app is marked `failed` and the error is
 `{"detail": ...}`; the deployment row keeps the log.
+
+The request waits for the deploy, but the deploy does not depend on it: it
+finishes if the client disconnects, and is tried once more if turaes restarts
+meanwhile. Deploys of one app run one after another. If several are waiting,
+only the newest runs; the others end as `superseded` and answer `409`.
+
+Deployment statuses: `queued`, `installing`, `running`, `failed`, `rolled_back`,
+`superseded`.
 
 ### Stats / visitors
 

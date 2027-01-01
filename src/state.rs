@@ -33,6 +33,10 @@ pub struct AppState {
     /// Named mutexes for check-then-act sequences that SQLite cannot constrain
     /// (`deploy:{app}`, `create:{org}`).
     keyed_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Wakes the reconciler for a deploy queued in this process.
+    pub queue_changed: Arc<tokio::sync::Notify>,
+    /// Held while a waiting request or command does the reconciler's work.
+    pub reconciling: Arc<tokio::sync::Mutex<()>>,
     /// When true (debug builds + `AUTH_DISABLED=1`), requests run as a dev user.
     pub auth_disabled: bool,
 }
@@ -111,6 +115,8 @@ impl AppState {
             proxy_router: None,
             logs: Default::default(),
             keyed_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            queue_changed: Arc::default(),
+            reconciling: Arc::default(),
             auth_disabled,
             cfg,
             pool,

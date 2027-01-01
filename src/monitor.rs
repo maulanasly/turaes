@@ -15,7 +15,8 @@ use turaes_core::models::Application;
 use turaes_monitor::{health, scrape, stats};
 use turaes_runtime::RunState;
 
-use crate::routes::apps::{active_spec, auto_restart, refresh_proxy_routes, runtime_for};
+use crate::deploy::{active_spec, auto_restart, runtime_for};
+use crate::routing::refresh_proxy_routes;
 use crate::state::AppState;
 
 /// Running aggregate for one app's current minute.
@@ -171,6 +172,17 @@ pub(crate) async fn watch_app(
     app: &Application,
     memo: &mut AppMemo,
 ) -> turaes_core::Result<()> {
+    // Nobody wants it running, so there is nothing to judge, and a check would
+    // only report it unhealthy.
+    if app.desired_state == "stopped" {
+        return Ok(());
+    }
+    // Something other than these checks says it runs: it was started or
+    // deployed since. Checks from before that say nothing about it now.
+    if app.status == "running" && !memo.threshold.is_healthy() {
+        memo.threshold = health::Threshold::healthy();
+    }
+
     // Probe and scrape the live blue/green slot, not the base port (which is
     // dead while the other slot serves).
     let base = format!("http://127.0.0.1:{}", live_port(app));
@@ -208,13 +220,12 @@ async fn watch_worker(state: &AppState, app: &Application) -> turaes_core::Resul
     let runtime = runtime_for(&state.cfg, &app.runtime);
     let spec = active_spec(&state.cfg, app);
     let observed = runtime.status(&spec).await.unwrap_or(RunState::Unknown);
-    // `stopped` means someone asked for it. A worker that is merely gone has
-    // failed; recording it as stopped would keep it from ever being restarted.
+    // It is wanted running, so being gone is a failure, not a stop.
     let desired = match observed {
         RunState::Stopped => "failed",
         other => other.as_status(),
     };
-    if app.status != desired && app.status != "stopped" {
+    if app.status != desired {
         set_status(state, &app.id, desired).await?;
         record_event(
             state,
@@ -224,9 +235,7 @@ async fn watch_worker(state: &AppState, app: &Application) -> turaes_core::Resul
         )
         .await?;
     }
-    // Never touch a manually stopped (or never-started) worker: no restart
-    // spam against missing units, no status churn.
-    if observed != RunState::Running && app.auto_restart && app.status != "stopped" {
+    if observed != RunState::Running && app.auto_restart {
         if let Err(e) = auto_restart(state, &app.id).await {
             tracing::warn!(app = %app.name, error = %e, "worker auto-restart failed");
         }
@@ -306,7 +315,7 @@ async fn probe_health(
             } else {
                 "unhealthy"
             };
-            if app.status != desired && app.status != "stopped" {
+            if app.status != desired {
                 set_status(state, &app.id, desired).await?;
                 // Reconciled flips change routability; republish if so.
                 let _ = refresh_proxy_routes(state).await;
@@ -462,9 +471,8 @@ pub(crate) async fn set_status(
     id: &str,
     status: &str,
 ) -> turaes_core::Result<()> {
-    // Never resurrect an explicitly stopped app from a stale tick snapshot:
-    // only lifecycle actions may leave `stopped`.
-    sqlx::query("UPDATE applications SET status = ?, updated_at = datetime('now') WHERE id = ? AND status != 'stopped'")
+    // The caller's row may predate a stop: what it observed no longer counts.
+    sqlx::query("UPDATE applications SET status = ?, updated_at = datetime('now') WHERE id = ? AND desired_state != 'stopped'")
         .bind(status)
         .bind(id)
         .execute(&state.pool)
@@ -535,6 +543,7 @@ mod tests {
             runtime: "systemd".into(),
             auto_restart: true,
             status: "running".into(),
+            desired_state: "running".into(),
             maintenance: false,
             created_at: String::new(),
             updated_at: String::new(),

@@ -51,8 +51,12 @@ pub struct Application {
     pub runtime: String,
     /// Restart on unhealthy.
     pub auto_restart: bool,
-    /// `stopped`, `starting`, `running`, `unhealthy`, `failed`.
+    /// What was last observed: `stopped`, `deploying`, `running`, `unhealthy`,
+    /// `failed`. What was asked for is `desired_state`.
     pub status: String,
+    /// `running` or `stopped`, as last asked for. An app that was never
+    /// deployed is `stopped`.
+    pub desired_state: String,
     /// Explicit maintenance mode: proxy parks the hostnames (503 page)
     /// while units keep running. Independent of supervisor status.
     pub maintenance: bool,
@@ -99,7 +103,8 @@ pub struct Deployment {
     pub id: String,
     /// Owning application.
     pub application_id: String,
-    /// `queued`, `installing`, `starting`, `running`, `failed`, `rolled_back`.
+    /// `queued`, `installing`, `running`, `failed`, `rolled_back`, or
+    /// `superseded` when a newer deploy took its place before it ran.
     pub status: String,
     /// Content hash of the installed artifact.
     pub artifact_hash: Option<String>,
