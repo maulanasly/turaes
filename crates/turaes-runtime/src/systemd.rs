@@ -155,6 +155,22 @@ impl SystemdRuntime {
     }
 }
 
+/// An app's data is for that app: other users of the server cannot look in.
+/// An existing directory keeps its mode, because an admin may have opened it on
+/// purpose (nginx serving uploads, for one).
+async fn create_state_dir(dir: &Path) -> Result<()> {
+    if tokio::fs::try_exists(dir).await? {
+        return Ok(());
+    }
+    tokio::fs::create_dir_all(dir).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750)).await?;
+    }
+    Ok(())
+}
+
 /// systemd expands `%` specifiers in `ExecStart=`, paths and most other
 /// directives (an unknown one makes the unit fail to load); `%%` is a literal.
 /// `$` is deliberately left alone: `${PORT}`-style expansion in args is a
@@ -544,10 +560,12 @@ impl Runtime for SystemdRuntime {
         // refused account must not leave a fresh binary or state dir behind.
         self.ensure_user(spec).await?;
 
-        // 1. Materialize the artifact: sync the publish dir for `static` apps,
+        // 1. State dir, before a static app is synced into it. Then materialize
+        // the artifact: sync the publish dir for `static` apps,
         // install the binary otherwise (skipped for `command` apps, which
         // execute their argv in place). Installs are atomic (safe while the
         // old copy runs).
+        create_state_dir(Path::new(&spec.state_dir)).await?;
         if spec.kind == "static" {
             let src = spec
                 .publish_dir
@@ -558,8 +576,7 @@ impl Runtime for SystemdRuntime {
             crate::runtime::install_binary(&spec.binary_path, &spec.installed_path).await?;
         }
 
-        // 2. State dir + env file.
-        tokio::fs::create_dir_all(&spec.state_dir).await?;
+        // 2. Env file.
         if let Some(env_file) = &spec.env_file {
             if let Some(parent) = Path::new(env_file).parent() {
                 tokio::fs::create_dir_all(parent).await?;
@@ -638,6 +655,23 @@ impl Runtime for SystemdRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn new_state_dirs_are_private_and_existing_ones_keep_their_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("lib/kas");
+        let mode = |d: &Path| std::fs::metadata(d).unwrap().permissions().mode() & 0o777;
+        create_state_dir(&dir).await.unwrap();
+        assert_eq!(mode(&dir), 0o750);
+        // Apps must still be able to pass through the directory above.
+        assert_ne!(mode(dir.parent().unwrap()) & 0o001, 0);
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        create_state_dir(&dir).await.unwrap();
+        assert_eq!(mode(&dir), 0o755);
+    }
 
     fn spec() -> AppSpec {
         AppSpec {
