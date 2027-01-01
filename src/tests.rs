@@ -7612,6 +7612,76 @@ async fn drain_never_stops_the_slot_a_later_deploy_made_active() {
     assert_slot_serves(&state, 9481).await;
 }
 
+/// Enough monitor passes to cross the unhealthy threshold.
+async fn monitor_passes(state: &AppState, id: &str, memo: &mut crate::monitor::AppMemo) {
+    for _ in 0..5 {
+        crate::monitor::watch_app(state, &load_app(state, id).await, memo)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn monitor_leaves_a_stopped_app_stopped() {
+    use turaes_runtime::{RunState, Slot};
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let router = app::build_router(state.clone());
+    let _procs = ProcAppGuard::new(&state, "staysdown");
+    let source = write_health_server(dir.path());
+    let id = create_app(&router, "staysdown", &source, 9483).await;
+    crate::routes::apps::deploy_app(&state, &load_app(&state, &id).await)
+        .await
+        .unwrap();
+    // The monitor has seen the app healthy, as it has for any running app.
+    let mut memo = crate::monitor::AppMemo::default();
+    monitor_passes(&state, &id, &mut memo).await;
+    let resp = post_json(
+        router,
+        &format!("/api/v1/orgs/default/apps/{id}/stop"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    monitor_passes(&state, &id, &mut memo).await;
+
+    let app = load_app(&state, &id).await;
+    assert_eq!(app.status, "stopped");
+    assert_eq!(slot_state(&state, &app, Slot::A).await, RunState::Stopped);
+}
+
+#[tokio::test]
+async fn monitor_restarts_a_worker_that_died() {
+    use turaes_runtime::{RunState, Slot};
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let _procs = ProcAppGuard::new(&state, "diedworker");
+    sqlx::query(
+        "INSERT INTO applications (id, name, binary_path, port, kind, command, runtime) \
+         VALUES ('w1', 'diedworker', '', 0, 'worker', '[\"/bin/sleep\",\"300\"]', 'proc')",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    crate::routes::apps::deploy_app(&state, &load_app(&state, "w1").await)
+        .await
+        .unwrap();
+    let app = load_app(&state, "w1").await;
+    let spec = crate::routes::apps::active_spec(&state.cfg, &app);
+    // Gone without anyone asking for a stop.
+    crate::routes::apps::runtime_for(&state.cfg, "proc")
+        .stop(&spec)
+        .await
+        .unwrap();
+
+    monitor_passes(&state, "w1", &mut crate::monitor::AppMemo::default()).await;
+
+    let app = load_app(&state, "w1").await;
+    assert_eq!(slot_state(&state, &app, Slot::A).await, RunState::Running);
+    assert_eq!(app.status, "running");
+}
+
 /// `foo` and `foo-a` can coexist on hosts that predate the overlap guard.
 /// Deleting one must leave the binary the other still runs from.
 #[tokio::test]

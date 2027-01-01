@@ -10,7 +10,7 @@ import { BuildsSettings } from "../components/Builds.js";
 import { WebBanner, WebSettings } from "../components/WebAddress.js";
 import { APP_TABS, navigate, replaceRoute } from "../lib/router.js";
 import { canSeeTab, roleAtLeast } from "../lib/access.js";
-import { activityTone, hostOffline, lifecycleActions } from "../lib/status.js";
+import { activityTone, hostOffline, lifecycleActions, rollbackTargets } from "../lib/status.js";
 import { RANGES, DEFAULT_RANGE, normalizeRange, rangeToHours } from "../lib/route.js";
 import { StatusBadge, statusLabel } from "../components/StatusBadge.js";
 import { Skeleton } from "../components/Skeleton.js";
@@ -162,6 +162,7 @@ function Deployments({ deployments, onRollbackTo, rollbackNote }) {
   if (!deployments) return html`<${Skeleton} lines={3} />`;
   if (deployments.length === 0) return html`<p class="muted">No deployments yet.</p>`;
   const pending = hasPendingDeployment(deployments);
+  const targets = rollbackTargets(deployments);
   return html`
     <div class="table-wrap">
     ${rollbackNote && html`<p class="muted small">${rollbackNote}</p>`}
@@ -189,7 +190,7 @@ function Deployments({ deployments, onRollbackTo, rollbackNote }) {
             <td data-label="Started" class="muted">${fmtTime(d.started_at)}</td>
             <td data-label="Finished" class="muted">${fmtTime(d.finished_at)}</td>
             <td class="controls no-label">
-              ${d.artifact_hash && onRollbackTo && html`<button class="btn small" onClick=${() => onRollbackTo(d.artifact_hash)}>
+              ${targets.has(d.id) && onRollbackTo && html`<button class="btn small ghost" onClick=${() => onRollbackTo(d.artifact_hash)}>
                 Roll back to this
               </button>`}
               ${d.log && html`<details><summary class="muted">log</summary><pre class="log">${d.log}</pre></details>`}

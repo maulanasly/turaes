@@ -20,6 +20,7 @@ pub struct SystemdRuntime {
     pub unit_dir: PathBuf,
     /// Directory where app binaries are installed.
     pub bin_dir: PathBuf,
+    systemctl: PathBuf,
 }
 
 impl SystemdRuntime {
@@ -28,6 +29,7 @@ impl SystemdRuntime {
         Self {
             unit_dir: unit_dir.into(),
             bin_dir: bin_dir.into(),
+            systemctl: crate::tools::SYSTEMCTL.into(),
         }
     }
 
@@ -136,7 +138,7 @@ impl SystemdRuntime {
     }
 
     async fn systemctl(&self, args: &[&str]) -> Result<()> {
-        let output = Command::new(crate::tools::SYSTEMCTL)
+        let output = Command::new(&self.systemctl)
             .args(args)
             .output()
             .await
@@ -570,19 +572,23 @@ impl Runtime for SystemdRuntime {
         tokio::fs::create_dir_all(&self.unit_dir).await?;
         tokio::fs::write(self.unit_path(spec), unit_body).await?;
         self.systemctl(&["daemon-reload"]).await?;
-        self.systemctl(&["enable", &spec.unit_name()]).await?;
         Ok(())
     }
 
+    // Enablement follows the running state, so a reboot brings back what was
+    // running and nothing else: no stopped app, no drained slot.
     async fn start(&self, spec: &AppSpec) -> Result<()> {
+        self.systemctl(&["enable", &spec.unit_name()]).await?;
         self.systemctl(&["start", &spec.unit_name()]).await
     }
 
     async fn stop(&self, spec: &AppSpec) -> Result<()> {
-        self.systemctl(&["stop", &spec.unit_name()]).await
+        self.systemctl(&["disable", "--now", &spec.unit_name()])
+            .await
     }
 
     async fn restart(&self, spec: &AppSpec) -> Result<()> {
+        self.systemctl(&["enable", &spec.unit_name()]).await?;
         self.systemctl(&["restart", &spec.unit_name()]).await
     }
 
@@ -596,7 +602,7 @@ impl Runtime for SystemdRuntime {
     }
 
     async fn status(&self, spec: &AppSpec) -> Result<RunState> {
-        let output = Command::new(crate::tools::SYSTEMCTL)
+        let output = Command::new(&self.systemctl)
             .args(["is-active", &spec.unit_name()])
             .output()
             .await
@@ -736,6 +742,32 @@ mod tests {
         let body = render_env_file(&env).unwrap();
         assert!(body.contains("PLAIN=value"));
         assert!(body.contains("SPACED=\"a b\""));
+    }
+
+    #[tokio::test]
+    async fn only_running_units_are_enabled_at_boot() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls");
+        let fake = dir.path().join("systemctl");
+        std::fs::write(
+            &fake,
+            format!("#!/bin/sh\necho \"$@\" >> '{}'\n", log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut rt = SystemdRuntime::new(dir.path(), dir.path());
+        rt.systemctl = fake;
+
+        rt.start(&spec()).await.unwrap();
+        rt.restart(&spec()).await.unwrap();
+        rt.stop(&spec()).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(log).unwrap(),
+            "enable beruang.service\nstart beruang.service\n\
+             enable beruang.service\nrestart beruang.service\n\
+             disable --now beruang.service\n"
+        );
     }
 
     fn field_of(err: Error) -> String {

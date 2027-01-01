@@ -106,7 +106,7 @@ export function CatalogView({ servers, role }) {
                       <div class="stat"><span>About</span><span>${t.description || "n/a"}</span></div>
                       <div class="controls" style="margin-top:8px">
                         ${roleAtLeast(role, "admin")
-                          ? html`<a class="btn small" href=${pathFor({ view: "newapp", template: t.slug })}>Use template</a>`
+                          ? html`<a class="btn small ghost" href=${pathFor({ view: "newapp", template: t.slug })}>Use template</a>`
                           : html`<span class="muted small">Needs the admin role.</span>`}
                       </div>
                     </div>`)}
