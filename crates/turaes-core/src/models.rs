@@ -103,7 +103,8 @@ pub struct Deployment {
     pub id: String,
     /// Owning application.
     pub application_id: String,
-    /// `queued`, `installing`, `starting`, `running`, `failed`, `rolled_back`.
+    /// `queued`, `installing`, `running`, `failed`, `rolled_back`, or
+    /// `superseded` when a newer deploy took its place before it ran.
     pub status: String,
     /// Content hash of the installed artifact.
     pub artifact_hash: Option<String>,

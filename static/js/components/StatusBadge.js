@@ -11,6 +11,7 @@ const LABELS = {
   installing: "Installing",
   starting: "Starting",
   rolled_back: "Rolled back",
+  superseded: "Replaced",
 };
 
 const GLYPHS = {
@@ -24,6 +25,7 @@ const GLYPHS = {
   installing: "◐",
   starting: "◐",
   rolled_back: "↶",
+  superseded: "»",
 };
 
 export function statusLabel(status) {

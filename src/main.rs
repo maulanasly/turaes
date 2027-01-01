@@ -23,6 +23,7 @@ mod grpc;
 mod grpc_tls;
 mod monitor;
 mod r2;
+mod reconcile;
 mod remote;
 mod routes;
 mod routing;
@@ -887,12 +888,7 @@ async fn serve(cfg: Arc<Config>) {
             }
         });
     }
-    let sweep_state = state.clone();
-    tokio::spawn(async move {
-        if let Err(e) = crate::deploy::stop_inactive_slots(&sweep_state).await {
-            tracing::warn!(error = %e, "stopping inactive slots failed");
-        }
-    });
+    tokio::spawn(reconcile::run(state.clone()));
     tokio::spawn(monitor::run(state.clone()));
     tokio::spawn(follow::run(state.clone()));
     if let Some(r2) = state.r2.clone() {
