@@ -8282,6 +8282,67 @@ async fn monitor_leaves_a_stopped_app_stopped() {
 }
 
 #[tokio::test]
+async fn old_history_is_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    sqlx::query("INSERT INTO applications (id, name, binary_path, port) VALUES ('a', 'a', '', 1)")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    for (id, age) in [("old", "-31 days"), ("new", "-29 days")] {
+        for sql in [
+            "INSERT INTO app_metrics (id, application_id, recorded_at) \
+             VALUES (?1, 'a', datetime('now', ?2))",
+            "INSERT INTO visit_metrics (id, application_id, recorded_at) \
+             VALUES (?1, 'a', datetime('now', ?2))",
+            "INSERT INTO health_results (id, application_id, status, checked_at) \
+             VALUES (?1, 'a', 'healthy', datetime('now', ?2))",
+            "INSERT INTO server_metrics (id, server_id, recorded_at) \
+             VALUES (?1, 'local', datetime('now', ?2))",
+            "INSERT INTO events (id, application_id, kind, message, created_at) \
+             VALUES (?1, 'a', 'health', '', datetime('now', ?2))",
+            // Of an app that was deleted.
+            "INSERT INTO events (id, kind, message, created_at) \
+             VALUES (?1 || '-gone', 'health', '', datetime('now', ?2))",
+        ] {
+            sqlx::query(sql)
+                .bind(id)
+                .bind(age)
+                .execute(&state.pool)
+                .await
+                .unwrap();
+        }
+    }
+
+    crate::monitor::cleanup(&state).await.unwrap();
+
+    let left: Vec<(String, String)> = sqlx::query_as(
+        "SELECT 'app', id FROM app_metrics UNION ALL SELECT 'visit', id FROM visit_metrics \
+         UNION ALL SELECT 'health', id FROM health_results \
+         UNION ALL SELECT 'server', id FROM server_metrics \
+         UNION ALL SELECT 'event', id FROM events ORDER BY 1, 2",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .unwrap();
+    let left: Vec<String> = left
+        .into_iter()
+        .map(|(t, id)| format!("{t} {id}"))
+        .collect();
+    assert_eq!(
+        left,
+        [
+            "app new",
+            "event new",
+            "event new-gone",
+            "health new",
+            "server new",
+            "visit new"
+        ]
+    );
+}
+
+#[tokio::test]
 async fn apps_that_hang_do_not_delay_the_others() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = test_state(dir.path()).await;

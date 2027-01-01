@@ -535,22 +535,28 @@ async fn record_event(
     Ok(())
 }
 
-async fn cleanup(state: &AppState) -> turaes_core::Result<()> {
+/// History that is deleted after `retention_days`. Each finds its old rows by
+/// owner and time, which is what the tables' indexes are on: by time alone,
+/// every round would read the whole table.
+const PRUNE: [&str; 6] = [
+    "DELETE FROM app_metrics WHERE application_id IN (SELECT id FROM applications) \
+     AND recorded_at < datetime('now', ?)",
+    "DELETE FROM visit_metrics WHERE application_id IN (SELECT id FROM applications) \
+     AND recorded_at < datetime('now', ?)",
+    "DELETE FROM health_results WHERE application_id IN (SELECT id FROM applications) \
+     AND checked_at < datetime('now', ?)",
+    "DELETE FROM server_metrics WHERE server_id IN (SELECT id FROM servers) \
+     AND recorded_at < datetime('now', ?)",
+    "DELETE FROM events WHERE application_id IN (SELECT id FROM applications) \
+     AND created_at < datetime('now', ?)",
+    // Events outlive their app.
+    "DELETE FROM events WHERE application_id IS NULL AND created_at < datetime('now', ?)",
+];
+
+pub(crate) async fn cleanup(state: &AppState) -> turaes_core::Result<()> {
     let cutoff = format!("-{} days", state.cfg.monitor.retention_days.max(1));
-    // (table, timestamp column) — health_results uses checked_at, the rest
-    // use recorded_at.
-    for (table, ts) in [
-        ("app_metrics", "recorded_at"),
-        ("visit_metrics", "recorded_at"),
-        ("health_results", "checked_at"),
-        ("server_metrics", "recorded_at"),
-    ] {
-        let sql = format!("DELETE FROM {table} WHERE {ts} < datetime('now', ?)");
-        // Table and column names come from the fixed list above.
-        sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(&cutoff)
-            .execute(&state.pool)
-            .await?;
+    for sql in PRUNE {
+        sqlx::query(sql).bind(&cutoff).execute(&state.pool).await?;
     }
     Ok(())
 }
@@ -558,6 +564,28 @@ async fn cleanup(state: &AppState) -> turaes_core::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pruning_never_reads_a_whole_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}/t.db?mode=rwc", dir.path().display());
+        let pool = turaes_core::db::connect(&url).await.unwrap();
+        turaes_core::db::migrate(&pool).await.unwrap();
+        for sql in PRUNE {
+            let table = sql.split(' ').nth(2).unwrap();
+            let plan: Vec<(i64, i64, i64, String)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                    .bind("-30 days")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            let step = |start: &str| {
+                plan.iter()
+                    .any(|(.., detail)| detail.starts_with(&format!("{start} {table} ")))
+            };
+            assert!(step("SEARCH"), "{sql}: {plan:?}");
+        }
+    }
 
     fn app(port: i64, active_port: Option<i64>) -> Application {
         Application {
