@@ -14,6 +14,10 @@ contain breaking changes.
 
 ### Fixed
 
+- On small servers the dashboard no longer stalls while turaes fetches a new
+  build or copies one to R2. That work now runs at the lowest priority.
+- Deploying a large build no longer loads all of it into memory or blocks other
+  requests while it is checked.
 - Logs of deployed apps that use the `proc` runtime.
 
 ## [0.2.0] - 2027-01-01
