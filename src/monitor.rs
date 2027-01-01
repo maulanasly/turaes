@@ -206,8 +206,14 @@ pub(crate) async fn watch_app(
         // already does this itself; the proc supervisor needs the nudge).
         watch_worker(state, app).await?;
     } else {
-        probe_health(state, app, memo).await?;
-        scrape_metrics(state, app, &base, memo).await;
+        let taken = runtime_for(&state.cfg, &app.runtime)
+            .port_taken(&active_spec(&state.cfg, app))
+            .await;
+        probe_health(state, app, memo, taken).await?;
+        // Those would be another program's numbers.
+        if !taken {
+            scrape_metrics(state, app, &base, memo).await;
+        }
     }
     sample_resources(state, app, memo, elapsed).await;
     flush_bucket(state, app, memo).await;
@@ -247,13 +253,20 @@ async fn probe_health(
     state: &AppState,
     app: &Application,
     memo: &mut AppMemo,
+    taken: bool,
 ) -> turaes_core::Result<()> {
-    let cfg = health::HealthConfig {
+    let mut cfg = health::HealthConfig {
         path: app.health_path.clone(),
         ..Default::default()
     };
     let url = format!("http://127.0.0.1:{}{}", live_port(app), app.health_path);
-    let outcome = health::probe(&state.http, &url, Duration::from_secs(cfg.timeout_secs)).await;
+    let outcome = if taken {
+        // Visitors are reaching that program, so do not wait for more failures.
+        cfg.unhealthy_threshold = 1;
+        health::HealthOutcome::port_taken(crate::deploy::port_taken_message(live_port(app) as u16))
+    } else {
+        health::probe(&state.http, &url, Duration::from_secs(cfg.timeout_secs)).await
+    };
 
     sqlx::query(
         "INSERT INTO health_results \

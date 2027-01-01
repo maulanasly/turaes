@@ -165,6 +165,7 @@ Restart=always
 RestartSec=5
 NoNewPrivileges=true
 PrivateTmp=true
+ProtectProc=invisible
 ProtectSystem=strict
 ReadWritePaths=/var/lib/{app}
 MemoryMax={mem_limit_mb}M    # only when the app sets a limit
@@ -173,6 +174,14 @@ IPAddressDeny=any            # only with "No internet access"
 IPAddressAllow=localhost
 TasksMax=512
 ```
+
+Apps share the server, so turaes keeps them apart. An app cannot read another
+app's files, environment, build or process arguments. Before sending visitors to
+a port, and at every health check, turaes looks up which user listens there. A
+deploy fails if that is another app, and a running app whose port was taken is
+shown as unhealthy. What stays open is the loopback network: any app can send
+requests to another app's port, so an app must check who is asking. It can also
+hold a port that another app needs next, which blocks that deploy.
 
 Installed binaries live in `runtime.bin_dir` (default `/var/lib/turaes/bin`),
 one per blue/green slot (`{app}.a`, `{app}.b`) so deploying one slot never

@@ -42,6 +42,16 @@ pub struct HealthOutcome {
 }
 
 impl HealthOutcome {
+    /// The app was not asked, because another program has its port.
+    pub fn port_taken(why: String) -> Self {
+        Self {
+            status: "unhealthy",
+            status_code: None,
+            response_time_ms: 0,
+            error_message: Some(why),
+        }
+    }
+
     /// Whether the probe succeeded (2xx).
     pub fn is_healthy(&self) -> bool {
         self.status == "healthy"

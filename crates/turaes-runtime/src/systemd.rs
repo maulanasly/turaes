@@ -281,6 +281,7 @@ pub fn render_unit(spec: &AppSpec) -> Result<String> {
          RestartSec=5\n\
          NoNewPrivileges=true\n\
          PrivateTmp=true\n\
+         ProtectProc=invisible\n\
          ProtectSystem=strict\n\
          ReadWritePaths={state_dir}\n\
          {memory}\
@@ -335,6 +336,7 @@ pub fn render_static_unit(spec: &AppSpec, server_bin: &str) -> Result<String> {
          RestartSec=5\n\
          NoNewPrivileges=true\n\
          PrivateTmp=true\n\
+         ProtectProc=invisible\n\
          ProtectSystem=strict\n\
          ReadWritePaths={state_dir}\n\
          {memory}\
@@ -589,7 +591,12 @@ impl Runtime for SystemdRuntime {
                 .ok_or_else(|| Error::Internal("static app spec is missing publish_dir".into()))?;
             crate::runtime::sync_dir(src, &spec.public_dir()).await?;
         } else if spec.command.is_none() {
-            crate::runtime::install_binary(&spec.binary_path, &spec.installed_path).await?;
+            crate::runtime::install_binary(
+                &spec.binary_path,
+                &spec.installed_path,
+                Some(&spec.user()),
+            )
+            .await?;
         }
 
         // 2. Env file.
@@ -666,6 +673,31 @@ impl Runtime for SystemdRuntime {
             .map_err(|e| Error::Internal(format!("failed to run journalctl: {e}")))?;
         Ok(String::from_utf8_lossy(&output.stdout).to_string())
     }
+
+    async fn port_taken(&self, spec: &AppSpec) -> bool {
+        // Root is trusted: an app cannot become root to take a port.
+        let Some(holder) = crate::ports::listener_uid(spec.port)
+            .await
+            .filter(|uid| *uid != 0)
+        else {
+            return false;
+        };
+        let user = spec.user();
+        let lookup = Command::new(crate::tools::GETENT)
+            .args(["passwd", &user])
+            .output()
+            .await;
+        let own = lookup
+            .ok()
+            .and_then(|out| PasswdEntry::parse(&String::from_utf8_lossy(&out.stdout)));
+        match own {
+            Some(own) if own.uid != holder => {
+                tracing::warn!(app = %spec.name, port = spec.port, holder_uid = holder, "another program holds the app's port");
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -720,6 +752,25 @@ mod tests {
         assert!(unit.contains("ProtectSystem=strict"));
         assert!(unit.contains("ReadWritePaths=/var/lib/beruang"));
         assert!(unit.contains("WantedBy=multi-user.target"));
+        assert!(unit.contains("ProtectProc=invisible"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn notices_another_users_program_on_the_port() {
+        use std::os::unix::fs::MetadataExt;
+        let me = std::fs::metadata("/proc/self").unwrap().uid();
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let rt = SystemdRuntime::new("/nonexistent", "/nonexistent");
+        let mut s = spec();
+        s.port = socket.local_addr().unwrap().port();
+        // getent also looks users up by id.
+        s.user = Some(me.to_string());
+        assert!(!rt.port_taken(&s).await);
+        s.user = Some("nobody".into());
+        assert_eq!(rt.port_taken(&s).await, me != 0);
+        drop(socket);
+        assert!(!rt.port_taken(&s).await);
     }
 
     #[test]

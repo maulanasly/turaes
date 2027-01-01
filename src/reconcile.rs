@@ -38,7 +38,13 @@ fn try_lock(cfg: &Config) -> Result<Option<File>> {
         .create(true)
         .truncate(false)
         .write(true)
-        .open(path)?;
+        .open(&path)?;
+    // Another user who can open the file can also lock it, and stop all deploys.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(TryLockError::WouldBlock) => Ok(None),
@@ -56,6 +62,12 @@ pub async fn run(state: AppState) {
         }
         tokio::time::sleep(INTERVAL).await;
     };
+    if let Err(e) = state.artifacts.private_dir().await {
+        tracing::warn!(error = %e, "cannot close the artifact store to other users");
+    }
+    if let Err(e) = deploy::restrict_installed(&state).await {
+        tracing::warn!(error = %e, "cannot close installed builds to other users");
+    }
     // Only now: before, an unfinished deploy could be another process's.
     recover(&state, None).await;
     if let Err(e) = deploy::stop_inactive_slots(&state).await {

@@ -29,6 +29,19 @@ impl ArtifactStore {
         &self.root
     }
 
+    /// Create the directory of the blobs, or close an existing one to other
+    /// users: apps must not read each other's builds.
+    pub async fn private_dir(&self) -> Result<PathBuf> {
+        let dir = self.root.join("sha256");
+        tokio::fs::create_dir_all(&dir).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).await?;
+        }
+        Ok(dir)
+    }
+
     /// Validate/normalise a hash, returning the bare hex (no `sha256:` prefix).
     fn hex(hash: &str) -> Result<&str> {
         let hex = hash.strip_prefix("sha256:").unwrap_or(hash);
@@ -69,8 +82,7 @@ impl ArtifactStore {
     pub async fn begin_verified(&self, expected: &str) -> Result<PendingArtifact> {
         let hex = Self::hex(expected)?.to_ascii_lowercase();
         let dest = self.root.join("sha256").join(&hex);
-        let dir = self.root.join("sha256");
-        tokio::fs::create_dir_all(&dir).await?;
+        let dir = self.private_dir().await?;
         let tmp = dir.join(format!(".tmp-{}", uuid::Uuid::new_v4()));
         let mut opts = tokio::fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -94,8 +106,7 @@ impl ArtifactStore {
     /// Streams the file (hash + temp copy), then atomically renames it into
     /// place. Idempotent: an existing artifact is reused.
     pub async fn put_file(&self, src: &Path) -> Result<String> {
-        let dir = self.root.join("sha256");
-        tokio::fs::create_dir_all(&dir).await?;
+        let dir = self.private_dir().await?;
 
         let mut input = tokio::fs::File::open(src).await.map_err(|e| {
             Error::BadRequest(format!("cannot read artifact '{}': {e}", src.display()))
@@ -235,6 +246,13 @@ mod tests {
         // Idempotent: storing the same bytes yields the same hash.
         let again = store.put_file(&src).await.unwrap();
         assert_eq!(hash, again);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = std::fs::metadata(path.parent().unwrap()).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        }
     }
 
     fn sha(bytes: &[u8]) -> String {
