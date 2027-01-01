@@ -7,7 +7,9 @@ contain breaking changes.
 
 ## [Unreleased]
 
-Will be released as 0.2.0, the first version on crates.io.
+## [0.2.0] - 2027-01-01
+
+The first version on crates.io.
 
 ### Added
 
@@ -22,6 +24,7 @@ Will be released as 0.2.0, the first version on crates.io.
   does not lose them.
 - Per-app settings for maintenance mode and for blocking internet access.
 - A guided form for new apps that checks the input before anything is created.
+- Edges follow stopped apps, maintenance mode and extra domains.
 - Optional TLS for the channel between control plane and agents.
 - `turaes doctor` also checks disk space, certificates and timers.
 
@@ -37,6 +40,8 @@ Will be released as 0.2.0, the first version on crates.io.
 ### Security
 
 - Changes are rate limited per user, and sign-in per address.
+- Apps on one server are kept further apart: they cannot read each other's
+  builds or process arguments, and a deploy stops if another app holds its port.
 - Files that hold secrets are readable by their owner only.
 
 ### Upgrading
@@ -51,5 +56,6 @@ Will be released as 0.2.0, the first version on crates.io.
 First release: deploys through systemd, the Pingora proxy with certbot
 certificates, monitoring, GitHub sign-in and the dashboard.
 
-[Unreleased]: https://github.com/maulanasly/turaes/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/maulanasly/turaes/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/maulanasly/turaes/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/maulanasly/turaes/releases/tag/v0.1.0

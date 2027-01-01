@@ -22,8 +22,11 @@ can be yanked but never replaced or deleted.
    puts them in the right order:
 
    ```bash
-   cargo publish --workspace --locked
+   CARGO_TARGET_DIR="$(mktemp -d)" cargo publish --workspace --locked
    ```
+
+   The fresh target directory matters: cargo would otherwise check against the
+   crates it packaged last time under the same version.
 
    crates.io limits how many new crates one account can publish at once. If the
    first release stops halfway, wait and publish the rest with
