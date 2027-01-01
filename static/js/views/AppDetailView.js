@@ -6,6 +6,7 @@ import { confirmAction } from "../lib/confirm.js";
 import { buildsSummary, deployConsequences, restartConsequences, stopConsequences, startConsequences, rollbackConsequences, lifecycleSummary, resourceLimitErrors, validateCommandLines, parseCommandArgv, textPatch, argvPatch, hasPendingDeployment, placementChanged } from "../lib/appForm.js";
 import { fmtBytes, parseTs, fmtTime, fmtRangeLabel, timeAgo, shortHash, serverName, serverOptions, runtimeLabel } from "../lib/format.js";
 import { BuildsSettings } from "../components/Builds.js";
+import { WebBanner, WebSettings } from "../components/WebAddress.js";
 import { APP_TABS, navigate, replaceRoute } from "../lib/router.js";
 import { canSeeTab, roleAtLeast } from "../lib/access.js";
 import { activityTone, hostOffline, lifecycleActions } from "../lib/status.js";
@@ -548,12 +549,14 @@ function EditForm({ app, builds, servers, onSaved, isOperator, live, onDeploy, d
     </form>`;
 }
 
-function Settings({ app, builds, servers, role, onSaved, isOperator, live, onDeploy, deploying }) {
+function Settings({ app, builds, web, servers, role, onSaved, isOperator, live, onDeploy, deploying }) {
   const canEdit = roleAtLeast(role, "admin");
   const del = async () => {
     if (!(await confirmAction({
       title: `Delete ${app.name}?`,
-      body: "This removes the app and stops it. This cannot be undone.",
+      body: web
+        ? `This stops and removes the app, and the nginx file and certificate for ${app.domain}. This cannot be undone.`
+        : "This removes the app and stops it. This cannot be undone.",
       danger: true,
       confirmLabel: "Delete",
     }))) return;
@@ -570,6 +573,8 @@ function Settings({ app, builds, servers, role, onSaved, isOperator, live, onDep
       live=${live} onDeploy=${onDeploy} deploying=${deploying} />` : html`<p class="muted">Changing these settings needs the admin role.</p>`}
     ${canEdit && isOperator && app.kind === "service" && !app.command
       ? html`<${BuildsSettings} app=${app} builds=${builds} onSaved=${onSaved} />` : null}
+    ${canEdit && isOperator && app.kind === "service" && app.server_id !== "local"
+      ? html`<${WebSettings} app=${app} web=${web} onSaved=${onSaved} />` : null}
     <div class="table-wrap"><table>
       <tbody>
         <tr><th>Name</th><td class="mono">${app.name}</td></tr>
@@ -619,12 +624,14 @@ export function AppDetailView({ id, tab, range: routeRange, role, servers, isOpe
   }, []);
 
   const [builds, setBuilds] = useState(null);
+  const [web, setWeb] = useState(null);
   const loadApp = useCallback(async () => {
     try {
       const r = await oapi(`/apps/${encodeURIComponent(id)}`);
       if (id !== routeIdRef.current) return;
       setApp(r.application);
       setBuilds(r.builds || null);
+      setWeb(r.web || null);
       setError(null);
     } catch (e) {
       if (id !== routeIdRef.current) return;
@@ -866,7 +873,8 @@ export function AppDetailView({ id, tab, range: routeRange, role, servers, isOpe
             <div class="stat"><span>Server</span><span class="mono">${serverName(servers, app.server_id)}</span></div>
             ${app.kind === "worker"
               ? html`<div class="stat"><span>Workload</span><span>Background worker</span></div>`
-              : html`<div class="stat"><span>Route</span><span class="mono">${app.domain || "n/a"}</span></div>
+              : html`<div class="stat"><span>Route</span><span class="mono">${web && web.state === "live"
+                ? html`<a href=${`https://${app.domain}`} target="_blank" rel="noopener">${app.domain}</a>` : app.domain || "n/a"}</span></div>
                 <div class="stat"><span>Port</span><span class="mono">:${app.port}</span></div>`}
             <div class="stat"><span>Managed by</span><span>${runtimeLabel(app.runtime)}</span></div>
             <div class="stat"><span>Last deploy</span><span>${latest
@@ -896,6 +904,7 @@ export function AppDetailView({ id, tab, range: routeRange, role, servers, isOpe
               href=${t === "overview" ? overviewPath(range) : `#/apps/${id}/${t}`}>${TAB_LABEL[t]}</a>`)
         }</span>`)}
       </nav>
+      <${WebBanner} app=${app} web=${web} canRetry=${isOperator && roleAtLeast(role, "admin")} onSaved=${loadApp} />
       <div class="tab-body">
         ${!canSeeTab(role, tab) && html`<p class="muted">${TAB_LABEL[tab]} needs the developer role in this organization.</p>`}
         ${tab === "overview" && neverDeployed && html`<div class="next-step">
@@ -923,7 +932,7 @@ export function AppDetailView({ id, tab, range: routeRange, role, servers, isOpe
           onDeploy=${deploy} deploying=${busy === "deploy"} />`}
         ${tab === "logs" && canSeeTab(role, tab) && html`<${LogViewer} appId=${id}
           remoteServer=${app.server_id === "local" ? null : serverName(servers, app.server_id)} />`}
-        ${tab === "settings" && canSeeTab(role, tab) && html`<${Settings} app=${app} builds=${builds} servers=${servers} role=${role} onSaved=${loadApp} isOperator=${isOperator}
+        ${tab === "settings" && canSeeTab(role, tab) && html`<${Settings} app=${app} builds=${builds} web=${web} servers=${servers} role=${role} onSaved=${loadApp} isOperator=${isOperator}
           live=${!neverDeployed && app.status !== "stopped"} onDeploy=${deploy} deploying=${busy === "deploy"} />`}
       </div>
     </section>`;

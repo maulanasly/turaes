@@ -8085,6 +8085,7 @@ async fn agent_exits_when_its_binding_is_reset() {
         interval: 5,
         token_file: dir.path().join("agent.token").to_string_lossy().into(),
         control_ca: None,
+        public_address: String::new(),
     };
     let agent = tokio::spawn(crate::agent::run(state.cfg.clone(), args()));
     let bound = || async {
@@ -8202,6 +8203,7 @@ async fn agent_follows_the_whole_life_of_an_app() {
             interval: 5,
             token_file: node.join("agent.token").to_string_lossy().into(),
             control_ca: None,
+            public_address: String::new(),
         },
     ));
     let wait = |path: std::path::PathBuf, present: bool| async move {
@@ -8993,6 +8995,7 @@ async fn followed_app_deploys_new_builds_and_rolls_back() {
             interval: 5,
             token_file: node.join("agent.token").to_string_lossy().into(),
             control_ca: None,
+            public_address: String::new(),
         },
     ));
 
@@ -9299,6 +9302,197 @@ async fn following_builds_is_operator_only() {
             "/apps",
             Some(json!({"name": "blog", "port": 9651, "runtime": "systemd", "builds": source})),
         ),
+    ] {
+        let path = format!("/api/v1/orgs/acme{path}");
+        let resp = send_as(&state, Some(&tenant), method, &path, body).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {path}");
+    }
+}
+
+/// The whole conversation about a web address: asked for in the dashboard,
+/// handed to the right agent, reported back, and protected from edits that
+/// would pull the domain away underneath it.
+#[tokio::test]
+async fn web_address_is_managed_through_the_agent() {
+    use crate::grpc::pb;
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let token = crate::grpc::register(&state, reg_req("w1", ""))
+        .await
+        .unwrap();
+    let (server, agent_token) = (token.server_id, token.agent_token);
+    let router = app::build_router(state.clone());
+    let send = |method: &'static str, path: String, body: serde_json::Value| {
+        let router = router.clone();
+        async move {
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("/api/v1/orgs/default{path}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let resp = router.oneshot(request).await.unwrap();
+            let status = resp.status().as_u16();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            (
+                status,
+                serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+            )
+        }
+    };
+    let draft = |changes: serde_json::Value| {
+        let mut draft = json!({
+            "name": "shop", "port": 9660, "server_id": server, "binary_path": "/bin/true",
+            "domain": "shop.example.com", "web": {},
+        });
+        for (k, v) in changes.as_object().unwrap() {
+            draft[k] = v.clone();
+        }
+        draft
+    };
+    for (changes, field) in [
+        (json!({"domain": ""}), "domain"),
+        (json!({"domain": "my_shop.example.com"}), "domain"),
+        (json!({"server_id": "local"}), "web"),
+        (json!({"web": {"max_body_mb": 0}}), "max_body_mb"),
+    ] {
+        let (_, report) = send("POST", "/apps/preflight".into(), draft(changes.clone())).await;
+        assert!(
+            report["errors"]
+                .to_string()
+                .contains(&format!("\"{field}\"")),
+            "{report}"
+        );
+        let (status, error) = send("POST", "/apps".into(), draft(changes)).await;
+        assert_eq!((status, &error["field"]), (422, &json!(field)), "{error}");
+    }
+    let (_, report) = send("POST", "/apps/preflight".into(), draft(json!({}))).await;
+    assert!(
+        !report["warnings"].to_string().contains("only recorded"),
+        "{report}"
+    );
+    let (status, created) = send("POST", "/apps".into(), draft(json!({}))).await;
+    assert_eq!(status, 201, "{created}");
+    let id = created["application"]["id"].as_str().unwrap().to_string();
+    let path = format!("/apps/{id}");
+
+    // A plain domain stays a note: only managed apps reach the agent.
+    let plain = json!({"name": "note", "port": 9661, "web": null, "domain": "note.example.com"});
+    assert_eq!(send("POST", "/apps".into(), draft(plain)).await.0, 201);
+    let (status, _) = send(
+        "POST",
+        format!("{path}/domains"),
+        json!({"domain": "www.example.com"}),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let poll = || async {
+        let req = pb::PollRequest {
+            agent_token: agent_token.clone(),
+        };
+        let apps = crate::grpc::poll(&state, req).await.unwrap().apps;
+        let web = |name: &str| apps.iter().find(|a| a.name == name).unwrap().web.clone();
+        (web("shop"), web("note"))
+    };
+    let (shop, note) = poll().await;
+    assert_eq!(note, None);
+    let shop = shop.unwrap();
+    assert_eq!(shop.domains, ["shop.example.com", "www.example.com"]);
+    assert_eq!((shop.max_body_mb, shop.attempt), (10, 0));
+
+    let report = |server: &str, state_name: &str| {
+        let pool = state.pool.clone();
+        let (server, state_name) = (server.to_string(), state_name.to_string());
+        async move {
+            let report = pb::WebReport {
+                app_name: "shop".into(),
+                state: state_name,
+                cert_expires_at: "2027-04-01 00:00:00".into(),
+                config: "server {}".into(),
+                ..Default::default()
+            };
+            crate::routes::web::record(&pool, &server, report).await
+        }
+    };
+    assert!(
+        !report("other", "live").await.unwrap(),
+        "another server's app"
+    );
+    assert!(report(&server, "great").await.is_err());
+    assert!(report(&server, "live").await.unwrap());
+    let (_, shown) = send("GET", path.clone(), json!(null)).await;
+    assert_eq!(shown["web"]["state"], "live");
+    assert_eq!(shown["web"]["config"], "server {}");
+
+    // Unrelated edits keep the state; the domain cannot vanish or move away.
+    assert_eq!(
+        send("PATCH", path.clone(), json!({"description": "x"}))
+            .await
+            .0,
+        200
+    );
+    for (edit, field) in [
+        (json!({"domain": ""}), "domain"),
+        (json!({"server_id": "local"}), "server_id"),
+    ] {
+        let (status, error) = send("PATCH", path.clone(), edit).await;
+        assert_eq!((status, &error["field"]), (422, &json!(field)), "{error}");
+    }
+    let (_, shown) = send("GET", path.clone(), json!(null)).await;
+    assert_eq!(shown["web"]["state"], "live");
+    assert_eq!(
+        send("PATCH", path.clone(), json!({"domain": "new.example.com"}))
+            .await
+            .0,
+        200
+    );
+    let (_, retried) = send("POST", format!("{path}/web/retry"), json!(null)).await;
+    assert_eq!(retried["web"]["state"], "working");
+    let (_, changed) = send("PUT", format!("{path}/web"), json!({"max_body_mb": 50})).await;
+    assert_eq!(changed["web"]["max_body_mb"], 50);
+    let shop = poll().await.0.unwrap();
+    assert_eq!(shop.domains[0], "new.example.com");
+    assert_eq!((shop.max_body_mb, shop.attempt), (50, 1));
+
+    assert_eq!(
+        send("DELETE", format!("{path}/web"), json!(null)).await.0,
+        204
+    );
+    assert_eq!(poll().await.0, None);
+    assert!(!report(&server, "live").await.unwrap());
+    assert_eq!(send("PATCH", path, json!({"domain": ""})).await.0, 200);
+}
+
+/// A tenant admin may neither publish a site nor change the names of one.
+#[tokio::test]
+async fn web_addresses_are_operator_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let tenant = seeded_token(&state, 880050, "tenant", "acme", "admin", "admin").await;
+    for sql in [
+        "INSERT INTO servers (id, name, address) VALUES ('w1', 'w1', '10.0.0.9')",
+        "INSERT INTO applications (id, org_id, name, binary_path, port, server_id, domain) \
+         SELECT 'sh', id, 'shop', '/srv/shop', 9670, 'w1', 'a.example.com' \
+         FROM organizations WHERE slug = 'acme'",
+        "INSERT INTO web_addresses (application_id) VALUES ('sh')",
+    ] {
+        sqlx::query(sql).execute(&state.pool).await.unwrap();
+    }
+    for (method, path, body) in [
+        ("PUT", "/apps/sh/web", Some(json!({}))),
+        ("DELETE", "/apps/sh/web", None),
+        ("POST", "/apps/sh/web/retry", None),
+        (
+            "PATCH",
+            "/apps/sh",
+            Some(json!({"domain": "b.example.com", "runtime": "systemd"})),
+        ),
+        (
+            "POST",
+            "/apps/sh/domains",
+            Some(json!({"domain": "b.example.com"})),
+        ),
+        ("DELETE", "/apps/sh/domains/b.example.com", None),
     ] {
         let path = format!("/api/v1/orgs/acme{path}");
         let resp = send_as(&state, Some(&tenant), method, &path, body).await;

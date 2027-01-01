@@ -507,6 +507,7 @@ async fn add(
         cpu_quota_pct: None,
         env: None,
         builds: None,
+        web: None,
     };
     let (kind, port, binary_path) = apps::resolve_kind_shape(&shape).await?;
     if port != 0 {

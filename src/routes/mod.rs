@@ -38,3 +38,4 @@ pub mod registry;
 pub mod servers;
 pub mod static_assets;
 pub mod tokens;
+pub mod web;

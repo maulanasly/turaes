@@ -163,6 +163,10 @@ pub enum Command {
         /// private or self-signed certificate.
         #[arg(long, env = "TURAES_CONTROL_CA")]
         control_ca: Option<String>,
+        /// Address visitors reach this node at. Only used to say which DNS
+        /// record a new domain needs.
+        #[arg(long, env = "TURAES_AGENT_PUBLIC_ADDRESS", default_value = "")]
+        public_address: String,
     },
     /// Run as a standalone Pingora edge that pulls routes from the control plane.
     /// Requires a build with `--features proxy`.

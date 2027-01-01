@@ -114,6 +114,8 @@ pub struct AgentArgs {
     pub token_file: String,
     /// Extra CA (PEM path) trusted for https:// control-plane endpoints.
     pub control_ca: Option<String>,
+    /// Address visitors reach this node at, for DNS hints. May be empty.
+    pub public_address: String,
 }
 
 /// Register, then reconcile desired state forever.
@@ -160,6 +162,42 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
     let installed_path = token_path.with_extension("apps.json");
     let mut installed = Installed::load(&installed_path, &registered.server_id).await;
 
+    // Web addresses are set up on the side; dropping the set stops them.
+    let (wants, wanted) = tokio::sync::watch::channel(None);
+    let (reports, mut web_reports) = tokio::sync::mpsc::unbounded_channel();
+    let sites = crate::web::Manager::load(
+        crate::web::Host::new(&args.public_address),
+        client_builder(args.control_ca.as_deref())
+            .await?
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| turaes_core::Error::Internal(format!("http client: {e}")))?,
+        token_path.with_extension("web.json"),
+        &registered.server_id,
+        reports,
+    )
+    .await;
+    let mut side = tokio::task::JoinSet::new();
+    side.spawn(sites.run(wanted));
+    let (mut web_client, web_token) = (client.clone(), agent_token.clone());
+    side.spawn(async move {
+        while let Some((app_name, status)) = web_reports.recv().await {
+            let sent = web_client
+                .report_web(pb::WebReport {
+                    agent_token: web_token.clone(),
+                    app_name,
+                    state: status.state.into(),
+                    message: status.message,
+                    cert_expires_at: status.cert_expires_at,
+                    config: status.config,
+                })
+                .await;
+            if let Err(e) = sent {
+                tracing::warn!(error = %e.message(), "web address report failed");
+            }
+        }
+    });
+
     loop {
         let _ = client
             .heartbeat(pb::HeartbeatRequest {
@@ -175,6 +213,12 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
         {
             Ok(resp) => {
                 let apps = resp.into_inner().apps;
+                wants.send_if_modified(|current| {
+                    let next = Some(apps.iter().filter_map(crate::web::Want::of).collect());
+                    let changed = *current != next;
+                    *current = next;
+                    changed
+                });
 
                 let gone: Vec<(String, String)> = installed
                     .apps
@@ -323,6 +367,13 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
 /// HTTP client for artifact downloads, trusting the same extra CA as gRPC so
 /// an https:// control plane with a private CA works for both channels.
 async fn http_client(ca_path: Option<&str>) -> Result<reqwest::Client> {
+    client_builder(ca_path)
+        .await?
+        .build()
+        .map_err(|e| turaes_core::Error::Internal(format!("http client: {e}")))
+}
+
+async fn client_builder(ca_path: Option<&str>) -> Result<reqwest::ClientBuilder> {
     let mut builder = reqwest::Client::builder();
     if let Some(path) = ca_path.filter(|p| !p.is_empty()) {
         let pem = tokio::fs::read(path)
@@ -334,9 +385,7 @@ async fn http_client(ca_path: Option<&str>) -> Result<reqwest::Client> {
             builder = builder.add_root_certificate(cert);
         }
     }
-    builder
-        .build()
-        .map_err(|e| turaes_core::Error::Internal(format!("http client: {e}")))
+    Ok(builder)
 }
 
 /// Atomically replace the stored agent token, owner-only from creation.
@@ -344,7 +393,7 @@ pub async fn save_agent_token(path: &Path, token: &str) -> std::io::Result<()> {
     write_private(path, token).await
 }
 
-async fn write_private(path: &Path, body: &str) -> std::io::Result<()> {
+pub(crate) async fn write_private(path: &Path, body: &str) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
     if let Some(dir) = path.parent() {
         tokio::fs::create_dir_all(dir).await?;

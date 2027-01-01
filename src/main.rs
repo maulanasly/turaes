@@ -27,6 +27,7 @@ mod secrets;
 mod security;
 mod serve_static;
 mod state;
+mod web;
 
 #[cfg(test)]
 mod tests;
@@ -132,6 +133,7 @@ async fn main() {
             interval,
             token_file,
             control_ca,
+            public_address,
         } => {
             agent::run(
                 cfg,
@@ -144,6 +146,7 @@ async fn main() {
                     interval,
                     token_file,
                     control_ca,
+                    public_address,
                 },
             )
             .await

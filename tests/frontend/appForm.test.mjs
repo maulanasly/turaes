@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   KINDS, STEPS, FIELD_STEPS, emptyDraft, applyTemplate, kindInfo, stepError, stepErrors, buildPayload, reviewGroups,
-  buildsSummary, parseEnvLines, usesBuilds, unfollowConsequences, workflowExample, createConsequences, deployConsequences, restartConsequences, stopConsequences,
+  buildsSummary, managesWeb, webSummary, parseEnvLines, usesBuilds, unfollowConsequences, workflowExample, createConsequences, deployConsequences, restartConsequences, stopConsequences,
   startConsequences, rollbackConsequences, lifecycleSummary, mapIssuesToFields,
   validateCommandLines, parseCommandArgv, textPatch, argvPatch,
 } from "../../static/js/lib/appForm.js";
@@ -277,4 +277,18 @@ test("static sites and commands are refused on other servers before submitting",
 test("without the web proxy no route is promised", () => {
   assert.doesNotMatch(createConsequences("service", "a.example", { proxy: false }).join(" "), /routes this domain/);
   assert.match(createConsequences("service", "a.example").join(" "), /routes this domain/);
+});
+
+test("a domain on a server with an agent gets nginx and HTTPS", () => {
+  const d = { ...emptyDraft("w1"), name: "shop", binary_path: "/b", port: "8000", domain: "shop.example.com" };
+  assert.deepEqual(buildPayload(d).web, {});
+  assert.match(JSON.stringify(reviewGroups(d, "w1")), /set up by turaes/);
+  for (const off of [{ web: false }, { domain: " " }, { server_id: "local" }, { kind: "worker" }]) {
+    assert.equal(managesWeb({ ...d, ...off }), false);
+    assert.equal("web" in buildPayload({ ...d, ...off }), false);
+  }
+  assert.match(createConsequences("service", d.domain, { proxy: false, web: true }).join(" "), /certificate for shop\.example\.com/);
+  assert.match(webSummary({ state: "waiting", checked_at: null }).text, /update/);
+  assert.equal(webSummary({ state: "live", checked_at: "x", message: "" }).problem, false);
+  assert.equal(webSummary({ state: "dns", checked_at: "x", message: "Add" }).text, "Add");
 });

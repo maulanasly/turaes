@@ -54,6 +54,8 @@ pub struct CheckedDraft {
     pub metrics_path: Option<String>,
     /// Builds come from a build store, so the binary path is never read.
     pub follows_builds: bool,
+    /// The server's agent routes the domain.
+    pub web_managed: bool,
     /// App id to exclude from clash checks (`""` on create).
     pub except_app_id: String,
     /// True on create. Gates rules the update flow never enforces: name
@@ -785,6 +787,7 @@ pub async fn validate_draft(
         .domain
         .as_deref()
         .is_some_and(|d| !d.trim().is_empty())
+        && !draft.web_managed
         && !turaes_proxy::pingora_enabled()
     {
         warnings.push(warn(
