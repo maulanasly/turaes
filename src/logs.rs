@@ -42,23 +42,26 @@ pub mod why {
     pub const ENDED: &str = "ended";
 }
 
-/// Program and arguments that follow the log of an app.
+/// Program and arguments that follow the log of an app. `instances` are the
+/// names it may run under: the app's own, or that of a deploy slot.
 pub fn follow_argv(
     cfg: &Config,
     runtime: &str,
     name: &str,
-    units: &[String],
+    instances: &[String],
 ) -> (String, Vec<String>) {
     if runtime == "proc" {
-        let log = format!("{}/{name}/{name}.log", cfg.runtime.state_dir);
-        return (
-            turaes_runtime::tools::TAIL.into(),
-            vec!["-n".into(), "50".into(), "-f".into(), log],
+        let mut args = ["-q", "-n", "50", "-f"].map(String::from).to_vec();
+        args.extend(
+            instances
+                .iter()
+                .map(|i| format!("{}/{name}/{i}.log", cfg.runtime.state_dir)),
         );
+        return (turaes_runtime::tools::TAIL.into(), args);
     }
-    let mut args: Vec<String> = units
+    let mut args: Vec<String> = instances
         .iter()
-        .flat_map(|unit| ["-u".to_string(), unit.clone()])
+        .flat_map(|i| ["-u".to_string(), format!("{i}.service")])
         .collect();
     args.extend(["-f", "-n", "50", "--no-pager", "-o", "short-iso"].map(String::from));
     (turaes_runtime::tools::JOURNALCTL.into(), args)
@@ -338,8 +341,8 @@ impl Source {
         let Some(runtime) = installed.runtime_of(app) else {
             return why::NOT_INSTALLED;
         };
-        let units = [format!("{app}.service")];
-        let (program, args) = follow_argv(&self.cfg, runtime, app, &units);
+        let instances = [app.to_string()];
+        let (program, args) = follow_argv(&self.cfg, runtime, app, &instances);
         let mut tail = match Tail::start(&program, &args) {
             Ok(tail) => tail,
             Err(e) => {

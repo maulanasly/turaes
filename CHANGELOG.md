@@ -7,6 +7,15 @@ contain breaking changes.
 
 ## [Unreleased]
 
+### Changed
+
+- The Logs tab says what to check when a proxy in front of turaes blocks live
+  logs, and the deployment guide has the nginx settings for it.
+
+### Fixed
+
+- Logs of deployed apps that use the `proc` runtime.
+
 ## [0.2.0] - 2027-01-01
 
 The first version on crates.io.
