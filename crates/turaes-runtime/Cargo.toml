@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["deployment", "self-hosted", "systemd", "supervisor"]
 
 [dependencies]
 turaes-core.workspace = true

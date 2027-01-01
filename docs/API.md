@@ -49,7 +49,7 @@ The session is an HttpOnly, SameSite=Lax JWT cookie.
 | `GET` | `/health` | no | Liveness + capabilities |
 
 ```json
-{ "status": "ok", "version": "0.1.0", "runtime": "systemd", "proxy": false }
+{ "status": "ok", "version": "0.2.0", "runtime": "systemd", "proxy": false }
 ```
 
 ## Identity

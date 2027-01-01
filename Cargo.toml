@@ -6,7 +6,24 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["deployment", "paas", "self-hosted", "systemd", "proxy"]
+categories = ["command-line-utilities", "web-programming::http-server"]
 default-run = "turaes"
+# What the binary is built from. Docs, deploy files and frontend tests stay in
+# the repository.
+include = [
+    "/src",
+    "/build.rs",
+    "/proto",
+    "/config/default.toml",
+    "/static",
+    "!/static/preview",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE",
+]
 
 [[bin]]
 name = "turaes"
@@ -26,7 +43,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.94"
 license = "MIT"
@@ -34,10 +51,10 @@ repository = "https://github.com/maulanasly/turaes"
 authors = ["maulanasly"]
 
 [workspace.dependencies]
-turaes-core = { path = "crates/turaes-core" }
-turaes-runtime = { path = "crates/turaes-runtime" }
-turaes-proxy = { path = "crates/turaes-proxy" }
-turaes-monitor = { path = "crates/turaes-monitor" }
+turaes-core = { path = "crates/turaes-core", version = "0.2.0" }
+turaes-runtime = { path = "crates/turaes-runtime", version = "0.2.0" }
+turaes-proxy = { path = "crates/turaes-proxy", version = "0.2.0" }
+turaes-monitor = { path = "crates/turaes-monitor", version = "0.2.0" }
 
 # web
 axum = { version = "0.8", features = ["macros", "ws"] }
