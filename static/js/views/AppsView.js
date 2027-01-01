@@ -10,7 +10,7 @@ import { Skeleton } from "../components/Skeleton.js";
 
 function AppList({ apps, servers }) {
   return html`
-    <div class="table-wrap"><table class="stacked">
+    <div class="table-wrap"><table class="stacked app-list">
       <thead><tr><th>Status</th><th>Name</th><th>Server</th><th>Route</th><th>Updated</th></tr></thead>
       <tbody>
         ${apps.map((a) => html`

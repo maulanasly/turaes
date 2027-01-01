@@ -413,6 +413,19 @@ summary { cursor: pointer; color: var(--muted); }
     font-size: 12px; flex-shrink: 0; }
   table.stacked td.no-label::before { content: none; }
   table.stacked td.no-label { justify-content: flex-start; }
+
+  /* The app list is scanned, not read: two lines per app, and the whole row
+     opens it. The last update is left to wider screens. */
+  table.app-list tr { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto;
+    gap: 2px 12px; align-items: center; padding: 10px 0; border-bottom-width: 1px; }
+  table.app-list td { width: auto; min-width: 0; padding: 0; }
+  table.app-list td::before { content: none; }
+  table.app-list td[data-label="Name"] { order: 1; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+  table.app-list td[data-label="Status"] { order: 2; justify-content: flex-end; }
+  table.app-list td[data-label="Route"] { order: 3; color: var(--muted); }
+  table.app-list td[data-label="Server"] { order: 4; justify-content: flex-end; color: var(--muted); font-size: 12px; }
+  table.app-list td[data-label="Updated"] { display: none; }
+  table.app-list td[data-label="Name"] a::after { content: ""; position: absolute; inset: 0; }
 }
 @media (max-width: 720px) {
   .tabs { flex-wrap: nowrap; overflow-x: auto; }
