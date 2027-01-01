@@ -101,6 +101,15 @@ async fn note(state: &AppState, app_id: &str, result: &str) {
     }
 }
 
+fn client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        // The token is for this host only.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(failed)
+}
+
 /// Deploy the newest build of one app unless it was handled before.
 pub async fn check(state: &AppState, app_id: &str) -> Result<()> {
     let (url, token, last): (String, String, i64) = sqlx::query_as(
@@ -120,13 +129,7 @@ pub async fn check(state: &AppState, app_id: &str) -> Result<()> {
         return Ok(());
     }
 
-    let http = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        // The token is for this host only.
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(failed)?;
-    let resp = http
+    let resp = client()?
         .get(format!("{url}/v1/{}/latest", app.name))
         .bearer_auth(&token)
         .timeout(CALL_TIMEOUT)
@@ -154,21 +157,26 @@ pub async fn check(state: &AppState, app_id: &str) -> Result<()> {
     }
 
     if !state.artifacts.has(&build.sha256) {
-        let mut resp = http
-            .get(format!("{url}/v1/{}/files/{}", app.name, build.sha256))
-            .bearer_auth(&token)
-            .timeout(DOWNLOAD_TIMEOUT)
-            .send()
-            .await
-            .map_err(failed)?
-            .error_for_status()
-            .map_err(failed)?;
-        // Kept only if it hashes to the announced value.
-        let mut pending = state.artifacts.begin_verified(&build.sha256).await?;
-        while let Some(chunk) = resp.chunk().await.map_err(failed)? {
-            pending.write(&chunk).await?;
-        }
-        pending.commit().await?;
+        let file = format!("{url}/v1/{}/files/{}", app.name, build.sha256);
+        let (artifacts, sha256) = (state.artifacts.clone(), build.sha256.clone());
+        crate::quiet::run(move || async move {
+            let mut resp = client()?
+                .get(file)
+                .bearer_auth(&token)
+                .timeout(DOWNLOAD_TIMEOUT)
+                .send()
+                .await
+                .map_err(failed)?
+                .error_for_status()
+                .map_err(failed)?;
+            // Kept only if it hashes to the announced value.
+            let mut pending = artifacts.begin_verified(&sha256).await?;
+            while let Some(chunk) = resp.chunk().await.map_err(failed)? {
+                pending.write(&chunk).await?;
+            }
+            pending.commit().await
+        })
+        .await?;
     }
 
     // Before deploying, so a build that breaks is not tried every minute.

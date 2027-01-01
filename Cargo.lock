@@ -4788,6 +4788,7 @@ dependencies = [
  "protoc-bin-vendored",
  "reqwest",
  "rust-embed",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
