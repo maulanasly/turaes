@@ -102,6 +102,27 @@ async fn remove_installed_binary(cfg: &Config, app: &Application) {
     }
 }
 
+/// Close builds installed by older releases, which every user could read.
+pub(crate) async fn restrict_installed(state: &AppState) -> Result<()> {
+    let apps: Vec<Application> = sqlx::query_as(
+        "SELECT * FROM applications WHERE server_id = 'local' AND runtime = 'systemd'",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    for app in apps {
+        let user = spec_for(&state.cfg, &app).user();
+        for path in installed_paths(&state.cfg, &app.name) {
+            if path == app.binary_path || !std::path::Path::new(&path).exists() {
+                continue;
+            }
+            if let Err(e) = turaes_runtime::runtime::restrict_binary(&path, Some(&user)).await {
+                tracing::warn!(app = %app.name, error = %e, "cannot close an installed build to other users");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Stop an app on this host and drop its units and binaries. Does nothing for
 /// an app placed on a worker: its agent removes it there, and a unit of the
 /// same name on this host belongs to something else.
@@ -506,11 +527,11 @@ async fn bring_up(state: &AppState, app: &Application, job: &Job) -> Result<Read
 
     // Zero-downtime only if the new slot is up. Workers bind nothing: a clean
     // start is success.
-    if app.kind != "worker" && !health_gate(state, app, port).await {
-        let _ = runtime.stop(&spec).await;
-        return Err(Error::Internal(
-            "deploy failed health check; previous slot kept".into(),
-        ));
+    if app.kind != "worker" {
+        if let Err(why) = health_gate(state, app, &runtime, &spec).await {
+            let _ = runtime.stop(&spec).await;
+            return Err(Error::Internal(format!("{why}; previous slot kept")));
+        }
     }
     Ok(Ready {
         port,
@@ -641,19 +662,33 @@ async fn previous_static_slot(cfg: &Config, app: &Application) -> Result<()> {
     Ok(())
 }
 
-/// Poll the app's health endpoint on `port` until healthy (bounded).
-async fn health_gate(state: &AppState, app: &Application, port: i64) -> bool {
-    let url = format!("http://127.0.0.1:{}{}", port, app.health_path);
+/// Poll the app's health endpoint until healthy (bounded), or say why not.
+async fn health_gate(
+    state: &AppState,
+    app: &Application,
+    runtime: &Arc<dyn Runtime>,
+    spec: &AppSpec,
+) -> std::result::Result<(), String> {
+    let url = format!("http://127.0.0.1:{}{}", spec.port, app.health_path);
     for _ in 0..20 {
         if health::probe(&state.http, &url, std::time::Duration::from_secs(2))
             .await
             .is_healthy()
+            && !runtime.port_taken(spec).await
         {
-            return true;
+            return Ok(());
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
-    false
+    Err(if runtime.port_taken(spec).await {
+        port_taken_message(spec.port)
+    } else {
+        "deploy failed health check".into()
+    })
+}
+
+pub(crate) fn port_taken_message(port: u16) -> String {
+    format!("another program on the server uses port {port}")
 }
 
 async fn fail_deployment(

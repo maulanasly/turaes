@@ -143,33 +143,73 @@ impl RunState {
     }
 }
 
-/// Install a binary to `dest` atomically.
+/// Install a binary to `dest` atomically, for its owner and `group` only.
+/// Builds can contain secrets, and other apps run on the same server.
 ///
 /// Writes `dest.turaes-new-<pid>` then renames it into place. Renaming replaces
 /// the path without touching the running process's inode, avoiding
 /// `ETXTBSY` ("Text file busy") when redeploying an app that is executing.
-pub async fn install_binary(src: &str, dest: &str) -> Result<()> {
+pub async fn install_binary(src: &str, dest: &str, group: Option<&str>) -> Result<()> {
     let dest_path = std::path::Path::new(dest);
     if let Some(parent) = dest_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
     let tmp = format!("{dest}.turaes-new-{}", std::process::id());
-    tokio::fs::copy(src, &tmp).await.map_err(|e| {
-        turaes_core::Error::Internal(format!("failed to stage {src} -> {tmp}: {e}"))
-    })?;
+    let staged = stage(src, &tmp, group).await;
+    let installed = match staged {
+        Ok(()) => tokio::fs::rename(&tmp, dest)
+            .await
+            .map_err(|e| turaes_core::Error::Internal(format!("failed to install {dest}: {e}"))),
+        Err(e) => Err(e),
+    };
+    if installed.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    installed
+}
 
+async fn stage(src: &str, tmp: &str, group: Option<&str>) -> Result<()> {
+    let fail = |e: std::io::Error| {
+        turaes_core::Error::Internal(format!("failed to stage {src} -> {tmp}: {e}"))
+    };
+    // Left by a run that was cut off; the mode below is for new files only.
+    let _ = tokio::fs::remove_file(tmp).await;
+    let mut from = tokio::fs::File::open(src).await.map_err(fail)?;
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o700);
+    let mut to = opts.open(tmp).await.map_err(fail)?;
+    tokio::io::copy(&mut from, &mut to).await.map_err(fail)?;
+    tokio::io::AsyncWriteExt::flush(&mut to)
+        .await
+        .map_err(fail)?;
+    drop(to);
+
+    restrict_binary(tmp, group).await
+}
+
+/// Let only the owner and `group` read and run an installed binary.
+pub async fn restrict_binary(path: &str, group: Option<&str>) -> Result<()> {
+    // The group first: without it, the app could not run its own binary.
+    if let Some(group) = group {
+        let output = tokio::process::Command::new(crate::tools::CHOWN)
+            .arg(format!(":{group}"))
+            .arg(path)
+            .output()
+            .await?;
+        if !output.status.success() {
+            return Err(turaes_core::Error::Internal(format!(
+                "chown :{group} {path} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Ok(mut perms) = tokio::fs::metadata(&tmp).await.map(|m| m.permissions()) {
-            perms.set_mode(0o755);
-            let _ = tokio::fs::set_permissions(&tmp, perms).await;
-        }
+        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o750)).await?;
     }
-
-    tokio::fs::rename(&tmp, dest)
-        .await
-        .map_err(|e| turaes_core::Error::Internal(format!("failed to install {dest}: {e}")))?;
     Ok(())
 }
 
@@ -282,6 +322,12 @@ pub trait Runtime: Send + Sync {
 
     /// Recent log lines.
     async fn logs(&self, spec: &AppSpec, lines: usize) -> Result<String>;
+
+    /// Whether another user's program answers on the app's port. `false` when
+    /// that cannot be told, as with supervisors that run every app as one user.
+    async fn port_taken(&self, _spec: &AppSpec) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -300,7 +346,7 @@ mod tests {
         // Simulate an existing (possibly running) installed binary.
         tokio::fs::write(&dest, b"old").await.unwrap();
 
-        install_binary(src.to_str().unwrap(), dest.to_str().unwrap())
+        install_binary(src.to_str().unwrap(), dest.to_str().unwrap(), None)
             .await
             .unwrap();
 
@@ -316,7 +362,7 @@ mod tests {
                 .unwrap()
                 .permissions()
                 .mode();
-            assert_eq!(mode & 0o777, 0o755);
+            assert_eq!(mode & 0o777, 0o750);
         }
     }
 

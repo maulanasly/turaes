@@ -8167,6 +8167,43 @@ async fn monitor_leaves_a_stopped_app_stopped() {
     assert_eq!(slot_state(&state, &app, Slot::A).await, RunState::Stopped);
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_app_whose_port_was_taken_is_parked_at_once() {
+    use std::os::unix::fs::MetadataExt;
+    if std::fs::metadata("/proc/self").unwrap().uid() == 0 {
+        return; // Root may hold any port.
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    // Answers every check, but runs as the user of this test, not the app's.
+    let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = other.local_addr().unwrap().port();
+    let ok = axum::Router::new().fallback(|| async { "ok" });
+    tokio::spawn(async move { axum::serve(other, ok).await });
+    sqlx::query(
+        "INSERT INTO applications (id, name, binary_path, port, active_port, runtime, status, \
+         desired_state, auto_restart) \
+         VALUES ('t1', 'nobody', '', ?1, ?1, 'systemd', 'running', 'running', 0)",
+    )
+    .bind(port)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    let mut memo = crate::monitor::AppMemo::default();
+    crate::monitor::watch_app(&state, &load_app(&state, "t1").await, &mut memo)
+        .await
+        .unwrap();
+
+    assert_eq!(load_app(&state, "t1").await.status, "unhealthy");
+    let why: String = sqlx::query_scalar("SELECT error_message FROM health_results")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert!(why.contains("another program"), "{why}");
+}
+
 async fn app_action(router: &axum::Router, id: &str, action: &str) {
     let resp = post_json(
         router.clone(),

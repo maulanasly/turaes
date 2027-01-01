@@ -65,7 +65,7 @@ impl Runtime for ProcRuntime {
                 .ok_or_else(|| Error::Internal("static app spec is missing publish_dir".into()))?;
             crate::runtime::sync_dir(src, &spec.public_dir()).await?;
         } else if spec.command.is_none() {
-            crate::runtime::install_binary(&spec.binary_path, &spec.installed_path).await?;
+            crate::runtime::install_binary(&spec.binary_path, &spec.installed_path, None).await?;
         }
         if let Some(env_file) = &spec.env_file {
             if let Some(parent) = Path::new(env_file).parent() {

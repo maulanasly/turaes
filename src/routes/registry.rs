@@ -575,8 +575,7 @@ fn map_unique_violation(e: sqlx::Error, field: &str, detail: String) -> Error {
 /// Stream the request body to a temp file (256 MiB cap), returning its holder
 /// and size. Single pass; hashing happens at store time via `put_file`.
 async fn buffer_upload(state: &AppState, body: Body) -> Result<(StagedTemp, u64)> {
-    let dir = state.artifacts.root().join("sha256");
-    tokio::fs::create_dir_all(&dir).await?;
+    let dir = state.artifacts.private_dir().await?;
     let tmp = StagedTemp::new(dir.join(format!(".tmp-{}", uuid::Uuid::new_v4())));
     let mut out = tokio::fs::File::create(tmp.path()).await?;
     let mut total: u64 = 0;

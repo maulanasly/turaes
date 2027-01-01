@@ -15,7 +15,7 @@ use turaes_core::Result;
 use turaes_monitor::{health, scrape, stats};
 use turaes_runtime::{AppSpec, Deployer, RunState};
 
-use crate::deploy::runtime_for;
+use crate::deploy::{port_taken_message, runtime_for};
 use crate::grpc::pb;
 
 /// How long a deployed app may take to answer its health check. The agent does
@@ -182,6 +182,9 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
     );
 
     let store = ArtifactStore::new(&cfg.runtime.artifact_dir);
+    if let Err(e) = store.private_dir().await {
+        tracing::warn!(error = %e, "cannot close the artifact store to other users");
+    }
     let http = http_client(args.control_ca.as_deref()).await?;
     let http_base = args.http.trim_end_matches('/').to_string();
     let interval = Duration::from_secs(args.interval.max(5));
@@ -371,15 +374,23 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
                     if app.stopped || app.artifact_hash.is_empty() {
                         continue;
                     }
+                    let taken = match app_spec(&cfg, &store, app) {
+                        Ok(spec) => runtime_for(&cfg, &app.runtime).port_taken(&spec).await,
+                        Err(_) => false,
+                    };
                     // Health transition -> report status.
                     {
-                        let hc = health::HealthConfig {
+                        let mut hc = health::HealthConfig {
                             path: app.health_path.clone(),
                             ..Default::default()
                         };
                         let url = format!("http://127.0.0.1:{}{}", app.port, app.health_path);
-                        let outcome =
-                            health::probe(&http, &url, Duration::from_secs(hc.timeout_secs)).await;
+                        let outcome = if taken {
+                            hc.unhealthy_threshold = 1;
+                            health::HealthOutcome::port_taken(port_taken_message(app.port as u16))
+                        } else {
+                            health::probe(&http, &url, Duration::from_secs(hc.timeout_secs)).await
+                        };
                         let entry = memo.entry(app.name.clone()).or_default();
                         if let Some(t) = entry.health.record(&outcome, &hc) {
                             let status = match t {
@@ -396,6 +407,10 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
                                 })
                                 .await;
                         }
+                    }
+                    // Those would be another program's numbers.
+                    if taken {
+                        continue;
                     }
                     if let Some(m) = sample_metrics(&cfg, &http, &mut memo, app).await {
                         metrics.push(m);
@@ -636,7 +651,7 @@ async fn reconcile(
             ))
         }
     };
-    let out = Deployer::new(runtime).deploy(&spec, &env).await?;
+    let out = Deployer::new(runtime.clone()).deploy(&spec, &env).await?;
     drop(installing);
     if out.state != RunState::Running || app.port == 0 || app.health_path.is_empty() {
         return Ok((out.state.as_status().to_string(), String::new()));
@@ -645,7 +660,10 @@ async fn reconcile(
     let url = format!("http://127.0.0.1:{}{}", app.port, app.health_path);
     let started = Instant::now();
     loop {
-        let outcome = health::probe(http, &url, Duration::from_secs(3)).await;
+        let mut outcome = health::probe(http, &url, Duration::from_secs(3)).await;
+        if runtime.port_taken(&spec).await {
+            outcome = health::HealthOutcome::port_taken(port_taken_message(spec.port));
+        }
         if outcome.is_healthy() {
             return Ok(("running".into(), String::new()));
         }
