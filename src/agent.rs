@@ -1,7 +1,8 @@
 //! `turaes agent` — reconcile desired state from the control plane.
 //!
 //! Loop: heartbeat → poll desired apps → fetch missing artifacts over HTTP →
-//! install/restart via the local runtime → report status. Outbound only.
+//! install/restart via the local runtime → report status. Apps it installed that
+//! are no longer desired are removed. Outbound only.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -12,10 +13,14 @@ use turaes_core::artifact::ArtifactStore;
 use turaes_core::config::Config;
 use turaes_core::Result;
 use turaes_monitor::{health, scrape, stats};
-use turaes_runtime::{AppSpec, Deployer};
+use turaes_runtime::{AppSpec, Deployer, RunState};
 
 use crate::grpc::pb;
 use crate::routes::apps::runtime_for;
+
+/// How long a deployed app may take to answer its health check. The agent does
+/// nothing else meanwhile.
+const HEALTHY_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 45 });
 
 /// Per-app sampling state (resource deltas + visitor counters).
 #[derive(Default)]
@@ -24,6 +29,70 @@ struct MetricsMemo {
     last_tick: Option<Instant>,
     visit_counters: HashMap<String, i64>,
     health: health::Threshold,
+}
+
+/// Apps this agent installed, kept on disk so a removal made while the agent
+/// was down is still noticed after a restart.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Installed {
+    server_id: String,
+    /// name -> runtime
+    apps: BTreeMap<String, String>,
+}
+
+impl Installed {
+    /// Load the record for `server_id`. A record from another registration is
+    /// dropped: a rebuilt control plane knows none of the old apps, and its
+    /// empty list must not be read as "remove everything".
+    pub(crate) async fn load(path: &Path, server_id: &str) -> Self {
+        let stored = match tokio::fs::read(path).await {
+            Ok(body) => serde_json::from_slice::<Self>(&body).unwrap_or_else(|e| {
+                tracing::warn!(path = %path.display(), error = %e, "ignoring unreadable app record");
+                Self::default()
+            }),
+            Err(_) => Self::default(),
+        };
+        if stored.server_id == server_id {
+            return stored;
+        }
+        if !stored.apps.is_empty() {
+            tracing::warn!(apps = ?stored.apps.keys(), "registered as a new server; leaving earlier apps in place");
+        }
+        Self {
+            server_id: server_id.to_string(),
+            apps: BTreeMap::new(),
+        }
+    }
+
+    async fn save(&self, path: &Path) {
+        let body = serde_json::to_string(self).unwrap_or_default();
+        if let Err(e) = write_private(path, &body).await {
+            tracing::warn!(path = %path.display(), error = %e, "failed to persist the app record");
+        }
+    }
+}
+
+/// The request last carried out for an app.
+#[derive(Debug, Clone, PartialEq)]
+struct Applied {
+    /// Deployment id, or the build hash from a control plane that sends none.
+    deployment: String,
+    restart_seq: u64,
+    stopped: bool,
+}
+
+impl Applied {
+    fn wanted(app: &pb::DesiredApp) -> Self {
+        Self {
+            deployment: if app.deployment_id.is_empty() {
+                app.artifact_hash.clone()
+            } else {
+                app.deployment_id.clone()
+            },
+            restart_seq: app.restart_seq,
+            stopped: app.stopped,
+        }
+    }
 }
 
 /// Arguments for the agent role.
@@ -83,9 +152,13 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
     let http_base = args.http.trim_end_matches('/').to_string();
     let interval = Duration::from_secs(args.interval.max(5));
 
-    // name -> applied artifact hash
-    let mut applied: HashMap<String, String> = HashMap::new();
+    let mut applied: HashMap<String, Applied> = HashMap::new();
+    // name -> deployment installed since this agent started
+    let mut deployed: HashMap<String, String> = HashMap::new();
     let mut memo: HashMap<String, MetricsMemo> = HashMap::new();
+    let mut host_cpu: Option<(u64, u64)> = None;
+    let installed_path = token_path.with_extension("apps.json");
+    let mut installed = Installed::load(&installed_path, &registered.server_id).await;
 
     loop {
         let _ = client
@@ -103,29 +176,77 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
             Ok(resp) => {
                 let apps = resp.into_inner().apps;
 
+                let gone: Vec<(String, String)> = installed
+                    .apps
+                    .iter()
+                    .filter(|(name, _)| !apps.iter().any(|a| &a.name == *name))
+                    .map(|(name, runtime)| (name.clone(), runtime.clone()))
+                    .collect();
+                for (name, runtime) in gone {
+                    // A failure stays on record and is retried next poll.
+                    if let Err(e) = remove_app(&cfg, &name, &runtime).await {
+                        tracing::warn!(app = %name, error = %e, "app removal failed");
+                        continue;
+                    }
+                    tracing::info!(app = %name, "app removed");
+                    applied.remove(&name);
+                    deployed.remove(&name);
+                    memo.remove(&name);
+                    installed.apps.remove(&name);
+                    installed.save(&installed_path).await;
+                }
+
                 for app in &apps {
                     if app.artifact_hash.is_empty() {
                         continue; // never deployed
                     }
-                    if applied.get(&app.name) == Some(&app.artifact_hash) {
+                    let wanted = Applied::wanted(app);
+                    if applied.get(&app.name) == Some(&wanted) {
                         continue; // unchanged
                     }
-                    let outcome =
-                        reconcile(&cfg, &store, &http, &http_base, &agent_token, app).await;
+                    // Recorded before installing, so a half-finished install is
+                    // cleaned up too.
+                    if installed.apps.get(&app.name) != Some(&app.runtime) {
+                        installed.apps.insert(app.name.clone(), app.runtime.clone());
+                        installed.save(&installed_path).await;
+                    }
+                    let installed_now = deployed.get(&app.name) == Some(&wanted.deployment);
+                    let deploying = !app.stopped && !installed_now;
+                    let outcome = if deploying {
+                        reconcile(&cfg, &store, &http, &http_base, &agent_token, app).await
+                    } else {
+                        lifecycle(&cfg, &store, app)
+                            .await
+                            .map(|state| (state, String::new()))
+                    };
                     let (state, message) = match outcome {
-                        Ok(state) => {
-                            applied.insert(app.name.clone(), app.artifact_hash.clone());
-                            (state, String::new())
+                        Ok(result) => {
+                            if deploying {
+                                deployed.insert(app.name.clone(), wanted.deployment.clone());
+                            }
+                            applied.insert(app.name.clone(), wanted);
+                            // Health is judged afresh after a stop or start.
+                            memo.remove(&app.name);
+                            result
                         }
                         Err(e) => ("failed".to_string(), e.to_string()),
+                    };
+                    if !message.is_empty() {
+                        tracing::warn!(app = %app.name, error = %message, "apply failed");
+                    }
+                    let (deployment_id, artifact_hash) = if deploying {
+                        (app.deployment_id.clone(), app.artifact_hash.clone())
+                    } else {
+                        Default::default()
                     };
                     let _ = client
                         .report(pb::ReportRequest {
                             agent_token: agent_token.clone(),
                             app_name: app.name.clone(),
                             status: state,
-                            artifact_hash: app.artifact_hash.clone(),
+                            artifact_hash,
                             message,
+                            deployment_id,
                         })
                         .await;
                 }
@@ -134,6 +255,11 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
                 // already applied).
                 let mut metrics = Vec::new();
                 for app in &apps {
+                    // Nothing to probe: it would only turn "stopped" into
+                    // "unhealthy".
+                    if app.stopped || app.artifact_hash.is_empty() {
+                        continue;
+                    }
                     // Health transition -> report status.
                     {
                         let hc = health::HealthConfig {
@@ -154,8 +280,8 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
                                     agent_token: agent_token.clone(),
                                     app_name: app.name.clone(),
                                     status: status.into(),
-                                    artifact_hash: app.artifact_hash.clone(),
                                     message: outcome.error_message.clone().unwrap_or_default(),
+                                    ..Default::default()
                                 })
                                 .await;
                         }
@@ -164,13 +290,18 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
                         metrics.push(m);
                     }
                 }
-                if !metrics.is_empty() {
-                    let _ = client
+                let host = sample_host(&mut host_cpu).await;
+                if host.is_some() || !metrics.is_empty() {
+                    let pushed = client
                         .push_metrics(pb::MetricsRequest {
                             agent_token: agent_token.clone(),
                             apps: metrics,
+                            host,
                         })
                         .await;
+                    if let Err(e) = pushed {
+                        tracing::warn!(error = %e.message(), "metrics push failed");
+                    }
                 }
             }
             // The binding was reset or taken by another agent. This token never
@@ -210,6 +341,10 @@ async fn http_client(ca_path: Option<&str>) -> Result<reqwest::Client> {
 
 /// Atomically replace the stored agent token, owner-only from creation.
 pub async fn save_agent_token(path: &Path, token: &str) -> std::io::Result<()> {
+    write_private(path, token).await
+}
+
+async fn write_private(path: &Path, body: &str) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
     if let Some(dir) = path.parent() {
         tokio::fs::create_dir_all(dir).await?;
@@ -220,10 +355,22 @@ pub async fn save_agent_token(path: &Path, token: &str) -> std::io::Result<()> {
     #[cfg(unix)]
     opts.mode(0o600);
     let mut file = opts.open(&tmp).await?;
-    file.write_all(token.as_bytes()).await?;
+    file.write_all(body.as_bytes()).await?;
     file.sync_all().await?;
     drop(file);
     tokio::fs::rename(&tmp, path).await
+}
+
+/// Sample this machine. CPU use needs two readings, so the first one yields
+/// nothing rather than a false 0%.
+async fn sample_host(prev: &mut Option<(u64, u64)>) -> Option<pb::HostMetrics> {
+    let now = stats::read_host().await?;
+    let (idle, total) = prev.replace((now.cpu_idle_ticks, now.cpu_total_ticks))?;
+    Some(pb::HostMetrics {
+        cpu_pct: stats::host_cpu_percent(idle, total, now.cpu_idle_ticks, now.cpu_total_ticks),
+        mem_bytes: now.mem_bytes,
+        mem_total_bytes: now.mem_total_bytes,
+    })
 }
 
 /// Sample cgroup/proc resources and the app's `/metrics` into an AppMetrics.
@@ -346,26 +493,100 @@ async fn reconcile(
     http_base: &str,
     agent_token: &str,
     app: &pb::DesiredApp,
-) -> Result<String> {
+) -> Result<(String, String)> {
     let hash = &app.artifact_hash;
     if !store.has(hash) {
         fetch_artifact(store, http, http_base, agent_token, hash).await?;
         tracing::info!(app = %app.name, hash = %hash, "artifact fetched");
     }
 
-    let spec = AppSpec {
-        name: app.name.clone(),
-        slot: None,
-        binary_path: store.path_for(hash)?.to_string_lossy().to_string(),
-        installed_path: format!("{}/{}", cfg.runtime.bin_dir, app.name),
+    let spec = app_spec(cfg, store, app)?;
+    let env: BTreeMap<String, String> = app.env.clone().into_iter().collect();
+    let runtime = runtime_for(cfg, &app.runtime);
+    let out = Deployer::new(runtime).deploy(&spec, &env).await?;
+    if out.state != RunState::Running || app.port == 0 || app.health_path.is_empty() {
+        return Ok((out.state.as_status().to_string(), String::new()));
+    }
+    // A process that started is not yet an app that works.
+    let url = format!("http://127.0.0.1:{}{}", app.port, app.health_path);
+    let started = Instant::now();
+    loop {
+        let outcome = health::probe(http, &url, Duration::from_secs(3)).await;
+        if outcome.is_healthy() {
+            return Ok(("running".into(), String::new()));
+        }
+        if started.elapsed() > HEALTHY_WITHIN {
+            let why = outcome.error_message.unwrap_or_default();
+            let limit = HEALTHY_WITHIN.as_secs();
+            return Ok((
+                "failed".into(),
+                format!("{} did not answer within {limit}s: {why}", app.health_path),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Stop an installed app, or (re)start it without installing anything.
+async fn lifecycle(cfg: &Config, store: &ArtifactStore, app: &pb::DesiredApp) -> Result<String> {
+    let spec = app_spec(cfg, store, app)?;
+    let runtime = runtime_for(cfg, &app.runtime);
+    // Status first: stopping an app that was never installed here would fail.
+    if !app.stopped {
+        runtime.restart(&spec).await?;
+    } else if runtime.status(&spec).await? != RunState::Stopped {
+        runtime.stop(&spec).await?;
+    }
+    Ok(runtime.status(&spec).await?.as_status().to_string())
+}
+
+fn app_spec(cfg: &Config, store: &ArtifactStore, app: &pb::DesiredApp) -> Result<AppSpec> {
+    Ok(AppSpec {
+        binary_path: store
+            .path_for(&app.artifact_hash)?
+            .to_string_lossy()
+            .to_string(),
         args: if app.args.trim().is_empty() {
             None
         } else {
             Some(app.args.clone())
         },
         port: app.port as u16,
-        state_dir: format!("{}/{}", cfg.runtime.state_dir, app.name),
-        env_file: Some(format!("{}/{}.env", cfg.runtime.env_dir, app.name)),
+        mem_limit_mb: Some(app.mem_limit_mb).filter(|m| *m > 0),
+        cpu_quota_pct: Some(app.cpu_quota_pct).filter(|c| *c > 0),
+        ..base_spec(cfg, &app.name)
+    })
+}
+
+/// Stop an app and drop its unit, binary and env file (which holds secrets).
+/// Its state dir stays, as it does when a local app is deleted.
+async fn remove_app(cfg: &Config, name: &str, runtime: &str) -> Result<()> {
+    let spec = base_spec(cfg, name);
+    let runtime = runtime_for(cfg, runtime);
+    runtime.remove(&spec).await?;
+    if runtime.status(&spec).await? == RunState::Running {
+        return Err(turaes_core::Error::Internal("still running".into()));
+    }
+    for path in std::iter::once(&spec.installed_path).chain(&spec.env_file) {
+        match tokio::fs::remove_file(path).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Where an app lives on this node; the same for installing and removing.
+fn base_spec(cfg: &Config, name: &str) -> AppSpec {
+    AppSpec {
+        name: name.to_string(),
+        slot: None,
+        binary_path: String::new(),
+        installed_path: format!("{}/{}", cfg.runtime.bin_dir, name),
+        args: None,
+        port: 0,
+        state_dir: format!("{}/{}", cfg.runtime.state_dir, name),
+        env_file: Some(format!("{}/{}.env", cfg.runtime.env_dir, name)),
         user: None,
         mem_limit_mb: None,
         cpu_quota_pct: None,
@@ -373,9 +594,5 @@ async fn reconcile(
         command: None,
         workdir: None,
         publish_dir: None,
-    };
-    let env: BTreeMap<String, String> = app.env.clone().into_iter().collect();
-    let runtime = runtime_for(cfg, &app.runtime);
-    let out = Deployer::new(runtime).deploy(&spec, &env).await?;
-    Ok(out.state.as_status().to_string())
+    }
 }

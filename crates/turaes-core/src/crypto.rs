@@ -14,7 +14,7 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use rand::RngCore;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -164,10 +164,10 @@ impl SecretBox {
     /// blob using the primary cipher.
     pub fn seal(&self, plaintext: &str) -> Result<String> {
         let mut nonce_bytes = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        rand::rng().fill_bytes(&mut nonce_bytes);
+        let nonce = Nonce::from(nonce_bytes);
         let ciphertext = self.primary[0]
-            .encrypt(nonce, plaintext.as_bytes())
+            .encrypt(&nonce, plaintext.as_bytes())
             .map_err(|_| Error::Internal("failed to seal secret".into()))?;
         let mut out = Vec::with_capacity(nonce_bytes.len() + ciphertext.len());
         out.extend_from_slice(&nonce_bytes);
@@ -182,10 +182,10 @@ impl SecretBox {
     /// tests only — everything else must use [`SecretBox::seal`].
     pub fn seal_legacy(&self, plaintext: &str) -> Result<String> {
         let mut nonce_bytes = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        rand::rng().fill_bytes(&mut nonce_bytes);
+        let nonce = Nonce::from(nonce_bytes);
         let ciphertext = self.legacy[0]
-            .encrypt(nonce, plaintext.as_bytes())
+            .encrypt(&nonce, plaintext.as_bytes())
             .map_err(|_| Error::Internal("failed to seal secret".into()))?;
         let mut out = Vec::with_capacity(nonce_bytes.len() + ciphertext.len());
         out.extend_from_slice(&nonce_bytes);
@@ -208,12 +208,15 @@ impl SecretBox {
         let raw = URL_SAFE_NO_PAD
             .decode(body)
             .map_err(|_| Error::Internal("invalid sealed secret encoding".into()))?;
-        if raw.len() < 13 {
+        let Some((nonce_bytes, ciphertext)) = raw
+            .split_first_chunk::<12>()
+            .filter(|(_, ciphertext)| !ciphertext.is_empty())
+        else {
             return Err(Error::Internal("sealed secret too short".into()));
-        }
-        let (nonce_bytes, ciphertext) = raw.split_at(12);
+        };
+        let nonce = Nonce::from(*nonce_bytes);
         for cipher in ciphers {
-            if let Ok(plaintext) = cipher.decrypt(Nonce::from_slice(nonce_bytes), ciphertext) {
+            if let Ok(plaintext) = cipher.decrypt(&nonce, ciphertext) {
                 return String::from_utf8(plaintext)
                     .map_err(|_| Error::Internal("sealed secret is not valid UTF-8".into()));
             }
@@ -225,7 +228,7 @@ impl SecretBox {
 /// Generate a URL-safe random token of `bytes` entropy (CSRF/OAuth state).
 pub fn random_token(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
-    rand::thread_rng().fill_bytes(&mut buf);
+    rand::rng().fill_bytes(&mut buf);
     URL_SAFE_NO_PAD.encode(buf)
 }
 
@@ -320,6 +323,25 @@ mod tests {
         assert!(SecretBox::is_legacy_format(&legacy));
         assert!(!SecretBox::is_legacy_format(&sbox.seal("x").unwrap()));
         assert_eq!(sbox.open(&legacy).unwrap(), "postgres://legacy");
+    }
+
+    /// Sealed by a build on aes-gcm 0.10: values already stored in a
+    /// database must keep opening after the crate is upgraded.
+    #[test]
+    fn blobs_sealed_before_the_aes_gcm_upgrade_still_open() {
+        let sbox = SecretBox::new("master-secret");
+        for (blob, want) in [
+            (
+                "v1$z7NLcp_OUYT9qyTuO9xoX4deUSQYNzyX-54EKvlDwTQ9EzqW8Z-799trJ_2f",
+                "postgres://secret",
+            ),
+            (
+                "Q2Iy58wkiOvDFgrBOvH_1ZRzPal6uSiGpCSW6KX_ujK8AyzPq9cYtqHi7h1F",
+                "postgres://legacy",
+            ),
+        ] {
+            assert_eq!(sbox.open(blob).unwrap(), want);
+        }
     }
 
     #[test]

@@ -1,0 +1,13 @@
+---
+turaes_allow_http_https: false
+# Fleet traffic arrives through the tunnel, never from a shared subnet.
+turaes_vpc_subnet: ""
+
+# Updates, firewall and SSH hardening. Turn off for a server that already runs
+# other things: it limits who may log in and which ports are open.
+turaes_vpn_base: true
+
+turaes_vpn_port: 51820
+turaes_vpn_address: 10.77.0.2
+turaes_vpn_control_address: 10.77.0.1
+turaes_vpn_artifact_port: 8788

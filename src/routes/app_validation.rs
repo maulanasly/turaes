@@ -52,6 +52,8 @@ pub struct CheckedDraft {
     pub cpu_quota_pct: Option<i64>,
     /// Effective metrics path.
     pub metrics_path: Option<String>,
+    /// Builds come from a build store, so the binary path is never read.
+    pub follows_builds: bool,
     /// App id to exclude from clash checks (`""` on create).
     pub except_app_id: String,
     /// True on create. Gates rules the update flow never enforces: name
@@ -262,6 +264,22 @@ pub(crate) fn ensure_name_not_reserved(name: &str) -> Result<()> {
         });
     }
     Ok(())
+}
+
+/// Workers receive single files, so they cannot run file trees or commands.
+pub(crate) fn require_server_can_run(kind: &str, command: bool, server_id: &str) -> Result<()> {
+    if server_id == "local" || !(kind == "static" || command) {
+        return Ok(());
+    }
+    let what = if kind == "static" {
+        "static sites"
+    } else {
+        "apps with an explicit command"
+    };
+    Err(Error::FieldValidation {
+        field: "server_id".into(),
+        detail: format!("{what} only run on the control plane's own server for now"),
+    })
 }
 
 /// Refuse a new local app whose install path is already occupied by a file
@@ -661,6 +679,15 @@ pub async fn validate_draft(
         );
     }
 
+    if let Err(e) = require_server_can_run(&draft.kind, draft.command.is_some(), &draft.server_id) {
+        check(
+            &mut failed,
+            &mut errors,
+            "server",
+            error_to_issue(e, "server_id"),
+        );
+    }
+
     // Loopback port (and blue/green pair) availability.
     if draft.port != 0 {
         match apps::ensure_port_free(
@@ -754,6 +781,18 @@ pub async fn validate_draft(
         }
     }
 
+    if draft
+        .domain
+        .as_deref()
+        .is_some_and(|d| !d.trim().is_empty())
+        && !turaes_proxy::pingora_enabled()
+    {
+        warnings.push(warn(
+            Some("domain"),
+            "This turaes runs without its web proxy, so the domain is only recorded. Point a web server at the app's port to make it reachable.",
+        ));
+    }
+
     // Launch source presence. Advisory only: create accepts a missing binary
     // (deploy fails later), so this never blocks — except argv executables,
     // which the shape check above already rejects.
@@ -768,28 +807,22 @@ pub async fn validate_draft(
                 draft.binary_path.clone()
             }
         });
-    let source = match (draft.server_id.as_str(), source_path) {
-        (server, _) if server != "local" => {
-            warnings.push(warn(
-                Some("server_id"),
-                "Source paths on a remote node cannot be verified from the control plane.",
-            ));
-            "unknown"
-        }
-        (_, Some(path)) if path.trim().is_empty() => "unknown",
-        (_, Some(path)) => match tokio::fs::metadata(&path).await {
-            Ok(_) => "pass",
-            Err(_) => {
+    // Read here whatever the app's server is: workers get a copy.
+    let source = match source_path {
+        Some(path) if !draft.follows_builds && !path.trim().is_empty() => {
+            if tokio::fs::metadata(&path).await.is_ok() {
+                "pass"
+            } else {
                 warnings.push(warn(
                     None,
                     format!(
-                        "Source '{path}' was not found on this host; it must exist before deploy."
+                        "Source '{path}' was not found on the control plane's server; it must exist there before deploy."
                     ),
                 ));
                 "unknown"
             }
-        },
-        (_, None) => "unknown",
+        }
+        _ => "unknown",
     };
 
     let mut checks = BTreeMap::new();
