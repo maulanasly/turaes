@@ -15,7 +15,7 @@ use tonic::{Request, Response, Status};
 use turaes_core::crypto::{random_token, secrets_equal, token_hash};
 use turaes_core::models::Server;
 
-use crate::routes::apps::refresh_proxy_routes;
+use crate::routing::refresh_proxy_routes;
 use crate::state::AppState;
 
 /// Generated protobuf/tonic types (`turaes.v1`).

@@ -3,7 +3,7 @@
 Make the control plane's own host work the way workers already do: the database
 says what should run, and one loop makes it so.
 
-Status: **step 1 done**, steps 2 to 4 proposed.
+Status: **steps 1 and 2 done**, steps 3 and 4 proposed.
 
 ## Why
 
@@ -50,9 +50,10 @@ instead of `status = 'stopped'`. New apps start as `stopped`. Migration 024 take
 the intent of existing apps from their status. Before the monitor was fixed, a
 worker app that died could be recorded as `stopped` too; it needs one Start.
 
-**2. Move deploys out of the handlers.** Slot choice, install, health gate,
-cutover, drain and rollback move from `src/routes/apps.rs` to `src/deploy.rs`.
-No change in behaviour. This comes before the rewrite so that one is reviewable.
+**2. Move deploys out of the handlers (done).** Slot choice, install, health
+gate, cutover, drain and rollback moved from `src/routes/apps.rs` to
+`src/deploy.rs`, and publishing the route table to `src/routing.rs`. No change in
+behaviour. This comes before the rewrite so that one is reviewable.
 
 **3. Queue and run.** Migration: `deployments.attempts`, and on `applications`
 `drain_slot` and `drain_at`. Handlers, CLI and `follow.rs` insert a `queued` row
