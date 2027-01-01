@@ -22,6 +22,8 @@ use crate::routes::apps::runtime_for;
 /// nothing else meanwhile.
 const HEALTHY_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 45 });
 
+const REGISTER_RETRY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+
 /// Per-app sampling state (resource deltas + visitor counters).
 #[derive(Default)]
 struct MetricsMemo {
@@ -118,10 +120,9 @@ pub struct AgentArgs {
     pub public_address: String,
 }
 
-/// Register, then reconcile desired state forever.
-pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
+/// Connect and exchange the join token for this node's own.
+async fn register(args: &AgentArgs) -> Result<(crate::app_backup::Client, pb::RegisterResponse)> {
     let mut client = crate::grpc::connect(&args.control, args.control_ca.as_deref()).await?;
-
     let token_path = Path::new(&args.token_file);
     let previous = tokio::fs::read_to_string(&token_path)
         .await
@@ -138,7 +139,34 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
         .await
         .map_err(|e| turaes_core::Error::Unauthorized(format!("register failed: {}", e.message())))?
         .into_inner();
+    Ok((client, registered))
+}
+
+/// Register, then reconcile desired state forever.
+pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
+    let token_path = Path::new(&args.token_file);
+    let mut side = tokio::task::JoinSet::new();
+    let backups = crate::app_backup::Backups::load(crate::app_backup::Dirs {
+        state: Path::new(&cfg.runtime.state_dir).to_path_buf(),
+        backups: token_path.with_file_name("app-backups"),
+        record: token_path.with_extension("backups.json"),
+    })
+    .await;
+    side.spawn(backups.clone().run());
+
+    let (mut client, registered) = loop {
+        match register(&args).await {
+            Ok(done) => break done,
+            // Exiting would stop the backups this node can make on its own.
+            Err(e) if backups.has_plans() => {
+                tracing::warn!(error = %e, "control plane not reached; backups continue");
+                tokio::time::sleep(REGISTER_RETRY).await;
+            }
+            Err(e) => return Err(e),
+        }
+    };
     let agent_token = registered.agent_token;
+    backups.connected(&registered.server_id, client.clone(), &agent_token);
     // The control plane only lets a bound name re-register with its current
     // token, so losing this file means an operator has to reset the binding.
     if let Err(e) = save_agent_token(token_path, &agent_token).await {
@@ -178,7 +206,6 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
         reports,
     )
     .await;
-    let mut side = tokio::task::JoinSet::new();
     side.spawn(sites.run(wanted));
     let (found, mut inventories) = tokio::sync::mpsc::unbounded_channel();
     side.spawn(crate::sites::run(host, found));
@@ -243,6 +270,8 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
                     changed
                 });
 
+                backups.follow(&apps).await;
+
                 let gone: Vec<(String, String)> = installed
                     .apps
                     .iter()
@@ -280,7 +309,8 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
                     let installed_now = deployed.get(&app.name) == Some(&wanted.deployment);
                     let deploying = !app.stopped && !installed_now;
                     let outcome = if deploying {
-                        reconcile(&cfg, &store, &http, &http_base, &agent_token, app).await
+                        reconcile(&cfg, &store, &http, &http_base, &agent_token, &backups, app)
+                            .await
                     } else {
                         lifecycle(&cfg, &store, app)
                             .await
@@ -564,6 +594,7 @@ async fn reconcile(
     http: &reqwest::Client,
     http_base: &str,
     agent_token: &str,
+    backups: &crate::app_backup::Backups,
     app: &pb::DesiredApp,
 ) -> Result<(String, String)> {
     let hash = &app.artifact_hash;
@@ -575,7 +606,24 @@ async fn reconcile(
     let spec = app_spec(cfg, store, app)?;
     let env: BTreeMap<String, String> = app.env.clone().into_iter().collect();
     let runtime = runtime_for(cfg, &app.runtime);
+    let installing = match backups
+        .before_deploy(app, Path::new(&spec.installed_path))
+        .await
+    {
+        Ok(guard) => guard,
+        // Reported as a result, so that it is not tried again on every poll.
+        Err(e) => {
+            return Ok((
+                "failed".into(),
+                format!(
+                    "not deployed, because the backup before it failed: {}",
+                    crate::web::plain(&e)
+                ),
+            ))
+        }
+    };
     let out = Deployer::new(runtime).deploy(&spec, &env).await?;
+    drop(installing);
     if out.state != RunState::Running || app.port == 0 || app.health_path.is_empty() {
         return Ok((out.state.as_status().to_string(), String::new()));
     }

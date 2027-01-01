@@ -5,6 +5,7 @@ import { toast } from "../lib/toast.js";
 import { confirmAction } from "../lib/confirm.js";
 import { buildsSummary, deployConsequences, restartConsequences, stopConsequences, startConsequences, rollbackConsequences, resourceLimitErrors, validateCommandLines, parseCommandArgv, textPatch, argvPatch, hasPendingDeployment, placementChanged } from "../lib/appForm.js";
 import { fmtBytes, parseTs, fmtTime, fmtRangeLabel, timeAgo, shortHash, serverName, serverOptions, runtimeLabel } from "../lib/format.js";
+import { BackupSettings } from "../components/Backups.js";
 import { BuildsSettings } from "../components/Builds.js";
 import { WebBanner, WebSettings } from "../components/WebAddress.js";
 import { APP_TABS, navigate, pageTitle, replaceRoute } from "../lib/router.js";
@@ -561,7 +562,7 @@ function Settings({ app, builds, web, servers, role, onSaved, isOperator, live, 
       title: `Delete ${app.name}?`,
       body: web
         ? `This stops and removes the app, and the nginx file and certificate for ${app.domain}. This cannot be undone.`
-        : "This removes the app and stops it. This cannot be undone.",
+        : "This removes the app and stops it. This cannot be undone. Its data directory and backups stay.",
       danger: true,
       confirmLabel: "Delete",
     }))) return;
@@ -580,6 +581,8 @@ function Settings({ app, builds, web, servers, role, onSaved, isOperator, live, 
       ? html`<${BuildsSettings} app=${app} builds=${builds} onSaved=${onSaved} />` : null}
     ${canEdit && isOperator && app.kind === "service" && app.server_id !== "local"
       ? html`<${WebSettings} app=${app} web=${web} onSaved=${onSaved} />` : null}
+    ${canEdit && isOperator && app.kind !== "static" && app.server_id !== "local"
+      ? html`<${BackupSettings} key=${app.id} app=${app} />` : null}
     <div class="table-wrap"><table>
       <tbody>
         <tr><th>Name</th><td class="mono">${app.name}</td></tr>

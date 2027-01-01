@@ -72,6 +72,13 @@ pub enum Command {
         #[arg(long)]
         port: u16,
     },
+    /// Print a checked copy of a SQLite database (internal: the agent runs this
+    /// as the app's user).
+    #[command(hide = true)]
+    CopyDb {
+        #[arg(long)]
+        database: PathBuf,
+    },
     /// Run a store that CI uploads builds to and a control plane fetches from.
     /// Needs no other configuration; put HTTPS in front of it.
     Builds {
@@ -270,6 +277,17 @@ pub enum ServerCommand {
 #[derive(Debug, Subcommand)]
 #[allow(clippy::large_enum_variant)]
 pub enum AppCommand {
+    /// List the backups of an app in R2, or download one.
+    Backups {
+        /// Application name; it may be deleted already.
+        name: String,
+        /// Copy to download: a name from the list, or `latest`.
+        #[arg(long)]
+        get: Option<String>,
+        /// Where to put it (default: the copy's name, in this directory).
+        #[arg(long, requires = "get")]
+        to: Option<PathBuf>,
+    },
     /// Register an application.
     Add {
         /// Lowercase slug (unit + install name).
