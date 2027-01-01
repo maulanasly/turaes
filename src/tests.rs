@@ -9499,3 +9499,116 @@ async fn web_addresses_are_operator_only() {
         assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {path}");
     }
 }
+
+/// Every site of a server is listed with who manages it, and a certificate
+/// that is not renewed in time raises an alert until it is.
+#[tokio::test]
+async fn server_sites_are_listed_and_expiring_certificates_alert() {
+    use crate::grpc::pb;
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    for sql in [
+        "INSERT INTO servers (id, name, address) VALUES ('w1', 'w1', '10.0.0.9')",
+        "INSERT INTO applications (id, name, binary_path, port, server_id) VALUES \
+         ('a', 'shop', '/x', 9000, 'w1'), ('b', 'blog', '/x', 9001, 'w1')",
+        "INSERT INTO web_addresses (application_id, state) VALUES ('a', 'changed')",
+    ] {
+        sqlx::query(sql).execute(&state.pool).await.unwrap();
+    }
+    let site = |domain: &str, file: &str, port, days: i64| pb::Site {
+        domain: domain.into(),
+        file: format!("/etc/nginx/sites-enabled/{file}"),
+        port,
+        https: days > 0,
+        cert_expires_at: if days > 0 {
+            (chrono::Utc::now() + chrono::Duration::days(days))
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        } else {
+            String::new()
+        },
+    };
+    let report = |days, error: &str| {
+        let sites = vec![
+            site("shop.example.com", "turaes-app-shop.conf", 9000, 80),
+            site("blog.example.com", "blog", 9001, days),
+            site("old.example.com", "old", 0, 0),
+        ];
+        let report = pb::SitesReport {
+            agent_token: String::new(),
+            sites: if error.is_empty() { sites } else { Vec::new() },
+            error: error.into(),
+        };
+        crate::routes::sites::record(&state.pool, "w1", report)
+    };
+    let get = || async {
+        let request = Request::builder()
+            .uri("/api/v1/servers/w1/sites")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app::build_router(state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        body_json(resp).await
+    };
+    assert_eq!(get().await["checked_at"], json!(null));
+    report(60, "").await.unwrap();
+    let body = get().await;
+    let (shop, blog, old) = (&body["sites"][0], &body["sites"][1], &body["sites"][2]);
+    assert_eq!(
+        (&shop["managed"], &shop["changed"]),
+        (&json!(true), &json!(true))
+    );
+    // Set up by hand, but still recognizably the app behind it.
+    assert_eq!(
+        (&blog["managed"], &blog["app"]["name"]),
+        (&json!(false), &json!("blog"))
+    );
+    assert_eq!((&old["app"], &old["https"]), (&json!(null), &json!(false)));
+
+    // While nginx is broken it still serves the sites it loaded.
+    report(60, "unknown directive").await.unwrap();
+    let body = get().await;
+    assert_eq!(body["error"], "unknown directive");
+    assert_eq!(body["sites"].as_array().unwrap().len(), 3);
+
+    let firing = || async {
+        crate::alerts::evaluate(&state).await;
+        sqlx::query_scalar::<_, String>(
+            "SELECT subject FROM alerts WHERE kind = 'cert.expiring' AND status = 'firing'",
+        )
+        .fetch_all(&state.pool)
+        .await
+        .unwrap()
+    };
+    assert!(firing().await.is_empty());
+    report(13, "").await.unwrap();
+    assert_eq!(
+        firing().await,
+        ["certificate for blog.example.com on w1 was not renewed"]
+    );
+    report(89, "").await.unwrap();
+    assert!(firing().await.is_empty());
+    report(13, "").await.unwrap();
+    assert_eq!(firing().await.len(), 1);
+    sqlx::query("DELETE FROM server_sites")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    assert!(
+        firing().await.is_empty(),
+        "a removed server leaves no alert behind"
+    );
+
+    let tenant = seeded_token(&state, 880060, "tenant", "acme", "admin", "admin").await;
+    let resp = send_as(
+        &state,
+        Some(&tenant),
+        "GET",
+        "/api/v1/servers/w1/sites",
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}

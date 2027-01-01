@@ -94,6 +94,18 @@ impl Control for ControlService {
         Ok(Response::new(ReportResponse { ok }))
     }
 
+    async fn report_sites(
+        &self,
+        req: Request<pb::SitesReport>,
+    ) -> Result<Response<ReportResponse>, Status> {
+        let req = req.into_inner();
+        let server = authenticate(&self.state, &req.agent_token).await?;
+        crate::routes::sites::record(&self.state.pool, &server.id, req)
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(ReportResponse { ok: true }))
+    }
+
     async fn push_metrics(
         &self,
         req: Request<MetricsRequest>,

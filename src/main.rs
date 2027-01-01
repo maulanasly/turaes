@@ -26,6 +26,7 @@ mod routes;
 mod secrets;
 mod security;
 mod serve_static;
+mod sites;
 mod state;
 mod web;
 

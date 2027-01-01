@@ -412,6 +412,7 @@ organization; see [Identity](#identity)).
 | `POST` | `/api/v1/servers` | Register a node (`name`, `address`, optional `ssh_*`) |
 | `GET` | `/api/v1/servers/{id}` | Fetch one |
 | `GET` | `/api/v1/servers/{id}/stats?hours=` | Host CPU/memory history (minutes; default 24h, max 720h) |
+| `GET` | `/api/v1/servers/{id}/sites` | operator | nginx sites on the server as its agent reported them: domain, file, port, certificate date, app, and whether turaes manages it |
 | `DELETE` | `/api/v1/servers/{id}` | Remove a node (not `local`; refuses if apps are placed) |
 | `POST` | `/api/v1/servers/{id}/validate` | Reachability (TCP to SSH for remote) |
 | `POST` | `/api/v1/servers/{id}/bootstrap` | SSH: install + start the turaes agent on the node |

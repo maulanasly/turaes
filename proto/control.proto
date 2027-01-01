@@ -19,6 +19,8 @@ service Control {
   rpc Report(ReportRequest) returns (ReportResponse);
   // Report on a web address the node sets up.
   rpc ReportWeb(WebReport) returns (ReportResponse);
+  // Report every nginx site on the node, whoever set it up.
+  rpc ReportSites(SitesReport) returns (ReportResponse);
   // Push per-app resource + visitor metrics.
   rpc PushMetrics(MetricsRequest) returns (MetricsResponse);
   // Edge role: fetch the current route table (host -> backend).
@@ -112,6 +114,23 @@ message WebAddress {
   uint32 max_body_mb = 2;
   // Goes up once per "Try again".
   uint64 attempt = 3;
+}
+
+message Site {
+  string domain = 1;
+  string file = 2;
+  // Port of the app behind it on this node; 0 for redirects and files.
+  uint32 port = 3;
+  bool https = 4;
+  // "YYYY-MM-DD HH:MM:SS" in UTC; empty when unknown.
+  string cert_expires_at = 5;
+}
+
+message SitesReport {
+  string agent_token = 1;
+  repeated Site sites = 2;
+  // Why nginx does not accept its configuration; empty when it does.
+  string error = 3;
 }
 
 message WebReport {

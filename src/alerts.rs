@@ -407,11 +407,56 @@ async fn rule_backup_stale(state: &AppState) {
     }
 }
 
+/// Certificates that should have been renewed by now. Certbot renews 30 days
+/// before the end, so two weeks left means renewal keeps failing.
+async fn rule_certs_expiring(state: &AppState) {
+    const KIND: &str = "cert.expiring";
+    const DAYS: i64 = 14;
+    let rows = match crate::routes::sites::expiring(&state.pool, DAYS).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(error = %e, "alert rule cert.expiring failed");
+            return;
+        }
+    };
+    let mut firing = std::collections::HashSet::new();
+    for (server_id, server, domain, ends) in rows {
+        let key = format!("{KIND}:{server_id}:{domain}");
+        if !firing.insert(key.clone()) {
+            continue;
+        }
+        fire(
+            state,
+            None,
+            "critical",
+            KIND,
+            &key,
+            &format!("certificate for {domain} on {server} was not renewed"),
+            Some(&format!(
+                "it ends on {ends} UTC; run `certbot renew` there to see why"
+            )),
+            None,
+        )
+        .await;
+    }
+    // Also covers sites and servers that are gone.
+    let open: Vec<String> =
+        sqlx::query_scalar("SELECT key FROM alerts WHERE kind = ? AND status = 'firing'")
+            .bind(KIND)
+            .fetch_all(&state.pool)
+            .await
+            .unwrap_or_default();
+    for key in open.iter().filter(|k| !firing.contains(*k)) {
+        resolve(state, key).await;
+    }
+}
+
 /// Evaluate every rule. Internal failures are logged, never fatal, so one
 /// broken rule cannot take down the monitor tick.
 pub async fn evaluate(state: &AppState) {
     rule_unhealthy_apps(state).await;
     rule_failed_deploys(state).await;
     rule_backup_stale(state).await;
+    rule_certs_expiring(state).await;
     drain_outbox(state).await;
 }

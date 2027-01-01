@@ -366,7 +366,7 @@ pub async fn run_bootstrap(state: &AppState, id: &str) -> Result<String> {
     Ok(output)
 }
 
-async fn fetch_server(state: &AppState, id: &str) -> Result<Server> {
+pub(crate) async fn fetch_server(state: &AppState, id: &str) -> Result<Server> {
     sqlx::query_as::<_, Server>("SELECT * FROM servers WHERE id = ?")
         .bind(id)
         .fetch_optional(&state.pool)
