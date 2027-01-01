@@ -21,9 +21,8 @@ pub async fn download(
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .unwrap_or("")
-        .trim();
+        .and_then(crate::auth::bearer_scheme_token)
+        .unwrap_or("");
     if token.is_empty() {
         return Err(Error::Unauthorized(
             "missing agent token (set TURAES_AGENT_TOKEN to the join token)".into(),
@@ -47,7 +46,33 @@ pub async fn download(
     .execute(&state.pool)
     .await;
 
-    if !state.artifacts.has(&hash) {
+    // Tenancy: the hash must serve this server — pinned by one of its
+    // deployments or releases. A bare store hit is not enough; agents must
+    // not exfiltrate other tenants' pre-deploy blobs. Same 404 either way
+    // so missing and forbidden are indistinguishable.
+    let bare = hash.strip_prefix("sha256:").unwrap_or(&hash);
+    let serves: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM (
+           SELECT 1 FROM deployments d JOIN app_servers p ON p.application_id = d.application_id \
+            WHERE (d.artifact_hash = ? OR d.artifact_hash = ?) AND p.server_id = ?
+           UNION
+           SELECT 1 FROM releases r JOIN artifacts t ON t.id = r.artifact_id \
+            JOIN app_servers p ON p.application_id = r.application_id \
+            WHERE (t.hash = ? OR t.hash = ?) AND p.server_id = ?
+         )",
+    )
+    .bind(&hash)
+    .bind(bare)
+    .bind(&server.id)
+    .bind(&hash)
+    .bind(bare)
+    .bind(&server.id)
+    .fetch_one(&state.pool)
+    .await?;
+    if serves == 0 {
+        return Err(Error::NotFound(format!("artifact {hash}")));
+    }
+    if !crate::remote::ensure_local(&state, &hash).await? {
         return Err(Error::NotFound(format!("artifact {hash}")));
     }
     let path = state.artifacts.path_for(&hash)?;

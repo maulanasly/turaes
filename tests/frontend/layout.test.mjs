@@ -29,7 +29,7 @@ test("panel-head blocks can shrink so strips wrap under actions", () => {
 
 test("More disclosure matches sibling header buttons (not small)", () => {
   const src = readFileSync(
-    new URL("../../static/js/views/AppDetailView.js", import.meta.url),
+    new URL("../../static/js/components/ActionMenu.js", import.meta.url),
     "utf8"
   );
   assert.doesNotMatch(src, /<summary class="btn small ghost"/);
@@ -42,4 +42,8 @@ test("non-running apps explain the maintenance page", () => {
     "utf8"
   );
   assert.match(src, /Visitors see the maintenance page/);
+});
+
+test("page grid cannot be widened by its content (mobile overflow)", () => {
+  assert.match(rule("\\nmain"), /grid-template-columns:\s*minmax\(0,\s*1fr\)/);
 });

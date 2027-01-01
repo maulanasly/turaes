@@ -76,8 +76,8 @@ workdir: /srv/mailer
 |---|---|---|
 | `name` | yes | lowercase slug `a-z0-9-`, ≤ 64 chars; the unit + install name |
 | `binary` | service/binary only | absolute path to the prebuilt binary |
-| `command` | service+command / worker | exec argv array (mutually exclusive with `binary` and `args`-style fields); `command[0]` must exist, no spaces (no shell) |
-| `workdir` | no | `WorkingDirectory` override (defaults to the state dir) |
+| `command` | service+command / worker | exec argv array (mutually exclusive with `binary` and `args`-style fields); `command[0]` must exist, no spaces (no shell), and must not start with a systemd prefix (`+ ! - @ : \|`) |
+| `workdir` | no | `WorkingDirectory` override (defaults to the state dir); must not end with `\` |
 | `port` | service/static | loopback port; host-globally unique with its blue/green pair |
 | `domain` / `aliases` | no | primary hostname + extra hostnames (service/static) |
 | `kind` | no | `service` (default), `static`, `worker`; immutable after create |
@@ -92,6 +92,13 @@ workdir: /srv/mailer
 | `secrets` | no | key names **only** — values are never written here |
 
 Unknown fields are rejected so typos fail loudly with a line number.
+Strings that end up in the generated systemd unit (`binary`, every `command`
+element, `workdir`, `publish_dir`, `metrics_path`, `health.path`) must not
+contain control characters (newline, carriage return, tab, NUL); a raw
+newline would end the directive and start a new one. A `%` is written to the
+unit as `%%` (a literal percent, not a systemd specifier); `$VAR`/`${VAR}`
+in arguments is left for systemd to expand. `env` values may span lines
+(they are double-quoted in the env file) but must not contain NUL.
 Relative `binary`/`publish_dir`/`workdir` paths resolve against the manifest
 file's directory. `kind` cannot change after creation (recreate the app).
 

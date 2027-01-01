@@ -17,6 +17,18 @@ service Control {
   rpc Poll(PollRequest) returns (PollResponse);
   // Report an apply result back to the control plane.
   rpc Report(ReportRequest) returns (ReportResponse);
+  // Report on a web address the node sets up.
+  rpc ReportWeb(WebReport) returns (ReportResponse);
+  // Report every nginx site on the node, whoever set it up.
+  rpc ReportSites(SitesReport) returns (ReportResponse);
+  // Report the backups of an app.
+  rpc ReportBackups(BackupReport) returns (ReportResponse);
+  // Hand over one backup for off-site storage. The first message describes it,
+  // the rest carry data. FAILED_PRECONDITION: a newer one is already there.
+  rpc StoreBackup(stream BackupPart) returns (ReportResponse);
+  // Live app logs. The agent keeps this call open and its first message only
+  // carries the token; it sends lines for the views it is asked for.
+  rpc Logs(stream LogPart) returns (stream LogAsk);
   // Push per-app resource + visitor metrics.
   rpc PushMetrics(MetricsRequest) returns (MetricsResponse);
   // Edge role: fetch the current route table (host -> backend).
@@ -59,6 +71,9 @@ message RegisterRequest {
   string name = 2;
   string address = 3;
   string version = 4;
+  // Token from this agent's previous registration. Required to re-register a
+  // name that is already bound; proves the caller is the current owner.
+  string agent_token = 5;
 }
 
 message RegisterResponse {
@@ -88,6 +103,122 @@ message DesiredApp {
   string health_path = 6;
   string metrics_path = 7;
   map<string, string> env = 8;
+  // Changes with every deploy, also when the artifact stays the same.
+  string deployment_id = 9;
+  // The app should be installed but not running.
+  bool stopped = 10;
+  // Goes up once per requested restart.
+  uint64 restart_seq = 11;
+  // 0 = unlimited.
+  uint64 mem_limit_mb = 12;
+  uint32 cpu_quota_pct = 13;
+  // Set when the node should serve the app's domains (nginx + certificate).
+  WebAddress web = 14;
+  // Set when the node should back up the app's SQLite database.
+  BackupPlan backup = 15;
+}
+
+message BackupPlan {
+  // Path inside the app's directory; empty means the only database there.
+  string database = 1;
+  // Cron lines with 5 parts, read in `time_zone`.
+  repeated string schedules = 2;
+  string time_zone = 3;
+  uint32 keep_hours = 4;
+  uint32 keep_days = 5;
+  bool offsite = 6;
+  // age public key to encrypt off-site copies with; may be empty.
+  string recipient = 7;
+  bool before_deploy = 8;
+  // Goes up once per "Back up now".
+  uint64 attempt = 9;
+}
+
+message BackupCopy {
+  string name = 1;
+  // Unix seconds, as all times here.
+  int64 taken_at = 2;
+  // "schedule" | "manual" | "deploy"
+  string reason = 3;
+  uint64 size = 4;
+  bool sent = 5;
+  bool skipped = 6;
+}
+
+message BackupReport {
+  string agent_token = 1;
+  string app_name = 2;
+  repeated BackupCopy copies = 3;
+  int64 last_ok_at = 4;
+  // Why the last try failed; empty after a success.
+  string error = 5;
+  int64 error_at = 6;
+  string upload_error = 7;
+  // The last "Back up now" that was carried out.
+  uint64 attempt = 8;
+}
+
+message BackupPart {
+  string agent_token = 1;
+  string app_name = 2;
+  string name = 3;
+  uint64 size = 4;
+  string sha256 = 5;
+  bytes data = 6;
+}
+
+message LogAsk {
+  // Names one person looking at one log.
+  uint64 view = 1;
+  string app_name = 2;
+  // Nobody is looking any more.
+  bool stop = 3;
+}
+
+message LogPart {
+  // First message only.
+  string agent_token = 1;
+  uint64 view = 2;
+  repeated string lines = 3;
+  // Set when no more lines follow: "not-installed" | "ended"
+  string ended = 4;
+}
+
+message WebAddress {
+  // Primary domain first.
+  repeated string domains = 1;
+  uint32 max_body_mb = 2;
+  // Goes up once per "Try again".
+  uint64 attempt = 3;
+}
+
+message Site {
+  string domain = 1;
+  string file = 2;
+  // Port of the app behind it on this node; 0 for redirects and files.
+  uint32 port = 3;
+  bool https = 4;
+  // "YYYY-MM-DD HH:MM:SS" in UTC; empty when unknown.
+  string cert_expires_at = 5;
+}
+
+message SitesReport {
+  string agent_token = 1;
+  repeated Site sites = 2;
+  // Why nginx does not accept its configuration; empty when it does.
+  string error = 3;
+}
+
+message WebReport {
+  string agent_token = 1;
+  string app_name = 2;
+  // "waiting" | "dns" | "working" | "live" | "failed" | "changed"
+  string state = 3;
+  string message = 4;
+  // "YYYY-MM-DD HH:MM:SS" in UTC; empty without a certificate.
+  string cert_expires_at = 5;
+  // The nginx file as it is on the node.
+  string config = 6;
 }
 
 message PollResponse {
@@ -99,8 +230,11 @@ message ReportRequest {
   string app_name = 2;
   // "running" | "failed" | "stopped"
   string status = 3;
+  // Empty when the report is not about a deploy.
   string artifact_hash = 4;
   string message = 5;
+  // Set when reporting the result of a deploy.
+  string deployment_id = 6;
 }
 
 message ReportResponse {
@@ -120,9 +254,17 @@ message AppMetrics {
   repeated RegionVisits visits = 4;
 }
 
+// The whole machine, not one app.
+message HostMetrics {
+  double cpu_pct = 1;
+  uint64 mem_bytes = 2;
+  uint64 mem_total_bytes = 3;
+}
+
 message MetricsRequest {
   string agent_token = 1;
   repeated AppMetrics apps = 2;
+  HostMetrics host = 3;
 }
 
 message MetricsResponse {

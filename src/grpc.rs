@@ -12,9 +12,10 @@ use std::collections::BTreeMap;
 
 use tonic::{Request, Response, Status};
 
-use turaes_core::crypto::{random_token, token_hash};
+use turaes_core::crypto::{random_token, secrets_equal, token_hash};
 use turaes_core::models::Server;
 
+use crate::routing::refresh_proxy_routes;
 use crate::state::AppState;
 
 /// Generated protobuf/tonic types (`turaes.v1`).
@@ -49,6 +50,33 @@ impl ControlService {
 
 #[tonic::async_trait]
 impl Control for ControlService {
+    type LogsStream = futures::stream::BoxStream<'static, Result<pb::LogAsk, Status>>;
+
+    async fn logs(
+        &self,
+        req: Request<tonic::Streaming<pb::LogPart>>,
+    ) -> Result<Response<Self::LogsStream>, Status> {
+        let mut parts = req.into_inner();
+        let first = parts
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("nothing was sent"))?;
+        let server = authenticate(&self.state, &first.agent_token).await?;
+        let hub = self.state.logs.clone();
+        let (conn, asks) = hub.connect(&server.id);
+        tokio::spawn(async move {
+            while let Ok(Some(part)) = parts.message().await {
+                hub.deliver(conn, part);
+            }
+            hub.disconnect(conn);
+        });
+        let asks = futures::stream::unfold(asks, |mut asks| async {
+            let ask = asks.recv().await?;
+            Some((Ok(ask), asks))
+        });
+        Ok(Response::new(Box::pin(asks)))
+    }
+
     async fn register(
         &self,
         req: Request<RegisterRequest>,
@@ -76,6 +104,59 @@ impl Control for ControlService {
         req: Request<ReportRequest>,
     ) -> Result<Response<ReportResponse>, Status> {
         Ok(Response::new(report(&self.state, req.into_inner()).await?))
+    }
+
+    async fn report_web(
+        &self,
+        req: Request<pb::WebReport>,
+    ) -> Result<Response<ReportResponse>, Status> {
+        let req = req.into_inner();
+        let server = authenticate(&self.state, &req.agent_token).await?;
+        let ok = crate::routes::web::record(&self.state.pool, &server.id, req)
+            .await
+            .map_err(|e| match e {
+                turaes_core::Error::BadRequest(m) => Status::invalid_argument(m),
+                other => internal(other),
+            })?;
+        Ok(Response::new(ReportResponse { ok }))
+    }
+
+    async fn report_sites(
+        &self,
+        req: Request<pb::SitesReport>,
+    ) -> Result<Response<ReportResponse>, Status> {
+        let req = req.into_inner();
+        let server = authenticate(&self.state, &req.agent_token).await?;
+        crate::routes::sites::record(&self.state.pool, &server.id, req)
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(ReportResponse { ok: true }))
+    }
+
+    async fn report_backups(
+        &self,
+        req: Request<pb::BackupReport>,
+    ) -> Result<Response<ReportResponse>, Status> {
+        let req = req.into_inner();
+        let server = authenticate(&self.state, &req.agent_token).await?;
+        let ok = crate::routes::backups::record(&self.state.pool, &server.id, req)
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(ReportResponse { ok }))
+    }
+
+    async fn store_backup(
+        &self,
+        req: Request<tonic::Streaming<pb::BackupPart>>,
+    ) -> Result<Response<ReportResponse>, Status> {
+        let mut parts = req.into_inner();
+        let first = parts
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("nothing was sent"))?;
+        let server = authenticate(&self.state, &first.agent_token).await?;
+        crate::routes::backups::store(&self.state, &server.id, first, parts).await?;
+        Ok(Response::new(ReportResponse { ok: true }))
     }
 
     async fn push_metrics(
@@ -106,16 +187,34 @@ impl Control for ControlService {
     }
 }
 
+/// Edge RPCs return every TLS private key, so they take their own secret:
+/// the join token is held by every worker node and must not unlock them.
+fn authenticate_edge(state: &AppState, token: &str) -> Result<(), Status> {
+    let expected = &state.cfg.agent.edge_token;
+    if expected.is_empty() {
+        return Err(Status::permission_denied(
+            "edge RPCs are disabled: set TURAES_EDGE_TOKEN on the control plane and the edge",
+        ));
+    }
+    // Reusing the join token would hand every worker the TLS keys again.
+    if secrets_equal(expected, &state.cfg.agent.join_token) {
+        return Err(Status::permission_denied(
+            "edge RPCs are disabled: TURAES_EDGE_TOKEN must differ from the agent join token",
+        ));
+    }
+    if !secrets_equal(token, expected) {
+        return Err(Status::unauthenticated("invalid edge token"));
+    }
+    Ok(())
+}
+
 /// Return certificate material (PEM) for app + dashboard hosts the control
 /// plane has on disk (certbot layout), for an edge to install locally.
 pub async fn edge_certs(
     state: &AppState,
     req: EdgeCertsRequest,
 ) -> Result<EdgeCertsResponse, Status> {
-    let expected = &state.cfg.agent.join_token;
-    if expected.is_empty() || &req.token != expected {
-        return Err(Status::unauthenticated("invalid edge token"));
-    }
+    authenticate_edge(state, &req.token)?;
 
     let mut hosts: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT domain FROM applications WHERE domain IS NOT NULL AND domain != ''",
@@ -156,10 +255,7 @@ pub async fn edge_routes(
 ) -> Result<EdgeRoutesResponse, Status> {
     use sqlx::Row;
 
-    let expected = &state.cfg.agent.join_token;
-    if expected.is_empty() || &req.token != expected {
-        return Err(Status::unauthenticated("invalid edge token"));
-    }
+    authenticate_edge(state, &req.token)?;
 
     // One EdgeRoute per (host, backend): app domains + aliases over placements.
     let mut routes = Vec::new();
@@ -227,6 +323,21 @@ pub async fn push_metrics(
 ) -> Result<MetricsResponse, Status> {
     let server = authenticate(state, &req.agent_token).await?;
     let minute = chrono::Utc::now().format("%Y-%m-%d %H:%M:00").to_string();
+
+    if let Some(host) = req.host {
+        if let Err(e) = crate::monitor::upsert_host_metrics(
+            &state.pool,
+            &server.id,
+            host.cpu_pct,
+            host.mem_bytes as i64,
+            host.mem_total_bytes as i64,
+            &minute,
+        )
+        .await
+        {
+            tracing::warn!(error = %e, "agent server_metrics upsert failed");
+        }
+    }
 
     for m in req.apps {
         let app_id: Option<String> =
@@ -302,10 +413,12 @@ pub async fn poll(state: &AppState, req: PollRequest) -> Result<PollResponse, St
     let server = authenticate(state, &req.agent_token).await?;
     let rows = sqlx::query(
         "SELECT a.id, a.name, a.args, p.port AS port, a.runtime, a.health_path, a.metrics_path, \
-         (SELECT artifact_hash FROM deployments d \
-          WHERE d.application_id = a.id AND artifact_hash IS NOT NULL \
-          ORDER BY rowid DESC LIMIT 1) AS artifact_hash \
+         a.desired_state, a.restart_seq, a.mem_limit_mb, a.cpu_quota_pct, \
+         d.id AS deployment_id, d.artifact_hash AS artifact_hash \
          FROM applications a JOIN app_servers p ON p.application_id = a.id \
+         LEFT JOIN deployments d ON d.rowid = \
+          (SELECT max(rowid) FROM deployments \
+           WHERE application_id = a.id AND artifact_hash IS NOT NULL) \
          WHERE p.server_id = ?",
     )
     .bind(&server.id)
@@ -317,7 +430,15 @@ pub async fn poll(state: &AppState, req: PollRequest) -> Result<PollResponse, St
     for row in rows {
         let id: String = row.try_get("id").map_err(internal)?;
         let env = load_env(state, &id).await.map_err(internal)?;
+        let web = crate::routes::web::wanted(&state.pool, &id, &server.id)
+            .await
+            .map_err(internal)?;
+        let backup = crate::routes::backups::wanted(&state.pool, &id, &server.id)
+            .await
+            .map_err(internal)?;
         apps.push(DesiredApp {
+            web,
+            backup,
             name: row.try_get("name").map_err(internal)?,
             artifact_hash: row
                 .try_get::<Option<String>, _>("artifact_hash")
@@ -335,6 +456,23 @@ pub async fn poll(state: &AppState, req: PollRequest) -> Result<PollResponse, St
                 .map_err(internal)?
                 .unwrap_or_default(),
             env: env.into_iter().collect(),
+            deployment_id: row
+                .try_get::<Option<String>, _>("deployment_id")
+                .map_err(internal)?
+                .unwrap_or_default(),
+            stopped: row
+                .try_get::<String, _>("desired_state")
+                .map_err(internal)?
+                == "stopped",
+            restart_seq: row.try_get::<i64, _>("restart_seq").map_err(internal)? as u64,
+            mem_limit_mb: row
+                .try_get::<Option<i64>, _>("mem_limit_mb")
+                .map_err(internal)?
+                .unwrap_or_default() as u64,
+            cpu_quota_pct: row
+                .try_get::<Option<i64>, _>("cpu_quota_pct")
+                .map_err(internal)?
+                .unwrap_or_default() as u32,
         });
     }
     Ok(PollResponse { apps })
@@ -377,22 +515,38 @@ pub async fn report(state: &AppState, req: ReportRequest) -> Result<ReportRespon
         .await
         .map_err(internal)?;
 
-    sqlx::query(
-        "UPDATE deployments SET status = ?, log = ?, finished_at = datetime('now') \
-         WHERE id = (SELECT id FROM deployments WHERE application_id = ? ORDER BY rowid DESC LIMIT 1)",
-    )
-    .bind(&req.status)
-    .bind(&req.message)
-    .bind(&app_id)
-    .execute(&state.pool)
-    .await
-    .map_err(internal)?;
+    // Health and stop/start reports carry no build and leave the deployment
+    // history alone. Older agents name the build but not the deployment.
+    if !req.deployment_id.is_empty() || !req.artifact_hash.is_empty() {
+        sqlx::query(
+            "UPDATE deployments SET status = ?, log = ?, finished_at = datetime('now') \
+             WHERE application_id = ? AND id = coalesce(nullif(?, ''), \
+              (SELECT id FROM deployments WHERE application_id = ? ORDER BY rowid DESC LIMIT 1))",
+        )
+        .bind(&req.status)
+        .bind(&req.message)
+        .bind(&app_id)
+        .bind(&req.deployment_id)
+        .bind(&app_id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal)?;
+    }
 
     tracing::info!(server = %server.name, app = %req.app_name, status = %req.status, "agent reported");
+    // A reported status flips routability (stopped/failed park the host);
+    // republish so the proxy follows without waiting for another trigger.
+    let _ = refresh_proxy_routes(state).await;
     Ok(ReportResponse { ok: true })
 }
 
-/// Validate the join token and issue (or rebind) an agent token.
+/// Validate the join token and issue (or rotate) an agent token.
+///
+/// The join token is shared by every node, so it must not be enough to take
+/// over a name that already has an agent: a bound server only re-registers
+/// when the caller presents its current agent token. Unbound rows (created by
+/// an operator and not yet joined, or reset by a re-bootstrap) accept the
+/// first agent that joins.
 pub async fn register(state: &AppState, req: RegisterRequest) -> Result<RegisterResponse, Status> {
     let expected = &state.cfg.agent.join_token;
     if expected.is_empty() {
@@ -400,44 +554,100 @@ pub async fn register(state: &AppState, req: RegisterRequest) -> Result<Register
             "agent registration is disabled (no join token configured)",
         ));
     }
-    if req.join_token != *expected {
+    if !secrets_equal(&req.join_token, expected) {
         return Err(Status::unauthenticated("invalid join token"));
     }
     if req.name.trim().is_empty() {
         return Err(Status::invalid_argument("name is required"));
+    }
+    // The address is served to edges as a route backend and used for SSH, so
+    // an agent may not write arbitrary text into it.
+    if !req.address.is_empty() {
+        crate::bootstrap::validate_host("address", &req.address)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
     }
 
     let token = random_token(32);
     let hash = token_hash(&token);
     let enc = state.secrets.seal(&token).map_err(internal)?;
 
-    let existing: Option<Server> =
-        sqlx::query_as::<_, Server>("SELECT * FROM servers WHERE name = ?")
+    let existing: Option<(String, bool, Option<String>)> =
+        sqlx::query_as("SELECT id, is_local, agent_token_hash FROM servers WHERE name = ?")
             .bind(&req.name)
             .fetch_optional(&state.pool)
             .await
             .map_err(internal)?;
 
-    let id = if let Some(server) = existing {
-        if server.is_local {
+    let id = if let Some((server_id, is_local, bound_hash)) = existing {
+        if is_local {
             return Err(Status::invalid_argument(
                 "cannot register an agent as the local server",
             ));
         }
+        let rotating = match bound_hash.as_deref() {
+            None | Some("") => false,
+            Some(bound) => {
+                let owns = !req.agent_token.is_empty()
+                    && secrets_equal(&token_hash(&req.agent_token), bound);
+                if !owns {
+                    let _ = crate::audit::record(
+                        state,
+                        None,
+                        None,
+                        None,
+                        "agent.rebind_refused",
+                        Some("server"),
+                        Some(&server_id),
+                        Some(
+                            &serde_json::json!({"name": req.name, "address": req.address})
+                                .to_string(),
+                        ),
+                    )
+                    .await;
+                    tracing::warn!(server = %req.name, "refused agent registration for an already-bound server");
+                    return Err(Status::already_exists(format!(
+                        "server '{}' already has a registered agent; re-bootstrap it \
+                         (turaes server bootstrap) or run `turaes server reset-agent {}` \
+                         to allow a new agent to join",
+                        req.name, req.name
+                    )));
+                }
+                true
+            }
+        };
+        // An agent that omits its address keeps the one already on record.
         sqlx::query(
-            "UPDATE servers SET address = ?, status = 'online', last_seen_at = datetime('now'), \
-             agent_version = ?, agent_token_hash = ?, agent_token_enc = ? WHERE id = ?",
+            "UPDATE servers SET address = COALESCE(NULLIF(?, ''), address), status = 'online', \
+             last_seen_at = datetime('now'), agent_version = ?, agent_token_hash = ?, \
+             agent_token_enc = ? WHERE id = ?",
         )
         .bind(&req.address)
         .bind(&req.version)
         .bind(&hash)
         .bind(&enc)
-        .bind(&server.id)
+        .bind(&server_id)
         .execute(&state.pool)
         .await
         .map_err(internal)?;
-        server.id
+        let _ = crate::audit::record(
+            state,
+            None,
+            None,
+            None,
+            if rotating {
+                "agent.rotate"
+            } else {
+                "agent.bind"
+            },
+            Some("server"),
+            Some(&server_id),
+            Some(&serde_json::json!({"name": req.name, "address": req.address}).to_string()),
+        )
+        .await;
+        server_id
     } else {
+        crate::bootstrap::validate_server_name(&req.name)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let id = uuid::Uuid::new_v4().to_string();
         sqlx::query(
             "INSERT INTO servers \
@@ -462,6 +672,23 @@ pub async fn register(state: &AppState, req: RegisterRequest) -> Result<Register
         server_id: id,
         agent_token: token,
     })
+}
+
+/// Drop a server's agent binding so the next `Register` for its name is
+/// accepted. Used when an operator re-provisions a node.
+pub async fn reset_agent_binding(
+    pool: &sqlx::SqlitePool,
+    server_id: &str,
+) -> turaes_core::Result<bool> {
+    let affected = sqlx::query(
+        "UPDATE servers SET agent_token_hash = NULL, agent_token_enc = NULL \
+         WHERE id = ? AND is_local = 0",
+    )
+    .bind(server_id)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(affected > 0)
 }
 
 /// Authenticate a heartbeat by hashed token and refresh last-seen.
@@ -495,17 +722,78 @@ pub async fn heartbeat(
     })
 }
 
+/// Notice a peer that vanished without closing the connection. The wait is long
+/// because a backup on a slow line can hold up the answer.
+const KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(30);
+const KEEPALIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Run the gRPC control server until the process exits.
 pub async fn serve(state: AppState) -> turaes_core::Result<()> {
-    let addr = format!("{}:{}", state.cfg.grpc.host, state.cfg.grpc.port);
+    let grpc = &state.cfg.grpc;
+    let addr = format!("{}:{}", grpc.host, grpc.port);
     let socket = addr
         .parse()
         .map_err(|e| turaes_core::Error::Config(format!("invalid gRPC address {addr}: {e}")))?;
-    let service = ControlService::new(state);
-    tracing::info!(%addr, "gRPC control listening");
-    tonic::transport::Server::builder()
-        .add_service(ControlServer::new(service))
-        .serve(socket)
-        .await
-        .map_err(|e| turaes_core::Error::Internal(format!("gRPC server: {e}")))
+    let tls = grpc.tls_enabled();
+    // Load TLS material before binding: a bad cert must stop the listener,
+    // never fall back to plaintext.
+    let tls_cfg = if tls {
+        Some(crate::grpc_tls::server_config(
+            &grpc.tls_cert,
+            &grpc.tls_key,
+        )?)
+    } else {
+        if let Some(warning) = grpc.plaintext_exposure() {
+            tracing::warn!("SECURITY: {warning}");
+        }
+        None
+    };
+    let router = tonic::transport::Server::builder()
+        .http2_keepalive_interval(Some(KEEPALIVE))
+        .http2_keepalive_timeout(Some(KEEPALIVE_WAIT))
+        .add_service(ControlServer::new(ControlService::new(state)));
+    tracing::info!(%addr, tls, "gRPC control listening");
+    let result = match tls_cfg {
+        Some(cfg) => {
+            let listener = tokio::net::TcpListener::bind(socket)
+                .await
+                .map_err(|e| turaes_core::Error::Config(format!("gRPC bind {addr}: {e}")))?;
+            router
+                .serve_with_incoming(crate::grpc_tls::incoming(listener, cfg))
+                .await
+        }
+        None => router.serve(socket).await,
+    };
+    result.map_err(|e| turaes_core::Error::Internal(format!("gRPC server: {e}")))
+}
+
+/// Dial the control plane. `https://` endpoints use TLS, trusting the public
+/// web PKI plus `ca_path` (a PEM bundle, for a private or self-signed CA).
+pub async fn connect(
+    url: &str,
+    ca_path: Option<&str>,
+) -> turaes_core::Result<pb::control_client::ControlClient<tonic::transport::Channel>> {
+    use tonic::transport::Endpoint;
+
+    let fail = |e: &dyn std::fmt::Display| {
+        turaes_core::Error::Internal(format!("failed to connect to {url}: {e}"))
+    };
+    let endpoint = Endpoint::from_shared(url.to_string())
+        .map_err(|e| fail(&e))?
+        .http2_keep_alive_interval(KEEPALIVE)
+        .keep_alive_timeout(KEEPALIVE_WAIT);
+    let ca_path = ca_path.filter(|p| !p.is_empty());
+    let channel = if url.starts_with("https://") {
+        let cfg = crate::grpc_tls::client_config(ca_path)?;
+        endpoint
+            .connect_with_connector(crate::grpc_tls::connector(cfg))
+            .await
+            .map_err(|e| fail(&e))?
+    } else {
+        if ca_path.is_some() {
+            tracing::warn!(%url, "TURAES_CONTROL_CA is set but the control URL is not https://; ignoring it");
+        }
+        endpoint.connect().await.map_err(|e| fail(&e))?
+    };
+    Ok(pb::control_client::ControlClient::new(channel))
 }

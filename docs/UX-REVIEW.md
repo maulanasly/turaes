@@ -20,11 +20,28 @@ barely surfaced.
   server detail with agent status, Bootstrap/Validate in-UI.
 - Lifecycle in scope: stop/start/restart/delete/edit + domain aliases.
 - Light mode now.
-- Palette: graphite dark surfaces, warm-paper light surfaces (`#fef9ef`);
-  lagoon primary (`#227c9d`, `#1f7594` on light), teal links/CPU/visits
-  (`#17c3b2`, darkened `#0e6b7a`/`#0b6b52` on light), sand warnings
-  (`#ffcb77` dark / `#8a4b08` light), coral danger (`#fe6d73` dark / `#c62828`
-  light), green ok kept, purple mem kept for CPU/MEM separation.
+- Palette: the turaes is a cicada that is silent through the day and loud at
+  dawn and dusk. **Dark is dusk** (blue-hour surfaces `#111827` / `#192233`, warm
+  text `#f5eee6`), **light is dawn** (mist `#e9eef6`, near-white panels).
+
+  | Token | Dusk | Dawn | Use |
+  |---|---|---|---|
+  | `--signal` | `#ff9248` | `#bd4a08` | the sun: main action, "you are here" |
+  | `--accent` | `#8fb8ff` | `#1d55bf` | sky: links, focus, work in progress |
+  | `--ok` | `#93dba0` | `#1b7a4b` | healthy |
+  | `--warn` | `#ffe07a` | `#7a5600` | warning |
+  | `--bad` | `#fb6a8c` | `#960f3c` | failure, destructive |
+  | `--cpu` / `--mem` / `--visits` | `#5f9bf7` / `#d9b3f5` / `#45bfb0` | `#1a4fb5` / `#8a4fb5` / `#0a766c` | telemetry |
+
+- Quiet by default: `--signal` never marks filters, repeated row actions or
+  status. Healthy badges have a neutral outline; only states that need a person
+  get a coloured outline and fill. Deploying and queued are blue, not a warning.
+- The horizon gradient appears on the sign-in page only, where there is no data
+  to compete with.
+- `tests/frontend/contrast.test.mjs` enforces AA contrast and keeps ok, warn and
+  bad apart for normal, protanopic and deuteranopic vision.
+- The existing blue brand assets remain unchanged by explicit direction;
+  palette changes apply to interface tokens and the maintenance page only.
 - Brand lockup: icon-only `turaes-web-assets` favicon PNG (single blue set for
   both themes) + lowercase "turaes" wordmark; square PNG favicon/touch sizes
   copied verbatim (`16/32/48/192/512`, dark/light identical). The full
@@ -53,7 +70,11 @@ barely surfaced.
 | Route | View |
 |---|---|
 | `#/apps` | Applications |
-| `#/apps/:id/:tab` | App detail — `overview` / `deployments` / `environment` / `logs` / `settings` |
+| `#/apps/new` | Create wizard (`?template=<slug>` prefills it; the draft survives Back/Forward in memory) |
+| `#/apps/:id/:tab` | App detail — `overview` / `logs` / `deployments` / `activity` / `environment` / `settings` |
+| `#/alerts` | Firing and resolved alerts, with manual resolve |
+| `#/apps/:id/settings/:section` | Settings sections: `general` (no segment), `web`, `builds`, `backups`, `delete` |
+| `#/catalog` | Opens the create wizard; the Catalog page was removed |
 | `#/servers` | Servers |
 | `#/servers/:id` | Server detail (agent status + its apps) |
 
@@ -70,7 +91,7 @@ Hand-rolled hash router (`lib/router.js`), deep-link/back/refresh safe.
 - **Recognition over recall:** server names not ids; runtime/placement as
   selects; copyable build ids.
 - **A11y (WCAG 2.1 AA):** interactive rows as `<a>`/`<button>`, `:focus-visible`,
-  `role="tablist"`, charts with `role="img"` + `<title>`/hidden table, status
+  app sections as links with `aria-current`, charts with `role="img"` + `<title>`/hidden table, status
   text+icon+colour, ≥12px text.
 
 ## Phases
@@ -84,11 +105,16 @@ Hand-rolled hash router (`lib/router.js`), deep-link/back/refresh safe.
 | **UX-P3 guided forms** | stepped create wizard (workload → process → placement → review), review-before-create summary, plain-language native-process constraints, field-linked API errors, workload-specific lifecycle consequences, manifest-managed launch settings labeled explicitly | ✅ |
 | **UX-P5 workflow preflight** | server preflight on Review + recheck before submit, multi-error inline mapping, advanced launch (argv/workdir) in wizard and Settings with tri-state PATCH parity, queued-deployment polling, dashboard/manifest launch parity | ✅ |
 | **UX-P4 mobile & a11y** | nav disclosure focus/Escape, scrollable key-value tables, route/tab focus restore, toast live-region severity, skeleton `role=status`, 44px tap targets, AA contrast tokens enforced by `tests/frontend/contrast.test.mjs` | ✅ |
-| **UX-1 control room** | indigo primary actions (cyan reserved for links/telemetry), amber warnings, identity typography + status strips/resource rows/timelines, global org switcher + fleet summary + labeled health, grouped nav (Operate/Access/System), app attention filter + server grouping, app header with last deploy + grouped tabs + activity preview, server fleet strip, guided create form | ✅ |
+| **UX-1 control room** | indigo primary actions (cyan reserved for links/telemetry), amber warnings (palette since replaced by UX-9), identity typography + status strips/resource rows/timelines, global org switcher + fleet summary + labeled health, grouped nav (Operate/Access/System), app attention filter + server grouping, app header with last deploy + grouped tabs + activity preview, server fleet strip, guided create form | ✅ |
 | **UX-2 polish** | mobile nav disclosure, 44px coarse-pointer targets, skip link, focus-into-view on route change | ✅ |
 | **UX-3 responsive tables** | stacked resource rows (`data-label`) for all data tables under 640px, headers kept for AT | ✅ |
 | **UX-6 nav clarity** | grouped nav clusters with labeled sections + dividers, permission-aware Servers/Tokens links, fleet summary as Servers link with unavailable state, mobile menu ordered below brand row | ✅ |
 | **UX-7 nav flattening** | flat primary nav (Applications + Servers, alert badge) with Organization/Tokens/About in an avatar account menu; single fleet status pill (API-down wins); org switcher with labeled `slug — role`; SVG theme icon with `aria-pressed`; explicit nav hover/active; controls stay on the top row on mobile | 🔄 |
+| **UX-8 flow & navigation** | settings edits survive polls and validation errors; failed refreshes keep the last data with a note; app/server/alert lists poll; URL-driven time range; `#/apps/new` and `#/alerts` routes; one-line alert banner; controls follow role and app state; next-step prompts (first deploy, env change, new server); server actions moved to server detail; no page overflow at 390px | ✅ |
+| **UX-9 dusk and dawn** | palette from the turaes, one accent per screen, severity-coloured alert count, quiet healthy badges, neutral filters and row actions, sign-in horizon, icon halo and Deployments row lines fixed | ✅ |
+| **UX-10 navigation fixes** | forms on an app's page ask before unsaved edits are lost (`data-unsaved`, `lib/unsaved.js`), all six app tabs visible on phones, shorter app header, routes as links, names first in page titles, attention filter kept, arrow keys in the account menu, server load above its apps | ✅ |
+| **UX-11 simpler layout** | Catalog removed (its app list repeated Applications, its templates repeated the wizard's first step), Settings split into sections with their own links, buttons that say what they turn on | ✅ |
+| **UX-12 logs everywhere** | the Logs tab shows apps on other servers too; when there are no lines it says why and keeps trying | ✅ |
 
 ## Parked backlog (deferred deliberately, not forgotten)
 

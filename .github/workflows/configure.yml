@@ -13,39 +13,65 @@ name: Configure
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   github-oauth:
     name: github oauth
     runs-on: ubuntu-latest
     environment: production
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # Unguessable, exclusively created 0700 dir: the helper runs as root,
+      # so it must not pass through a fixed world-writable /tmp path.
+      - name: Choose a private staging dir
+        id: stage
+        run: echo "dir=/tmp/turaes-configure-$(openssl rand -hex 16)" >> "$GITHUB_OUTPUT"
+      - name: Create the staging dir on the server
+        uses: appleboy/ssh-action@7eaf76671a0d7eec5d98ee897acda4f968735a17 # v1.2.0
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          envs: STAGE
+          script: |
+            set -e
+            (umask 077 && mkdir "$STAGE")
+        env:
+          STAGE: ${{ steps.stage.outputs.dir }}
       - name: Copy helper to the server
-        uses: appleboy/scp-action@v0.1.7
+        uses: appleboy/scp-action@917f8b81dfc1ccd331fef9e2d61bdc6c8be94634 # v0.1.7
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
           source: deploy/set-github-oauth.sh
-          target: /tmp
+          target: ${{ steps.stage.outputs.dir }}
+          # The intermediate tarball lands here too (the plugin concatenates,
+          # hence the trailing slash), so nothing touches a shared path.
+          tar_tmp_path: ${{ steps.stage.outputs.dir }}/
           strip_components: 1
       - name: Apply OAuth config and restart
-        uses: appleboy/ssh-action@v1.2.0
+        uses: appleboy/ssh-action@7eaf76671a0d7eec5d98ee897acda4f968735a17 # v1.2.0
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
-          envs: GH_ID,GH_SECRET,GH_IDS
+          envs: GH_ID,GH_SECRET,GH_IDS,STAGE
           script: |
             set -e
-            bash /tmp/set-github-oauth.sh \
+            trap 'rm -rf "$STAGE"' EXIT
+            [ -d "$STAGE" ] && [ ! -L "$STAGE" ] && [ -O "$STAGE" ] || { echo "staging dir tampered"; exit 1; }
+            # The secret goes in on stdin: argv is visible to every user via ps.
+            printf '%s' "$GH_SECRET" | bash "$STAGE/set-github-oauth.sh" \
               --client-id "$GH_ID" \
-              --client-secret "$GH_SECRET" \
+              --client-secret-stdin \
               --allowed-ids "$GH_IDS"
-            rm -f /tmp/set-github-oauth.sh
             echo "login redirect check:"
             curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8787/auth/login || true
         env:
           GH_ID: ${{ secrets.TURAES_GITHUB_CLIENT_ID }}
           GH_SECRET: ${{ secrets.SECRET || secrets.TURAES_GITHUB_CLIENT_SECRET }}
           GH_IDS: ${{ secrets.ALLOWED_GITHUB_IDS || secrets.TURAES_ALLOWED_GITHUB_IDS }}
+          STAGE: ${{ steps.stage.outputs.dir }}

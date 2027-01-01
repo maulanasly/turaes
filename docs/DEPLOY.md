@@ -60,8 +60,9 @@ gh workflow run configure.yml      # writes env from secrets + restarts turaes
 
 (The workflow also accepts the legacy aliases `SECRET` and
 `ALLOWED_GITHUB_IDS`; prefer the `TURAES_*` names for new setups, or run
-`sudo bash deploy/set-github-oauth.sh --client-id … --client-secret … --allowed-ids …`
-directly on the box.)
+`printf '%s' "$SECRET" | sudo bash deploy/set-github-oauth.sh --client-id … --client-secret-stdin --allowed-ids …`
+directly on the box. The secret is read from stdin or `TURAES_GITHUB_CLIENT_SECRET`;
+passing it as `--client-secret <value>` is refused because argv is visible in `ps`.)
 
 The OAuth App's **Authorization callback URL must be exactly**
 `https://turaes.rayakala.ink/auth/callback`. Allowed ids are numeric GitHub
@@ -175,12 +176,84 @@ with nginx during migration.
 ```bash
 TURAES_RUNTIME_DRIVER=systemd      # or proc
 TURAES_UNIT_DIR=/etc/systemd/system
-TURAES_BIN_DIR=/usr/local/bin
+TURAES_BIN_DIR=/var/lib/turaes/bin  # app binaries; never a PATH dir
 TURAES_STATE_DIR=/var/lib
 TURAES_ENV_DIR=/etc
 ```
 
 Use `proc` to run turaes as a non-root user (no systemd unit generation).
+
+App binaries install to `{TURAES_BIN_DIR}/{app}`. Keep that directory off
+`PATH`: the control plane runs as root, so an app named after a system tool
+(or `turaes` itself) installed into `/usr/local/bin` would shadow it.
+`turaes doctor` fails `bin.off_path` when it is. Each app runs as a system
+account named after it, created with `--home-dir {STATE_DIR}/{app}` and the
+comment `turaes app {app}`; a deploy refuses to reuse any other existing
+account (`service user '<name>' already exists and is not managed by
+turaes`). To adopt an account you created by hand, set its comment:
+`sudo usermod -c "turaes app <app>" <user>`.
+
+### Fleet channel (gRPC, multi-node)
+
+```bash
+TURAES_GRPC_ENABLED=true
+TURAES_GRPC_PORT=9443
+TURAES_AGENT_JOIN_TOKEN=$(openssl rand -hex 32)   # agents: Register
+TURAES_EDGE_TOKEN=$(openssl rand -hex 32)         # edges: EdgeRoutes/EdgeCerts
+```
+
+The two secrets are deliberately separate. Every worker holds the join token,
+and the edge RPCs return every TLS private key, so the join token is never
+accepted for them. An empty `TURAES_EDGE_TOKEN`, or one equal to the join
+token, disables the edge RPCs. Set the same `TURAES_EDGE_TOKEN` in the edge's
+`/etc/turaes/edge.env`.
+
+The join token only admits *new* nodes. A server name that already has an
+agent re-registers only with that agent's current token, which the agent keeps
+in `/var/lib/turaes/agent.token` (`TURAES_AGENT_TOKEN_FILE`).
+`turaes server bootstrap` resets the binding for you; after reinstalling a
+node by hand run `turaes server reset-agent <name>` first. An agent whose token
+is rejected exits, and systemd restarts it to register again.
+
+An agent records the apps it installed in `agent.apps.json` next to the token.
+When an app is deleted or moved to another server, the agent stops it and
+removes its unit, binary and env file at the next poll; the app's state
+directory stays. An agent that registers as a new server, for example after the
+control plane was rebuilt, leaves earlier apps running and no longer manages
+them.
+
+Deploy, rollback, stop, start and restart reach a worker the same way: the
+control plane stores what it wants and the agent acts at its next poll, so the
+dashboard shows the result a little later. A stopped app stays stopped when the
+worker reboots, as it does on the control plane's own host. Changed variables and resource limits apply at the next deploy,
+which may be of the same build. Update agents together with the control plane:
+an older agent ignores stop, start and restart, and sends no logs.
+
+The Logs tab also works for apps on workers. The agent keeps a connection open
+to the control plane and sends an app's lines over it only while somebody has
+the tab open. The control plane passes them on and stores nothing.
+
+#### Transport security
+
+gRPC binds `0.0.0.0` by default so existing fleets keep working, but it then
+carries the join/edge tokens, decrypted app env and every TLS private key in
+plaintext. Either bind it to the private (VPC) interface only
+(`TURAES_GRPC_HOST=10.0.0.2`, with the security group scoped to the VPC), or
+serve it over TLS:
+
+```bash
+TURAES_GRPC_TLS_CERT=/etc/turaes/grpc/fullchain.pem
+TURAES_GRPC_TLS_KEY=/etc/turaes/grpc/privkey.pem
+```
+
+With TLS on, agents and edges dial `https://<control>:9443`
+(`TURAES_CONTROL_URL`) and `turaes server bootstrap` writes `https://` into
+`agent.env`. A certificate from a public CA works as-is; for a private or
+self-signed CA set `TURAES_CONTROL_CA=/etc/turaes/control-ca.pem` on the
+agent/edge (bootstrap does not distribute the CA yet, so add it to
+`agent.env` after bootstrapping). turaes logs a `SECURITY` warning at startup
+and `turaes doctor` reports `check.grpc.tls` with a warning whenever gRPC is
+plaintext on a non-loopback address.
 
 ## 4. TLS with certbot
 
@@ -298,7 +371,14 @@ systemctl status beruang-a beruang-b   # slots; one is active
 turaes app show beruang                # status + cpu/mem/visitors/health
 curl -s 127.0.0.1:8000/health         # base port (slot A when active)
 curl -sk https://beruang.turaes.rayakala.ink/health
+turaes doctor                           # disk reserve, cert expiry, timer activation
 ```
+
+`doctor` checks free space (512 MiB reserve) on the DB, backup and artifact
+filesystems, expiry for every live certbot `fullchain.pem` (30-day warning in
+the detail; expired or malformed certs fail), and activation of the backup,
+cert and GC timers on Linux/systemd. Timer checks report activation only, not
+the last service-run result.
 
 The generated unit matches the fleet's hardened shape (`ProtectSystem=strict`,
 `NoNewPrivileges`, `Restart=always`, `ReadWritePaths=/var/lib/beruang`).
@@ -338,13 +418,183 @@ tar czf /var/backups/turaes-state-$(date +%F).tgz /var/lib/turaes  # state root
 ```
 
 Copy snapshots off the box for real DR (a host loss still takes everything
-with it). To restore:
+with it); [R2](#cloudflare-r2-off-server-copies) does this for you. To restore:
 
 ```bash
 systemctl stop turaes
 turaes restore /var/lib/turaes/backups/turaes-<timestamp>.db --force
 systemctl start turaes
 ```
+
+### Cloudflare R2 (off-server copies)
+
+Optional. Keeps a copy of every deployed or released artifact and of the nightly
+snapshots in a Cloudflare R2 bucket.
+
+1. Create a **private** bucket, then an R2 API token with *Object Read & Write*
+   limited to that bucket.
+2. Add to `/etc/turaes/turaes.env` and restart turaes:
+
+   ```bash
+   TURAES_R2_ENDPOINT=https://<account id>.r2.cloudflarestorage.com
+   TURAES_R2_BUCKET=<bucket>
+   TURAES_R2_ACCESS_KEY_ID=...
+   TURAES_R2_SECRET_ACCESS_KEY=...
+   ```
+
+3. Check it: `turaes doctor` lists, writes and deletes a test object (`check.r2`).
+
+How it behaves:
+
+- **Uploads run in the background**, about once a minute. Pushes and deploys do
+  not wait for R2. Existing artifacts are uploaded after the first start.
+  Repeated failures raise the `r2.sync` alert.
+- **Local copies unused for `TURAES_R2_CACHE_DAYS`** (default 30, `0` = never)
+  are deleted once R2 confirms it has them. A later deploy or rollback downloads
+  the build again and verifies its hash. If R2 is down at that moment, that one
+  deploy fails; running apps are not affected.
+- **Agents still download through turaes**, so worker nodes need no R2 keys.
+- **`turaes gc`** also deletes unreferenced artifacts from R2.
+- **Backups**: the newest `TURAES_R2_BACKUP_RETAIN` (default 14) nightly and
+  manual snapshots. Pre-migration snapshots stay local.
+- **One prefix per install.** Two installs sharing `TURAES_R2_PREFIX` would
+  delete each other's files.
+
+Restore after losing the server (install turaes, set the same env file, then):
+
+```bash
+systemctl stop turaes
+turaes backup --list-remote
+turaes restore r2:latest --force      # or r2:turaes-<timestamp>.db
+systemctl start turaes
+```
+
+Keep `TURAES_JWT_SECRET` somewhere outside the server **and** outside the
+bucket. Snapshots hold app variables encrypted with it, and they cannot be read
+without it.
+
+### Build store (deploy on every merge)
+
+For a control plane that CI cannot reach. `turaes builds` runs on any public
+host, CI uploads to it, and the control plane asks it for new builds once a
+minute.
+
+1. On the public host: put the turaes binary in `/usr/local/bin`, fill in
+   `/etc/turaes/builds.env` from `deploy/builds.env.example`, install
+   `deploy/turaes-builds.service`, and put `deploy/nginx-builds.conf` in front.
+2. In the dashboard, create the app with **Builds from GitHub**, or turn that on
+   under Settings, Builds for an existing app. The store's read token is asked for once.
+   The same on the command line: `turaes app follow <app> --url https://builds.example.com
+   --token-file <file>`. Without options it shows the last result; `--off` stops.
+3. In the app's repository, a workflow with `permissions: id-token: write`:
+
+   ```bash
+   token=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+     "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://builds.example.com" | jq -r .value)
+   curl -fsS -T ./myapp -H "Authorization: Bearer $token" \
+     -H "x-sha256: $(sha256sum myapp | cut -d' ' -f1)" https://builds.example.com/v1/myapp
+   ```
+
+CI stores no secret: GitHub signs who is asking, and only the configured
+repository, branch and workflow file are accepted. The store keeps the newest 20
+builds per app and cannot deploy anything itself.
+
+With an admin key, the dashboard sets which repository uploads each app. Put the
+key's hash in `TURAES_BUILDS_ADMIN_TOKEN_SHA256` on the store, restart it, and
+enter the key once in the form, or run `turaes app follow <app>
+--admin-token-file <file>` for an app that already follows the store.
+
+- The list is kept in `sources.json` in the store's data directory. Entries in
+  `TURAES_BUILDS_SOURCES` win and can only be changed on the host.
+- Removing an app, or stopping its builds, ends its uploads and deletes its
+  builds from the store. So does choosing another workflow, because GitHub
+  numbers the runs of each workflow separately.
+- Whoever has the key can choose what gets deployed to every app in the store.
+  turaes keeps it encrypted and only operators can use it.
+
+For an app that follows a store, **Deploy** (and `turaes app deploy`) repeats the
+build in use with the current variables and limits. To run another build, choose
+it on the Deployments tab.
+
+Each build gets one attempt. If a worker reports that it does not answer its
+health check, the previous build is deployed again. Database changes a build
+made are not undone. Builds do not start an app that was stopped; the newest one
+is deployed after it is started again.
+
+### Backups of an app's database
+
+For an app with a SQLite database on a server with an agent: turn it on under
+Settings, Backups. The agent copies the database while the app runs
+(`VACUUM INTO`, as the app's own user), checks the copy and compresses it.
+
+- **When:** on a schedule (simple choices, or up to 4 cron lines in a time zone
+  of your choice), with **Back up now**, and before each new build. If that last
+  copy fails, the build is not deployed and the running one stays.
+- **The agent keeps the time.** Copies go on while the control plane is away. If
+  the server was off, one copy makes up for all missed runs.
+- **On the server:** `app-backups/<app>` next to the agent's token file (usually
+  `/var/lib/turaes/app-backups/<app>`), readable by root only.
+- **In R2:** the control plane uploads them to `apps/<app>/`. The server has no
+  R2 key, and the control plane takes only copies newer than those it has, so a
+  broken-into server cannot delete or replace earlier ones.
+- **Encryption** of the R2 copies is optional and off. Make a key pair with
+  `age-keygen -o backup-key.txt`, enter the public key under Advanced, and keep
+  the file away from the servers. Without it the copies cannot be opened. The
+  copies on the server are not encrypted.
+- Only the database is copied, not other files of the app.
+- An overdue backup, or copies that do not reach R2 for 6 hours, raise an alert.
+- Deleting the app, or stopping its backups, deletes no copies.
+
+#### Restore an app's database
+
+1. Get a copy. On the app's server they are in the directory above. From R2, on
+   the control plane with its settings loaded:
+
+   ```bash
+   set -a; . /etc/turaes/turaes.env; set +a
+   turaes app backups myapp                                  # list
+   turaes app backups myapp --get latest --to /root/copy.gz  # or a name
+   ```
+
+   If the name ends in `.age`, decrypt it where the private key is:
+   `age -d -i backup-key.txt -o copy.gz copy.gz.age`.
+2. Stop the app in the dashboard.
+3. On the app's server, keep the current files and put the copy in place:
+
+   ```bash
+   cd /var/lib/myapp
+   mkdir -m 700 before-restore && mv data.db* before-restore/
+   gunzip -c /root/copy.gz > data.db
+   chown myapp:myapp data.db && chmod 600 data.db
+   ```
+
+   Moving the `-wal` and `-shm` files too is essential: left behind, they would
+   damage the restored database.
+4. Start the app, check it, then delete `before-restore`.
+
+### Web addresses on workers (nginx + certbot)
+
+For an app on a server with an agent, turaes can set up the site itself: tick
+**Set up nginx and HTTPS for this domain** when creating the app, or turn it on
+under Settings, Web address. The server needs nginx (with `sites-enabled`) and
+certbot; its certbot timer renews the certificates.
+
+Once the app is healthy, the agent checks that the domain reaches the server,
+gets the certificate and writes `/etc/nginx/sites-enabled/turaes-app-<name>.conf`.
+
+- It only writes that file. A domain that another site already uses is refused,
+  and a configuration nginx does not accept is rolled back.
+- A file edited by hand is left alone until someone presses
+  **Restore**.
+- After a failed certificate the agent waits 15 minutes, then 1 hour, then 6.
+- Set `TURAES_AGENT_PUBLIC_ADDRESS` in `/etc/turaes/agent.env` (ansible:
+  `turaes_public_address`, by default the address it connects to) so the dashboard can name the DNS record a new
+  domain needs.
+- The server's page lists every nginx site on it, also those set up by hand
+  (names, ports and certificate dates only). A certificate with less than 14
+  days left raises an alert, because certbot should have renewed it by then.
+- To go back to an agent without this feature, just replace the binary. The
+  sites and their renewals keep working.
 
 ### Rotate the platform secret
 
@@ -388,9 +638,10 @@ the proxy's dashboard route. Every response carries `nosniff` / `DENY` /
 same-origin-referrer headers (+HSTS on https origins); cookie-authed mutations
 require a JSON content type (CSRF); `/auth/*` is capped at 60 req/min and
 mutating `/api/*` at 600 req/min globally (`429` + `Retry-After`); handlers
-time out at 120s. The systemd unit confines the filesystem to
-`/var/lib/turaes`, `/etc` and `/usr/local/bin` with device/namespace lockdown
-— extend `ReadWritePaths` if the `[runtime]` dirs move.
+time out at 120s. The systemd unit confines writes to `/var/lib` (state,
+artifacts, app binaries) and `/etc` (units, env files, and the passwd/shadow
+files `useradd` rewrites) with device/namespace lockdown; `/usr/local/bin` is
+read-only to it. Extend `ReadWritePaths` if the `[runtime]` dirs move.
 
 ### Upgrade
 
@@ -398,6 +649,13 @@ time out at 120s. The systemd unit confines the filesystem to
 sudo install -m 0755 target/release/turaes /usr/local/bin/turaes
 sudo systemctl restart turaes      # migrations run on boot
 ```
+
+Hosts whose env file still sets `TURAES_BIN_DIR=/usr/local/bin` must move it
+(`install.sh` and the Ansible role rewrite that exact value): the unit no
+longer lets turaes write `/usr/local/bin`, so deploys there fail with EROFS.
+Set `TURAES_BIN_DIR=/var/lib/turaes/bin`, restart turaes, then redeploy each
+app so its unit points at the new path. The old copies in `/usr/local/bin`
+are not removed automatically; delete them once every app is redeployed.
 
 ### Rollback an app
 

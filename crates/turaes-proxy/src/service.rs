@@ -186,9 +186,15 @@ mod pingora_impl {
                         return;
                     }
                 }
+                // SNI presented but unknown: refuse rather than serve the
+                // dashboard certificate. Leaving the certificate unset fails
+                // the handshake, so scanners and misdirected clients cannot
+                // habituate to name mismatches.
+                return;
             }
 
-            // Fall back to the default (dashboard) certificate, reloading on change.
+            // No SNI (legacy clients, direct IP): fall back to the default
+            // (dashboard) certificate, reloading on change.
             let mut default = self.default.lock().unwrap();
             let paths = self.certs.paths(&self.default_host);
             let mtime = std::fs::metadata(&paths.fullchain)
@@ -274,10 +280,14 @@ mod pingora_impl {
 
             let (host, path) = {
                 let req = session.req_header();
+                // HTTP/1.1 carries `Host`; HTTP/2 exposes the host via the URI
+                // authority (`:authority`) instead — same fallback as
+                // `upstream_peer`, or parked hosts are invisible over H2.
                 let host = req
                     .headers
                     .get(http::header::HOST)
                     .and_then(|v| v.to_str().ok())
+                    .or_else(|| req.uri.host())
                     .unwrap_or_default()
                     .to_string();
                 let path = req

@@ -505,6 +505,8 @@ pub async fn apply_manifest(
         .await;
     }
 
+    crate::routes::app_validation::ensure_name_installable(state, &manifest.name, &server_id, true)
+        .await?;
     // New apps cannot gate first: `secrets set` needs the app to exist. Gate
     // against the empty store for dry-run previews (a miss still aborts).
     if dry_run {
@@ -524,8 +526,8 @@ pub async fn apply_manifest(
         "INSERT INTO applications \
          (id, org_id, name, description, binary_path, args, port, health_path, metrics_path, domain, \
           server_id, runtime, auto_restart, mem_limit_mb, cpu_quota_pct, kind, command, workdir, \
-          publish_dir, status, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'stopped', datetime('now'), datetime('now')) \
+          publish_dir, status, desired_state, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'stopped', 'stopped', datetime('now'), datetime('now')) \
          RETURNING *",
     )
     .bind(&id)

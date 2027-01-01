@@ -59,6 +59,9 @@ pub struct Config {
     /// SQLite backup settings.
     #[serde(default)]
     pub backup: BackupConfig,
+    /// Cloudflare R2 copy of artifacts and backups.
+    #[serde(default)]
+    pub r2: R2Config,
     /// gRPC control-plane (agent/edge channel) settings.
     #[serde(default)]
     pub grpc: GrpcConfig,
@@ -79,6 +82,44 @@ pub struct GrpcConfig {
     /// Bind port.
     #[serde(default = "default_grpc_port")]
     pub port: u16,
+    /// PEM certificate chain for serving gRPC over TLS. Set together with
+    /// `tls_key`; both empty means plaintext.
+    #[serde(default)]
+    pub tls_cert: String,
+    /// PEM private key matching `tls_cert`.
+    #[serde(default)]
+    pub tls_key: String,
+}
+
+impl GrpcConfig {
+    /// Whether the gRPC listener serves TLS.
+    pub fn tls_enabled(&self) -> bool {
+        !self.tls_cert.is_empty() && !self.tls_key.is_empty()
+    }
+
+    /// Whether the bind host only accepts local connections.
+    pub fn is_loopback(&self) -> bool {
+        let host = self.host.trim_start_matches('[').trim_end_matches(']');
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    }
+
+    /// Warning text when join tokens, decrypted app env and TLS private keys
+    /// would cross the network in plaintext; `None` when the listener is off,
+    /// TLS-protected, or loopback-only.
+    pub fn plaintext_exposure(&self) -> Option<String> {
+        if !self.enabled || self.tls_enabled() || self.is_loopback() {
+            return None;
+        }
+        Some(format!(
+            "gRPC control channel on {}:{} is plaintext: join/edge tokens, app secrets and TLS \
+             private keys cross the network unencrypted. Set TURAES_GRPC_TLS_CERT and \
+             TURAES_GRPC_TLS_KEY, or bind TURAES_GRPC_HOST to a private interface only",
+            self.host, self.port
+        ))
+    }
 }
 
 fn default_grpc_host() -> String {
@@ -94,6 +135,11 @@ pub struct AgentConfig {
     /// Shared secret an agent presents to `Register`.
     #[serde(default)]
     pub join_token: String,
+    /// Secret an edge presents to `EdgeRoutes`/`EdgeCerts`. Separate from the
+    /// join token because edges receive every TLS private key; a worker node
+    /// must not be able to fetch them. Empty disables the edge RPCs.
+    #[serde(default)]
+    pub edge_token: String,
 }
 
 /// HTTP listener for the dashboard and API.
@@ -269,6 +315,133 @@ impl Default for BackupConfig {
     }
 }
 
+/// Cloudflare R2 storage for artifacts and backups. Off until `endpoint`,
+/// `bucket` and both keys are set.
+#[derive(Clone, Deserialize)]
+pub struct R2Config {
+    /// S3 API endpoint, `https://<account id>.r2.cloudflarestorage.com`.
+    #[serde(default)]
+    pub endpoint: String,
+    /// Bucket name.
+    #[serde(default)]
+    pub bucket: String,
+    /// Key prefix. Each turaes install needs its own.
+    #[serde(default = "default_r2_prefix")]
+    pub prefix: String,
+    /// R2 API token access key id.
+    #[serde(default)]
+    pub access_key_id: String,
+    /// R2 API token secret.
+    #[serde(default)]
+    pub secret_access_key: String,
+    /// Drop local artifact copies unused for this many days once R2 has them.
+    /// `0` keeps every local copy.
+    #[serde(default = "default_r2_cache_days")]
+    pub cache_days: u64,
+    /// How many database snapshots to keep in R2.
+    #[serde(default = "default_backup_retain")]
+    pub backup_retain: usize,
+}
+
+impl Default for R2Config {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            bucket: String::new(),
+            prefix: default_r2_prefix(),
+            access_key_id: String::new(),
+            secret_access_key: String::new(),
+            cache_days: default_r2_cache_days(),
+            backup_retain: default_backup_retain(),
+        }
+    }
+}
+
+// Written by hand so a debug print of the config can never show the secret.
+impl std::fmt::Debug for R2Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("R2Config")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .field("cache_days", &self.cache_days)
+            .field("backup_retain", &self.backup_retain)
+            .finish_non_exhaustive()
+    }
+}
+
+impl R2Config {
+    /// Whether R2 is configured.
+    pub fn enabled(&self) -> bool {
+        !self.endpoint.is_empty()
+    }
+
+    fn validate(&self) -> Result<()> {
+        let required = [
+            ("TURAES_R2_ENDPOINT", &self.endpoint),
+            ("TURAES_R2_BUCKET", &self.bucket),
+            ("TURAES_R2_ACCESS_KEY_ID", &self.access_key_id),
+            ("TURAES_R2_SECRET_ACCESS_KEY", &self.secret_access_key),
+        ];
+        let missing: Vec<&str> = required
+            .iter()
+            .filter(|(_, v)| v.is_empty())
+            .map(|(k, _)| *k)
+            .collect();
+        if missing.len() == required.len() {
+            return Ok(());
+        }
+        if !missing.is_empty() {
+            return Err(Error::Config(format!(
+                "R2 is partly configured; also set {}",
+                missing.join(", ")
+            )));
+        }
+        let host = self
+            .endpoint
+            .strip_prefix("https://")
+            .or_else(|| {
+                // Plain http only for a local S3 server used in testing.
+                self.endpoint
+                    .strip_prefix("http://")
+                    .filter(|h| h.starts_with("127.0.0.1") || h.starts_with("localhost"))
+            })
+            .unwrap_or("")
+            .trim_end_matches('/');
+        if host.is_empty() || host.contains(['/', '?', '#', '@']) {
+            return Err(Error::Config(
+                "TURAES_R2_ENDPOINT must look like https://<account id>.r2.cloudflarestorage.com \
+                 (without the bucket name)"
+                    .into(),
+            ));
+        }
+        // These become part of a signed URL path, so nothing that needs escaping.
+        let plain = |s: &str, extra: &str| {
+            s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+        };
+        if !plain(&self.bucket, "-.") {
+            return Err(Error::Config(
+                "TURAES_R2_BUCKET is not a bucket name".into(),
+            ));
+        }
+        if !plain(&self.prefix, "-_/") || self.prefix.contains("//") {
+            return Err(Error::Config(
+                "TURAES_R2_PREFIX may only use letters, digits, '-', '_' and '/'".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn default_r2_prefix() -> String {
+    "turaes".to_string()
+}
+
+fn default_r2_cache_days() -> u64 {
+    30
+}
+
 fn default_backup_dir() -> String {
     "/var/lib/turaes/backups".to_string()
 }
@@ -280,6 +453,20 @@ fn default_backup_retain() -> usize {
 impl Config {
     /// Load configuration: optional file, then environment overrides, then validate.
     pub fn load(path: Option<&Path>) -> Result<Self> {
+        let cfg = Self::read(path)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Load configuration for an agent or edge. They serve no dashboard and
+    /// seal nothing, so they start without a JWT secret or sign-in allowlist.
+    pub fn load_node(path: Option<&Path>) -> Result<Self> {
+        let cfg = Self::read(path)?;
+        cfg.validate_common()?;
+        Ok(cfg)
+    }
+
+    fn read(path: Option<&Path>) -> Result<Self> {
         let mut cfg: Config = match path {
             Some(p) if p.exists() => {
                 let raw = std::fs::read_to_string(p)
@@ -291,7 +478,6 @@ impl Config {
                 .map_err(|e| Error::Config(format!("embedded config invalid: {e}")))?,
         };
         apply_env(&mut cfg)?;
-        cfg.validate()?;
         Ok(cfg)
     }
 
@@ -322,12 +508,25 @@ impl Config {
             }
             tracing::warn!("jwt_secret is shorter than 32 characters; fine for dev only");
         }
+        self.validate_common()
+    }
+
+    /// The checks every role needs, without the dashboard's sign-in gates.
+    fn validate_common(&self) -> Result<()> {
         if !self.auth.allow_insecure_cookies && !self.is_secure_origin() {
             return Err(Error::Config(format!(
                 "APP_ORIGIN '{}' is not https; set allow_insecure_cookies = true to override",
                 self.auth.app_origin
             )));
         }
+        if self.grpc.tls_cert.is_empty() != self.grpc.tls_key.is_empty() {
+            return Err(Error::Config(
+                "grpc.tls_cert and grpc.tls_key must be set together \
+                 (TURAES_GRPC_TLS_CERT / TURAES_GRPC_TLS_KEY)"
+                    .into(),
+            ));
+        }
+        self.r2.validate()?;
         if !matches!(self.runtime.driver.as_str(), "systemd" | "proc") {
             return Err(Error::Config(format!(
                 "runtime.driver must be 'systemd' or 'proc', got '{}'",
@@ -491,6 +690,14 @@ fn apply_env(cfg: &mut Config) -> Result<()> {
     env_str("TURAES_BACKUP_DIR", &mut cfg.backup.dir);
     env_parse("TURAES_BACKUP_RETAIN", &mut cfg.backup.retain);
 
+    env_str("TURAES_R2_ENDPOINT", &mut cfg.r2.endpoint);
+    env_str("TURAES_R2_BUCKET", &mut cfg.r2.bucket);
+    env_str("TURAES_R2_PREFIX", &mut cfg.r2.prefix);
+    env_str("TURAES_R2_ACCESS_KEY_ID", &mut cfg.r2.access_key_id);
+    env_str("TURAES_R2_SECRET_ACCESS_KEY", &mut cfg.r2.secret_access_key);
+    env_parse("TURAES_R2_CACHE_DAYS", &mut cfg.r2.cache_days);
+    env_parse("TURAES_R2_BACKUP_RETAIN", &mut cfg.r2.backup_retain);
+
     env_str("TURAES_ALERT_WEBHOOK_URL", &mut cfg.alerts.webhook_url);
     env_parse(
         "TURAES_ALERT_BACKUP_STALE_HOURS",
@@ -500,7 +707,10 @@ fn apply_env(cfg: &mut Config) -> Result<()> {
     env_bool("TURAES_GRPC_ENABLED", &mut cfg.grpc.enabled);
     env_str("TURAES_GRPC_HOST", &mut cfg.grpc.host);
     env_parse("TURAES_GRPC_PORT", &mut cfg.grpc.port);
+    env_str("TURAES_GRPC_TLS_CERT", &mut cfg.grpc.tls_cert);
+    env_str("TURAES_GRPC_TLS_KEY", &mut cfg.grpc.tls_key);
     env_str("TURAES_AGENT_JOIN_TOKEN", &mut cfg.agent.join_token);
+    env_str("TURAES_EDGE_TOKEN", &mut cfg.agent.edge_token);
 
     Ok(())
 }
@@ -532,6 +742,61 @@ mod tests {
             cfg.callback_url(),
             "https://turaes.example.com/auth/callback"
         );
+    }
+
+    #[test]
+    fn grpc_plaintext_exposure() {
+        let mut g = GrpcConfig {
+            enabled: true,
+            host: "0.0.0.0".into(),
+            port: 9443,
+            ..Default::default()
+        };
+        assert!(g.plaintext_exposure().is_some());
+        for host in ["127.0.0.1", "::1", "[::1]", "localhost"] {
+            g.host = host.into();
+            assert!(g.plaintext_exposure().is_none(), "{host}");
+        }
+        g.host = "10.0.0.2".into();
+        assert!(g.plaintext_exposure().is_some());
+        g.tls_cert = "/c.pem".into();
+        g.tls_key = "/k.pem".into();
+        assert!(g.plaintext_exposure().is_none());
+        g.enabled = false;
+        g.tls_cert.clear();
+        assert!(g.plaintext_exposure().is_none());
+    }
+
+    #[test]
+    fn r2_is_all_or_nothing_and_hides_its_secret() {
+        let mut cfg: Config = toml::from_str(EMBEDDED_DEFAULT).unwrap();
+        assert!(!cfg.r2.enabled());
+        assert!(cfg.validate().is_ok());
+        cfg.r2.endpoint = "https://abc.r2.cloudflarestorage.com".into();
+        cfg.r2.bucket = "builds".into();
+        cfg.r2.access_key_id = "id".into();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("TURAES_R2_SECRET_ACCESS_KEY"), "{err}");
+        cfg.r2.secret_access_key = "hunter2".into();
+        assert!(cfg.validate().is_ok());
+        assert!(!format!("{cfg:?}").contains("hunter2"));
+        for bad in [
+            "http://abc.example.com",
+            "abc.r2.cloudflarestorage.com",
+            "https://abc.r2.cloudflarestorage.com/builds",
+        ] {
+            cfg.r2.endpoint = bad.into();
+            assert!(cfg.validate().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn grpc_tls_requires_cert_and_key() {
+        let mut cfg: Config = toml::from_str(EMBEDDED_DEFAULT).unwrap();
+        cfg.grpc.tls_cert = "/c.pem".into();
+        assert!(cfg.validate().is_err());
+        cfg.grpc.tls_key = "/k.pem".into();
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

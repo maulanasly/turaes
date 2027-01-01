@@ -20,10 +20,12 @@ use crate::grpc::pb;
 pub struct EdgeArgs {
     /// Control-plane gRPC endpoint, e.g. `http://10.0.0.2:9443`.
     pub control: String,
-    /// Shared control token (same secret as the agent join token).
+    /// Edge token (`TURAES_EDGE_TOKEN`), distinct from the agent join token.
     pub token: String,
     /// Route/cert refresh interval, seconds.
     pub interval: u64,
+    /// Extra CA (PEM path) trusted for an https:// control plane.
+    pub control_ca: Option<String>,
 }
 
 /// Start the proxy and poll the control plane for routes + certs.
@@ -37,7 +39,7 @@ pub async fn run(cfg: Arc<Config>, args: EdgeArgs) -> Result<()> {
     // Best-effort: fetch certs before starting the proxy so TLS can come up.
     // Retries briefly if the control plane isn't ready yet.
     for _ in 0..10 {
-        match fetch_certs(&args.control, &args.token).await {
+        match fetch_certs(&args.control, args.control_ca.as_deref(), &args.token).await {
             Ok(certs) if !certs.is_empty() => {
                 write_certs(&cfg.proxy.cert_dir, certs).await;
                 break;
@@ -60,8 +62,7 @@ pub async fn run(cfg: Arc<Config>, args: EdgeArgs) -> Result<()> {
     // Keep serving even if the control plane is temporarily unreachable:
     // reconnect and keep the last published routes/certs.
     loop {
-        let mut client = match pb::control_client::ControlClient::connect(args.control.clone())
-            .await
+        let mut client = match crate::grpc::connect(&args.control, args.control_ca.as_deref()).await
         {
             Ok(client) => client,
             Err(e) => {
@@ -109,10 +110,12 @@ pub async fn run(cfg: Arc<Config>, args: EdgeArgs) -> Result<()> {
     }
 }
 
-async fn fetch_certs(control: &str, token: &str) -> Result<Vec<pb::EdgeCert>> {
-    let mut client = pb::control_client::ControlClient::connect(control.to_string())
-        .await
-        .map_err(|e| turaes_core::Error::Internal(format!("connect {control}: {e}")))?;
+async fn fetch_certs(
+    control: &str,
+    control_ca: Option<&str>,
+    token: &str,
+) -> Result<Vec<pb::EdgeCert>> {
+    let mut client = crate::grpc::connect(control, control_ca).await?;
     fetch_certs_with(&mut client, token).await
 }
 
@@ -148,14 +151,65 @@ async fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             return Ok(());
         }
     }
-    tokio::fs::write(path, bytes).await?;
+    // Atomic with owner-only mode pre-set: the previous write-then-chmod left
+    // private keys world-readable between the two syscalls.
+    let tmp = path.with_extension(format!(
+        "tmp-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(mut perms) = tokio::fs::metadata(path).await.map(|m| m.permissions()) {
-            perms.set_mode(0o600);
-            let _ = tokio::fs::set_permissions(path, perms).await;
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .await?;
+        use tokio::io::AsyncWriteExt;
+        file.write_all(bytes).await?;
+        file.flush().await?;
+        drop(file);
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::fs::write(&tmp, bytes).await?;
+    }
+    tokio::fs::rename(&tmp, path).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_if_changed;
+
+    #[tokio::test]
+    async fn cert_write_is_atomic_and_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("privkey.pem");
+        write_if_changed(&path, b"one").await.unwrap();
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"one");
+        // Idempotent rewrite leaves no temp files behind.
+        write_if_changed(&path, b"one").await.unwrap();
+        write_if_changed(&path, b"two").await.unwrap();
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"two");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = tokio::fs::metadata(&path)
+                .await
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
         }
     }
-    Ok(())
 }

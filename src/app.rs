@@ -15,6 +15,12 @@ use crate::state::AppState;
 
 /// Build the full Axum router.
 pub fn build_router(state: AppState) -> Router {
+    build_router_with_limits(state, security::RateLimiter::defaults())
+}
+
+/// Build the router with explicit rate-limit floors (tests tune these).
+pub fn build_router_with_limits(state: AppState, limiter: security::RateLimiter) -> Router {
+    let limiter = Arc::new(limiter);
     // Tenant-scoped surface, nested under `/api/v1/orgs/{org}`. The `{org}`
     // capture accepts an organization id or slug; every handler enforces a
     // role floor for it (see `authz::authorize_org`).
@@ -27,6 +33,26 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(routes::apps::delete)
                 .patch(routes::apps::update),
         )
+        .route(
+            "/apps/{id}/builds",
+            axum::routing::put(routes::builds::put).delete(routes::builds::delete),
+        )
+        .route(
+            "/apps/{id}/web",
+            axum::routing::put(routes::web::put).delete(routes::web::delete),
+        )
+        .route(
+            "/apps/{id}/backups",
+            get(routes::backups::get)
+                .put(routes::backups::put)
+                .delete(routes::backups::delete),
+        )
+        .route("/apps/{id}/backups/run", post(routes::backups::run))
+        .route("/apps/{id}/backups/offsite", get(routes::backups::offsite))
+        .route("/backups/preview", post(routes::backups::preview))
+        .route("/apps/{id}/web/retry", post(routes::web::retry))
+        .route("/apps/{id}/builds/source", get(routes::builds::source))
+        .route("/build-stores", get(routes::builds::stores))
         .route("/apps/{id}/deploy", post(routes::apps::deploy))
         .route("/apps/{id}/rollback", post(routes::apps::rollback))
         .route("/apps/{id}/stop", post(routes::apps::stop))
@@ -52,6 +78,33 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/deployments/{id}", get(routes::deployments::get))
         .route("/audit", get(routes::audit::list))
+        .route("/catalog", get(routes::catalog::get))
+        .route(
+            "/registry/links",
+            post(routes::registry::create_link).delete(routes::registry::delete_link),
+        )
+        // Raw-bytes upload: disable the repo-wide 2 MiB default; the
+        // handler enforces the 256 MiB registry ceiling while streaming.
+        .route(
+            "/registry/artifacts",
+            post(routes::registry::upload).layer(axum::extract::DefaultBodyLimit::disable()),
+        )
+        .route("/registry/releases", post(routes::registry::create_release))
+        .route(
+            "/registry/artifacts/{hash}",
+            delete(routes::registry::delete_artifact),
+        )
+        .route(
+            "/registry/releases/{id}/promote",
+            post(routes::registry::promote),
+        )
+        .route("/registry/releases/{id}/yank", post(routes::registry::yank))
+        .route("/registry/{app}/links", get(routes::registry::list_links))
+        .route(
+            "/registry/{app}/releases",
+            get(routes::registry::list_releases),
+        )
+        .route("/registry/{app}/resolve", get(routes::registry::resolve))
         .route("/alerts", get(routes::alerts::list))
         .route("/alerts/{id}/resolve", post(routes::alerts::resolve))
         .route("/quota", get(routes::quotas::get).put(routes::quotas::put))
@@ -85,9 +138,17 @@ pub fn build_router(state: AppState) -> Router {
             "/servers/{id}",
             get(routes::servers::get).delete(routes::servers::delete),
         )
+        .route("/servers/{id}/sites", get(routes::sites::list))
         .route("/servers/{id}/stats", get(routes::servers::stats))
         .route("/servers/{id}/validate", post(routes::servers::validate))
         .route("/servers/{id}/bootstrap", post(routes::servers::bootstrap))
+        // Write limiting sits inside auth (layers added later run earlier):
+        // it is keyed by the resolved principal, and requests that fail auth
+        // never reach it, so anonymous traffic cannot drain anyone's bucket.
+        .layer(axum::middleware::from_fn_with_state(
+            limiter.clone(),
+            security::limit_writes,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_auth,
@@ -104,13 +165,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/agent/artifacts/{hash}", get(routes::agent::download))
         .with_state(state.clone());
 
-    // Perimeter, innermost first: CSRF binding, then global rate limits, then
-    // the request timeout. (Layers added later run earlier, so tracing stays
+    // Perimeter, innermost first: CSRF binding, then the sign-in rate limit,
+    // then the request timeout. (Layers added later run earlier, so tracing stays
     // outermost.) Security headers ride on every response, including the
     // dashboard and health checks. HSTS is only emitted for https origins,
     // and without includeSubDomains so sibling hosts are never affected.
     // No CSP: the zero-build UI boots from an inline script by design.
-    let limiter = Arc::new(security::RateLimiter::defaults());
     let mut router = Router::new()
         .nest("/api/v1", api)
         .merge(public)
@@ -118,7 +178,7 @@ pub fn build_router(state: AppState) -> Router {
         .layer(axum::middleware::from_fn(security::csrf))
         .layer(axum::middleware::from_fn_with_state(
             limiter,
-            security::limit,
+            security::limit_auth,
         ))
         .layer(axum::middleware::from_fn(security::timeout))
         .layer(SetResponseHeaderLayer::overriding(

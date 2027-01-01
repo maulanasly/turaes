@@ -28,7 +28,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.94"
 license = "MIT"
 repository = "https://github.com/maulanasly/turaes"
 authors = ["maulanasly"]
@@ -42,6 +42,7 @@ turaes-monitor = { path = "crates/turaes-monitor" }
 # web
 axum = { version = "0.8", features = ["macros", "ws"] }
 axum-extra = { version = "0.10", features = ["cookie"] }
+cookie = { version = "0.18" }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["trace", "cors", "set-header"] }
 http = "1"
@@ -55,10 +56,10 @@ futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
-toml = "0.8"
+toml = "1.2"
 
 # db
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate", "chrono", "uuid"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate", "chrono", "uuid"] }
 
 # errors / logging
 thiserror = "2"
@@ -73,17 +74,24 @@ uuid = { version = "1", features = ["v4", "serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 
 # auth / crypto
-jsonwebtoken = "9"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
-rand = "0.8"
+# rust_crypto: the aws_lc_rs backend would add a cmake/C build to every target.
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+rand = "0.10"
 sha2 = "0.10"
 hkdf = "0.12"
-aes-gcm = "0.10"
-base64 = "0.22"
+hmac = "0.12"
+aes-gcm = "0.11"
+base64 = "0.23"
 urlencoding = "2"
 
 # static assets
-rust-embed = "8"
+# include-exclude: keep design previews (static/preview/) out of the binary.
+rust-embed = { version = "8", features = ["include-exclude"] }
+
+# registry bundle intake (gzip + tar, pure Rust, no system deps)
+flate2 = "1"
+tar = "0.4"
 
 # proxy (optional, enabled in turaes-proxy with the `pingora` feature)
 pingora = "0.9"
@@ -97,6 +105,7 @@ turaes-monitor.workspace = true
 
 axum.workspace = true
 axum-extra.workspace = true
+cookie.workspace = true
 tower.workspace = true
 tower-http.workspace = true
 http.workspace = true
@@ -107,6 +116,7 @@ futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+hmac.workspace = true
 
 sqlx.workspace = true
 
@@ -123,16 +133,34 @@ reqwest.workspace = true
 urlencoding.workspace = true
 
 # gRPC (agent/edge control channel)
-tonic = { version = "0.12", features = ["transport"] }
-prost = "0.13"
+tonic = { version = "0.14", features = ["transport"] }
+tonic-prost = "0.14"
+# gRPC TLS (src/grpc_tls.rs). All already in the tree via reqwest/hyper-rustls;
+# used directly instead of tonic's `tls-*` features.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+webpki-roots = "1"
+hyper-util = { version = "0.1", features = ["tokio"] }
+prost = "0.14"
 
 rust-embed.workspace = true
 
+flate2.workspace = true
+tar.workspace = true
+
+# app backups: cron lines, time zones, optional encryption of the R2 copies
+# jiff only reads the calendar in a zone here; times stay chrono elsewhere
+croner = { version = "5", default-features = false, features = ["std", "jiff"] }
+jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+# legacy: also keys made by the age-keygen that distributions ship today
+age = { version = "0.13", default-features = false, features = ["legacy"] }
+
 [build-dependencies]
-tonic-build = "0.12"
+tonic-prost-build = "0.14"
 protoc-bin-vendored = "3"
 
 [dev-dependencies]
+base64.workspace = true
 tower.workspace = true
 http-body-util = "0.1"
 tempfile = "3"

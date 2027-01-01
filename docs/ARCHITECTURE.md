@@ -50,14 +50,17 @@
 | `turaes-runtime` | `Runtime`/`AppSpec`/`RunState`, `SystemdRuntime`, `ProcRuntime`, `Deployer` + artifact hashing |
 | `turaes-proxy` | `Router`/`RouteTable` (ArcSwap), `CertStore` (certbot layout), Pingora data plane (feature-gated) |
 | `turaes-monitor` | Prometheus text parser, visitor folding, HTTP health `Threshold`, cgroup/`/proc` stats, rollup bucketing |
-| `src/` | CLI (`serve`/`migrate`/`doctor`/`backup`/`restore`/`secrets`/`gc`/`app`/`server`/`apply`/`serve-static`, …), Axum router, OAuth, handlers, embedded static UI |
+| `src/` | R2 copy of artifacts and backups (`r2.rs` client, `remote.rs` sync), build store and its follower (`builds.rs`, `follow.rs`), live logs from here and from agents (`logs.rs`), CLI (`serve`/`migrate`/`doctor`/`backup`/`restore`/`secrets`/`gc`/`app`/`server`/`apply`/`serve-static`, …), Axum router, OAuth, handlers, embedded static UI |
 
 ## Data flow
 
 ### Deploy (prebuilt binary)
 
 ```
-POST /api/v1/apps/{id}/deploy
+POST /api/v1/apps/{id}/deploy   (or `turaes app deploy`, or a followed build)
+  → store the build, add a `queued` deployments row, wait for it to end
+reconciler (src/reconcile.rs; one process per database, held by a file lock)
+  → claim the newest queued row per app
   → load app + decrypt env_vars
   → build AppSpec (installed_path, state_dir, env_file, PORT)
   → Deployer::deploy
@@ -65,9 +68,17 @@ POST /api/v1/apps/{id}/deploy
        2. Runtime::apply   (copy binary, write env file, render unit/pid)
        3. Runtime::restart
        4. Runtime::status
-  → persist deployment row + app.status
-  → (M2) publish new RouteTable snapshot
+  → health gate, then one transaction: active_port, deployment row, drain time
+  → publish new RouteTable snapshot
+  → stop the replaced slot once `applications.drain_at` has passed
 ```
+
+The server normally holds the lock. Without one, `turaes app deploy` takes it
+and exits once the replaced slot is stopped. A deploy that was cut off goes back
+to `queued` once and fails the second time.
+
+Stop, start, restart and remove take the same path: the request is noted in
+`applications.action`, and the reconciler carries it out and clears it.
 
 `AppSpec` is the only contract between the control plane and the runtime. A
 deploy is idempotent: re-running it re-installs and restarts.
@@ -149,7 +160,7 @@ Group={app}
 WorkingDirectory=/var/lib/{app}
 EnvironmentFile=/etc/{app}.env
 Environment=PORT={port}
-ExecStart=/usr/local/bin/{app} {args}
+ExecStart=/var/lib/turaes/bin/{app}.{slot} {args}
 Restart=always
 RestartSec=5
 NoNewPrivileges=true
@@ -160,6 +171,22 @@ MemoryMax={mem_limit_mb}M    # only when the app sets a limit
 CPUQuota={cpu_quota_pct}%    # only when the app sets a limit
 TasksMax=512
 ```
+
+Installed binaries live in `runtime.bin_dir` (default `/var/lib/turaes/bin`),
+one per blue/green slot (`{app}.a`, `{app}.b`) so deploying one slot never
+changes the code the other slot restarts into. `{bin_dir}/{app}` is the legacy
+shared path: unslotted specs (remote agents) still use it, and a slot last
+deployed before the split keeps running it until its next deploy. The
+directory is deliberately off `PATH`, and every system tool turaes runs as root is invoked
+by absolute path (`turaes_runtime::tools`). The service account is created
+with `--home-dir {state_dir}/{app}` and the GECOS marker `turaes app {app}`;
+an existing account is reused only when it carries that marker (or the
+legacy empty-GECOS + matching-home shape), never uid 0, so an app named
+`root` or `postgres` cannot inherit that identity. Every create path runs one
+name check (`ensure_name_installable`): a short reserved list (422), a name
+that overlaps another app's slot instances (`foo` vs `foo-a`/`foo-b`, 409), an
+occupied, unmanaged `{bin_dir}/{name}` or `{bin_dir}/{name}.{a,b}` (409), and,
+for non-operators, an existing `{state_dir}/{name}` (403).
 
 Per-org quotas (`org_quotas`: apps, summed memory/CPU limits, hostnames) are
 enforced at the API on create/update/domain-claim; limits render into the unit
@@ -183,8 +210,17 @@ users ──< memberships(role) >── organizations ──< applications ─�
 ```
 
 - Roles, highest first: `owner` (org settings + members) › `admin` (apps,
-  servers, tokens) › `developer` (deploy, lifecycle, env, domains) › `viewer`
+  tokens) › `developer` (deploy, lifecycle, env, domains) › `viewer`
   (read-only).
+- **Platform operator** = `admin` or `owner` in the `default` org
+  (`CurrentUser::is_operator`). Only operators manage servers, create orgs,
+  set quotas, see/resolve platform alerts, use the unconfined `proc` runtime
+  (and change env or code of a `proc` app), and point
+  `binary_path`/`publish_dir` outside the app's own state directory
+  (`src/exec_policy.rs`). Roles in other orgs never confer it: since orgs are
+  operator-created, any wider rule would let a tenant grant itself root.
+  `turaes apply` is a local CLI with direct DB access and is trusted as an
+  operator by construction.
 - `api_tokens` are hashed (SHA-256), scoped (`read`/`deploy`/`admin`) and
   org-bound, for CI/programmatic access without SSH.
 - `audit_log` records every mutating action with actor, org and target.

@@ -11,6 +11,7 @@ export function OrgView({ user, onOrgChange }) {
   const [me, setMe] = useState(null);
   const [members, setMembers] = useState(null);
   const [quota, setQuota] = useState(null);
+  const [quotaError, setQuotaError] = useState(null);
   const active = getOrg();
   const mine = (me?.orgs || []).find((o) => o.slug === active || o.org_id === active);
   const isOwner = mine?.role === "owner";
@@ -31,7 +32,10 @@ export function OrgView({ user, onOrgChange }) {
       setMembers(r.members || []);
       setError(null);
     } catch (e) {
-      if (e.status === 403 || e.status === 401 || e.status === 404) { setMembers("denied"); setError(null); }
+      // 401 is handled centrally (Shell re-checks the session). 403 means
+      // insufficient role; 404 means the org is gone — never "not a member".
+      if (e.status === 401) return;
+      else if (e.status === 403) { setMembers("denied"); setError(null); }
       else { setError(e.message); toast.error(e.message); }
     }
   }, []);
@@ -40,7 +44,8 @@ export function OrgView({ user, onOrgChange }) {
     try {
       const r = await oapi("/quota");
       setQuota(r);
-    } catch { setQuota(null); }
+      setQuotaError(null);
+    } catch (e) { if (e.status !== 401) setQuotaError(e.message); }
   }, []);
 
   useEffect(() => { loadMe(); loadMembers(); loadQuota(); }, [loadMe, loadMembers, loadQuota]);
@@ -118,7 +123,7 @@ export function OrgView({ user, onOrgChange }) {
         <h1>Organization</h1>
         ${mine && html`<span class="muted small">${mine.slug} · ${mine.role}</span>`}
       </div>
-      <div class="row" style="margin-bottom:14px">
+      <div class="form" style="margin-bottom:14px">
         <label>Active organization
           <select value=${active} onChange=${(e) => switchOrg(e.target.value)}>
             ${(me?.orgs || []).map((o) => html`<option value=${o.slug}>${o.slug} (${o.role})</option>`)}
@@ -126,7 +131,9 @@ export function OrgView({ user, onOrgChange }) {
         </label>
       </div>
       <h3>Quota usage</h3>
-      ${quota === null
+      ${quota === null && quotaError
+        ? html`<p class="muted">Could not load quota: ${quotaError}</p>`
+        : quota === null
         ? html`<p class="muted">Loading…</p>`
         : html`<div class="kpis">
             <div class="kpi"><div class="kpi-label">Apps</div><div class="kpi-value">${quota.usage.apps}/${quota.quota.max_apps}</div></div>
@@ -155,7 +162,7 @@ export function OrgView({ user, onOrgChange }) {
                           </select>`
                         : html`<span class="muted">${m.role}</span>`}
                     </td>
-                    <td data-label="Since" class="muted">${m.created_at ? fmtTime(m.created_at) : "—"}</td>
+                    <td data-label="Since" class="muted">${m.created_at ? fmtTime(m.created_at) : "n/a"}</td>
                     <td class="controls no-label">
                       ${isOwner && html`<button class="btn small ghost" disabled=${busy !== null} onClick=${() => remove(m)}>Remove</button>`}
                     </td>
@@ -175,7 +182,7 @@ export function OrgView({ user, onOrgChange }) {
         </div>
         <div><button class="btn" type="submit" disabled=${busy === "invite"}>${busy === "invite" ? "Adding…" : "Add member"}</button></div>
       </form>`}
-      ${user && html`<form class="form" style="margin-top:14px" onSubmit=${createOrg}>
+      ${user && me?.is_operator && html`<form class="form" style="margin-top:14px" onSubmit=${createOrg}>
         <h3>New organization</h3>
         <div class="row">
           <label>Slug <input name="slug" placeholder="acme" required maxlength="32" /></label>
