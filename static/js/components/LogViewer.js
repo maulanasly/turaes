@@ -20,6 +20,11 @@ const NOTES = {
   ended: () => "The log cannot be read right now.",
 };
 
+// The browser does not say why a connection never opened. After this many tries
+// in a row, name the usual reason.
+const BLOCKED_AFTER = 2;
+const BLOCKED = "The live connection cannot be opened. If nginx or another proxy is in front of turaes, it must let WebSocket connections through.";
+
 // `remoteServer` names the server of an app that runs elsewhere.
 export function LogViewer({ appId, remoteServer, height = 300 }) {
   const [lines, setLines] = useState([]);
@@ -41,6 +46,7 @@ export function LogViewer({ appId, remoteServer, height = 300 }) {
     let delay = RETRY_MIN_MS;
     let seam = false;
     let openedAt = 0;
+    let blocked = 0;
 
     // Fresh app, fresh lines: never flash the previous app's logs.
     setLines([]);
@@ -53,6 +59,7 @@ export function LogViewer({ appId, remoteServer, height = 300 }) {
         // A refusal follows at once; waiting for it keeps the note steady.
         settle = setTimeout(live, 500);
         openedAt = Date.now();
+        blocked = 0;
       };
       let received = false;
       ws.onmessage = (ev) => {
@@ -72,7 +79,8 @@ export function LogViewer({ appId, remoteServer, height = 300 }) {
         clearTimeout(settle);
         if (closed) return;
         const say = ev.code === NO_LINES && NOTES[ev.reason];
-        setNote(say ? say(remoteServer || "This server") : "");
+        if (!openedAt) blocked += 1;
+        setNote(say ? say(remoteServer || "This server") : blocked >= BLOCKED_AFTER ? BLOCKED : "");
         setStatus(say ? "waiting" : "reconnecting…");
         if (openedAt && Date.now() - openedAt > STABLE_MS) delay = RETRY_MIN_MS;
         openedAt = 0;
