@@ -50,7 +50,9 @@ export function AppsView({ servers, role }) {
   const [sortKey, setSortKey] = useState(() => {
     try { return sessionStorage.getItem("turaes-apps-sort") || "name"; } catch { return "name"; }
   });
-  const [filter, setFilter] = useState("all");
+  const [filter, setFilter] = useState(() => {
+    try { return sessionStorage.getItem("turaes-apps-filter") || "all"; } catch { return "all"; }
+  });
   const [view, setView] = useState(() => {
     try { return sessionStorage.getItem("turaes-apps-view") || "list"; } catch { return "list"; }
   });
@@ -68,6 +70,9 @@ export function AppsView({ servers, role }) {
   useEffect(() => {
     try { sessionStorage.setItem("turaes-apps-view", view); } catch {}
   }, [view]);
+  useEffect(() => {
+    try { sessionStorage.setItem("turaes-apps-filter", filter); } catch {}
+  }, [filter]);
 
   const load = useCallback(async () => {
     try {

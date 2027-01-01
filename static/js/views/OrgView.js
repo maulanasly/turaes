@@ -123,7 +123,7 @@ export function OrgView({ user, onOrgChange }) {
         <h1>Organization</h1>
         ${mine && html`<span class="muted small">${mine.slug} · ${mine.role}</span>`}
       </div>
-      <div class="row" style="margin-bottom:14px">
+      <div class="form" style="margin-bottom:14px">
         <label>Active organization
           <select value=${active} onChange=${(e) => switchOrg(e.target.value)}>
             ${(me?.orgs || []).map((o) => html`<option value=${o.slug}>${o.slug} (${o.role})</option>`)}

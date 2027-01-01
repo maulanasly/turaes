@@ -163,3 +163,14 @@ test("app sections are links, not half-implemented ARIA tabs", () => {
   assert.doesNotMatch(src, /role="tab(?:list|panel)?"/);
   assert.match(src, /<nav class="tabs" aria-label="Application sections">/);
 });
+
+test("every form on an app's page is guarded against losing edits", () => {
+  for (const file of ["views/AppDetailView.js", "components/Builds.js", "components/WebAddress.js"]) {
+    const src = readFileSync(new URL(`../../static/js/${file}`, import.meta.url), "utf8");
+    const forms = src.match(/<form\b[^>]*/g);
+    assert.ok(forms.length > 0, file);
+    for (const form of forms) assert.match(form, /data-unsaved/, `${file}: ${form}`);
+    // Without this a saved form still counts as edited.
+    assert.ok(src.includes("markSaved("), `${file} never marks its form as saved`);
+  }
+});
