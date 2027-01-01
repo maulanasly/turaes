@@ -3,7 +3,7 @@ import { useEffect, useState } from "preact/hooks";
 import { api, oapi } from "../lib/api.js";
 import { dismiss, toast } from "../lib/toast.js";
 import { confirmAction } from "../lib/confirm.js";
-import { navigate } from "../lib/router.js";
+import { navigate, pageTitle } from "../lib/router.js";
 import { fmtTime, fmtBytes, parseTs, fmtRangeLabel } from "../lib/format.js";
 import { StatusBadge } from "../components/StatusBadge.js";
 import { ServerSites } from "../components/ServerSites.js";
@@ -65,6 +65,9 @@ export function ServerDetailView({ id, onChanged }) {
     })();
     return () => { cancelled = true; };
   }, [id, range]);
+
+  const loadedName = server && server.id === id ? server.name : "Server";
+  useEffect(() => { document.title = pageTitle(loadedName); }, [loadedName]);
 
   const reload = () => setReloadKey((k) => k + 1);
 
@@ -152,14 +155,6 @@ export function ServerDetailView({ id, onChanged }) {
           <tr><th>Role</th><td>${server.is_local ? "control plane" : "worker"}</td></tr>
         </tbody>
       </table></div>
-      <h2 style="margin-top:16px">Applications on this server</h2>
-      ${apps.length === 0
-        ? html`<p class="muted">No apps placed here.</p>`
-        : html`<div class="table-wrap"><table class="stacked"><thead><tr><th>Name</th><th>Status</th></tr></thead>
-            <tbody>${apps.map((a) => html`<tr>
-              <td data-label="Name"><a class="mono" href=${`#/apps/${a.id}/overview`}>${a.name}</a></td>
-              <td data-label="Status"><${StatusBadge} status=${a.status} offline=${server.status === "offline"} /></td></tr>`)}</tbody></table></div>`}
-      ${!server.is_local && html`<${ServerSites} id=${id} refreshKey=${reloadKey} />`}
       <h2 style="margin-top:16px">Capacity <span class="muted small">· host CPU / memory</span></h2>
       <div class="range-bar">
         <div class="seg" role="radiogroup" aria-label="Capacity range">
@@ -178,6 +173,14 @@ export function ServerDetailView({ id, onChanged }) {
             <${Chart} title="Memory" points=${mem} color="var(--mem)" formatY=${fmtBytes}
               subtitle=${fmtRangeLabel(range)} rangeHours=${rangeHours(range)} emptyHint=${emptyHint} />
           </div>`}
+      <h2 style="margin-top:16px">Applications on this server</h2>
+      ${apps.length === 0
+        ? html`<p class="muted">No apps placed here.</p>`
+        : html`<div class="table-wrap"><table class="stacked"><thead><tr><th>Name</th><th>Status</th></tr></thead>
+            <tbody>${apps.map((a) => html`<tr>
+              <td data-label="Name"><a class="mono" href=${`#/apps/${a.id}/overview`}>${a.name}</a></td>
+              <td data-label="Status"><${StatusBadge} status=${a.status} offline=${server.status === "offline"} /></td></tr>`)}</tbody></table></div>`}
+      ${!server.is_local && html`<${ServerSites} id=${id} refreshKey=${reloadKey} />`}
       ${!server.is_local && html`<div class="danger-zone">
         <h3>Danger zone</h3>
         <p class="muted small">${apps.length > 0

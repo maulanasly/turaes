@@ -3,6 +3,7 @@
 mod agent;
 mod alerts;
 mod app;
+mod app_backup;
 mod apply;
 mod audit;
 mod auth;
@@ -26,6 +27,7 @@ mod reconcile;
 mod remote;
 mod routes;
 mod routing;
+mod schedule;
 mod secrets;
 mod security;
 mod serve_static;
@@ -52,6 +54,13 @@ use turaes_core::db;
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
+    // Before tracing: its output is the copy itself.
+    if let Some(Command::CopyDb { database }) = &cli.command {
+        app_backup::print_copy(database)
+            .await
+            .unwrap_or_else(|e| fatal(e));
+        return;
+    }
     init_tracing();
 
     // serve-static is config-free: it is the supervision target for `static`
@@ -97,7 +106,7 @@ async fn main() {
 
     match cli.command.unwrap_or(Command::Serve) {
         // Handled before Config::load above (config-free by design).
-        Command::ServeStatic { .. } | Command::Builds { .. } => {
+        Command::ServeStatic { .. } | Command::Builds { .. } | Command::CopyDb { .. } => {
             unreachable!("runs before config load")
         }
         Command::Migrate => {

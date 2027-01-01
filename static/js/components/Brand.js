@@ -2,7 +2,7 @@ import { html } from "../lib/html.js";
 
 // Product icon mark (icon-only, no baked-in wordmark) served from the
 // embedded turaes-web-assets favicon PNGs. Single blue set for both themes —
-// the rounded-square icon reads on dark graphite and warm paper alike.
+// the rounded-square icon reads on dusk and dawn surfaces alike.
 // Decorative — always paired with the lowercase "turaes" wordmark text.
 export function BrandMark({ size = 22, theme }) {
   void theme;

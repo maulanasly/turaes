@@ -66,6 +66,18 @@ pub async fn run(state: &AppState, cmd: AppCommand, org: Option<&str>, json: boo
         }
         AppCommand::Deploy { name } => deploy(state, &org_id, &name).await,
         AppCommand::Rollback { name } => rollback(state, &org_id, &name).await,
+        AppCommand::Backups { name, get, to } => {
+            apps::validate_name(&name)?;
+            if let Some(copy) = get {
+                let to = crate::routes::backups::fetch(state, &name, &copy, to.as_deref()).await?;
+                println!("{}", to.display());
+                return Ok(());
+            }
+            for copy in crate::routes::backups::names(state, &name).await? {
+                println!("{copy}");
+            }
+            Ok(())
+        }
         AppCommand::Follow {
             name,
             url,

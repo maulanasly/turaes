@@ -451,6 +451,50 @@ async fn rule_certs_expiring(state: &AppState) {
     }
 }
 
+/// Backups of apps that are overdue or do not leave their server.
+async fn rule_app_backups(state: &AppState) {
+    // After a start, agents first have to report what happened meanwhile.
+    static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let up = STARTED.get_or_init(std::time::Instant::now).elapsed();
+    if !cfg!(test) && up < Duration::from_secs(900) {
+        return;
+    }
+    let problems = match crate::routes::backups::problems(&state.pool, chrono::Utc::now()).await {
+        Ok(problems) => problems,
+        Err(e) => {
+            tracing::warn!(error = %e, "alert rule for app backups failed");
+            return;
+        }
+    };
+    let mut firing = std::collections::HashSet::new();
+    for p in problems {
+        let key = format!("{}:{}", p.kind, p.app_id);
+        let (severity, detail) = ("critical", Some(p.detail.as_str()));
+        fire(
+            state,
+            None,
+            severity,
+            p.kind,
+            &key,
+            &p.subject,
+            detail,
+            Some(&p.app_id),
+        )
+        .await;
+        firing.insert(key);
+    }
+    let open: Vec<String> = sqlx::query_scalar(
+        "SELECT key FROM alerts WHERE kind IN ('backup.late', 'backup.offsite') \
+         AND status = 'firing'",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+    for key in open.iter().filter(|k| !firing.contains(*k)) {
+        resolve(state, key).await;
+    }
+}
+
 /// Evaluate every rule. Internal failures are logged, never fatal, so one
 /// broken rule cannot take down the monitor tick.
 pub async fn evaluate(state: &AppState) {
@@ -458,5 +502,6 @@ pub async fn evaluate(state: &AppState) {
     rule_failed_deploys(state).await;
     rule_backup_stale(state).await;
     rule_certs_expiring(state).await;
+    rule_app_backups(state).await;
     drain_outbox(state).await;
 }

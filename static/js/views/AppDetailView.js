@@ -3,13 +3,15 @@ import { useEffect, useState, useCallback, useMemo, useRef } from "preact/hooks"
 import { oapi } from "../lib/api.js";
 import { toast } from "../lib/toast.js";
 import { confirmAction } from "../lib/confirm.js";
-import { buildsSummary, deployConsequences, restartConsequences, stopConsequences, startConsequences, rollbackConsequences, lifecycleSummary, resourceLimitErrors, validateCommandLines, parseCommandArgv, textPatch, argvPatch, hasPendingDeployment, placementChanged } from "../lib/appForm.js";
+import { buildsSummary, deployConsequences, restartConsequences, stopConsequences, startConsequences, rollbackConsequences, resourceLimitErrors, validateCommandLines, parseCommandArgv, textPatch, argvPatch, hasPendingDeployment, placementChanged } from "../lib/appForm.js";
 import { fmtBytes, parseTs, fmtTime, fmtRangeLabel, timeAgo, shortHash, serverName, serverOptions, runtimeLabel } from "../lib/format.js";
+import { BackupSettings } from "../components/Backups.js";
 import { BuildsSettings } from "../components/Builds.js";
 import { WebBanner, WebSettings } from "../components/WebAddress.js";
-import { APP_TABS, navigate, replaceRoute } from "../lib/router.js";
+import { APP_TABS, navigate, pageTitle, replaceRoute } from "../lib/router.js";
+import { markSaved } from "../lib/unsaved.js";
 import { canSeeTab, roleAtLeast } from "../lib/access.js";
-import { activityTone, hostOffline, lifecycleActions } from "../lib/status.js";
+import { activityTone, hostOffline, lifecycleActions, rollbackTargets } from "../lib/status.js";
 import { RANGES, DEFAULT_RANGE, normalizeRange, rangeToHours } from "../lib/route.js";
 import { StatusBadge, statusLabel } from "../components/StatusBadge.js";
 import { Skeleton } from "../components/Skeleton.js";
@@ -161,6 +163,7 @@ function Deployments({ deployments, onRollbackTo, rollbackNote }) {
   if (!deployments) return html`<${Skeleton} lines={3} />`;
   if (deployments.length === 0) return html`<p class="muted">No deployments yet.</p>`;
   const pending = hasPendingDeployment(deployments);
+  const targets = rollbackTargets(deployments);
   return html`
     <div class="table-wrap">
     ${rollbackNote && html`<p class="muted small">${rollbackNote}</p>`}
@@ -188,7 +191,7 @@ function Deployments({ deployments, onRollbackTo, rollbackNote }) {
             <td data-label="Started" class="muted">${fmtTime(d.started_at)}</td>
             <td data-label="Finished" class="muted">${fmtTime(d.finished_at)}</td>
             <td class="controls no-label">
-              ${d.artifact_hash && onRollbackTo && html`<button class="btn small" onClick=${() => onRollbackTo(d.artifact_hash)}>
+              ${targets.has(d.id) && onRollbackTo && html`<button class="btn small ghost" onClick=${() => onRollbackTo(d.artifact_hash)}>
                 Roll back to this
               </button>`}
               ${d.log && html`<details><summary class="muted">log</summary><pre class="log">${d.log}</pre></details>`}
@@ -218,6 +221,7 @@ function Environment({ env, appId, reload, onDeploy, deploying }) {
       toast.success(`Saved ${key}`);
       setPending(true);
       e.target.reset();
+      markSaved(e.target);
       reload();
     } catch (err) {
       toast.error(err.message);
@@ -254,7 +258,7 @@ function Environment({ env, appId, reload, onDeploy, deploying }) {
               <tr><td data-label="Key" class="mono">${e.key}</td><td data-label="Created" class="muted">${fmtTime(e.created_at)}</td>
               <td class="no-label"><button class="btn small ghost" disabled=${busy} onClick=${() => remove(e.key)}>Remove</button></td></tr>`)}
             </tbody></table>`}
-      <form class="form" style="margin-top:12px" onSubmit=${save}>
+      <form class="form" data-unsaved style="margin-top:12px" onSubmit=${save}>
         <div class="row">
           <label>Key <input name="key" placeholder="API_KEY" required /></label>
           <label>Value
@@ -296,6 +300,7 @@ function Domains({ appId }) {
       });
       toast.success("Domain added");
       e.target.reset();
+      markSaved(e.target);
       load();
     } catch (err) {
       if (err.field === "domain") {
@@ -325,7 +330,7 @@ function Domains({ appId }) {
             <tr><td data-label="Domain" class="mono">${d.domain}</td>
             <td class="no-label"><button class="btn small ghost" disabled=${busy} onClick=${() => remove(d.domain)}>Remove</button></td></tr>`)}
           </tbody></table>`}
-      <form class="form" style="margin-top:10px" onSubmit=${add}>
+      <form class="form" data-unsaved style="margin-top:10px" onSubmit=${add}>
         <div class="row">
           <label>Alias domain <input ref=${domainInput} name="domain" placeholder="www.example.com" required
             aria-invalid=${domainError ? "true" : null}
@@ -425,6 +430,7 @@ function EditForm({ app, builds, servers, onSaved, isOperator, live, onDeploy, d
     try {
       const saved = await oapi(`/apps/${app.id}`, { method: "PATCH", body: JSON.stringify(payload) });
       toast.success("Saved");
+      markSaved(e.target);
       // The API adds a note exactly when only a redeploy brings the app back.
       if (saved.note) setNeedsDeploy(true);
       onSaved();
@@ -442,7 +448,7 @@ function EditForm({ app, builds, servers, onSaved, isOperator, live, onDeploy, d
   // Inputs are uncontrolled (defaultValue): Preact writes a `value` prop back to
   // the DOM on every render, so polls and validation errors would undo edits.
   return html`
-    <form ref=${formRef} class="form" noValidate onSubmit=${submit}>
+    <form ref=${formRef} class="form" data-unsaved noValidate onSubmit=${submit}>
       <h2>Settings</h2>
       ${needsDeploy ? html`<div class="next-step" role="status">
         <span><strong>Deploy to finish.</strong> The app is not running at its new placement yet.</span>
@@ -556,14 +562,14 @@ function Settings({ app, builds, web, servers, role, onSaved, isOperator, live, 
       title: `Delete ${app.name}?`,
       body: web
         ? `This stops and removes the app, and the nginx file and certificate for ${app.domain}. This cannot be undone.`
-        : "This removes the app and stops it. This cannot be undone.",
+        : "This removes the app and stops it. This cannot be undone. Its data directory and backups stay.",
       danger: true,
       confirmLabel: "Delete",
     }))) return;
     try {
       await oapi(`/apps/${app.id}`, { method: "DELETE" });
       toast.success(`Deleted ${app.name}`);
-      navigate("#/apps");
+      navigate("#/apps", { force: true });
     } catch (err) {
       toast.error(err.message);
     }
@@ -575,6 +581,8 @@ function Settings({ app, builds, web, servers, role, onSaved, isOperator, live, 
       ? html`<${BuildsSettings} app=${app} builds=${builds} onSaved=${onSaved} />` : null}
     ${canEdit && isOperator && app.kind === "service" && app.server_id !== "local"
       ? html`<${WebSettings} app=${app} web=${web} onSaved=${onSaved} />` : null}
+    ${canEdit && isOperator && app.kind !== "static" && app.server_id !== "local"
+      ? html`<${BackupSettings} key=${app.id} app=${app} />` : null}
     <div class="table-wrap"><table>
       <tbody>
         <tr><th>Name</th><td class="mono">${app.name}</td></tr>
@@ -721,6 +729,11 @@ export function AppDetailView({ id, tab, range: routeRange, role, servers, isOpe
   }, [tab, id, range, role, loadMetrics, loadDeployments, loadActivity, loadEnv]);
 
   useEffect(() => { loadLatest(); }, [loadLatest]);
+
+  const loadedName = app && app.id === id ? app.name : null;
+  useEffect(() => {
+    document.title = pageTitle(loadedName || "Application", tab === "overview" ? "" : TAB_LABEL[tab]);
+  }, [loadedName, tab]);
 
   // While a deployment is still queued or installing (typically a remote
   // node reconciling), poll the list so the tab settles into its terminal
@@ -873,10 +886,10 @@ export function AppDetailView({ id, tab, range: routeRange, role, servers, isOpe
             <div class="stat"><span>Server</span><span class="mono">${serverName(servers, app.server_id)}</span></div>
             ${app.kind === "worker"
               ? html`<div class="stat"><span>Workload</span><span>Background worker</span></div>`
-              : html`<div class="stat"><span>Route</span><span class="mono">${web && web.state === "live"
-                ? html`<a href=${`https://${app.domain}`} target="_blank" rel="noopener">${app.domain}</a>` : app.domain || "n/a"}</span></div>
-                <div class="stat"><span>Port</span><span class="mono">:${app.port}</span></div>`}
-            <div class="stat"><span>Managed by</span><span>${runtimeLabel(app.runtime)}</span></div>
+              : html`<div class="stat"><span>Route</span><span class="mono">${app.domain
+                ? html`<a href=${`${web && web.state === "live" ? "https" : "http"}://${app.domain}`} target="_blank" rel="noopener">${app.domain}<span class="sr-only"> (opens in a new tab)</span></a>` : "n/a"}</span></div>
+                <div class="stat stat-minor"><span>Port</span><span class="mono">:${app.port}</span></div>`}
+            <div class="stat stat-minor"><span>Managed by</span><span>${runtimeLabel(app.runtime)}</span></div>
             <div class="stat"><span>Last deploy</span><span>${latest
               ? html`<span class="mono" title=${latest.artifact_hash || ""}>${latest.resolved_version || shortHash(latest.artifact_hash)} · ${timeAgo(Date.now() - parseTs(latest.started_at))}</span>`
               : html`<span class="muted">${neverDeployed ? "never" : "…"}</span>`}</span></div>
@@ -896,7 +909,6 @@ export function AppDetailView({ id, tab, range: routeRange, role, servers, isOpe
       ${error ? html`<div class="stale-note" role="status">
         <span>Could not refresh, showing the last known state: ${error}</span>
         <button class="btn small ghost" onClick=${loadApp}>Retry</button></div>` : null}
-      ${canOperate && html`<p class="action-note muted small">${lifecycleSummary(app)}</p>`}
       <nav class="tabs" aria-label="Application sections">
         ${visibleTabs.map((g) => html`<span class="tab-group"><span class="tab-label" aria-hidden="true">${g.label}</span>${
           g.tabs.map((t) => html`

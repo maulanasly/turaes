@@ -517,6 +517,57 @@ health check, the previous build is deployed again. Database changes a build
 made are not undone. Builds do not start an app that was stopped; the newest one
 is deployed after it is started again.
 
+### Backups of an app's database
+
+For an app with a SQLite database on a server with an agent: turn it on under
+Settings, Backups. The agent copies the database while the app runs
+(`VACUUM INTO`, as the app's own user), checks the copy and compresses it.
+
+- **When:** on a schedule (simple choices, or up to 4 cron lines in a time zone
+  of your choice), with **Back up now**, and before each new build. If that last
+  copy fails, the build is not deployed and the running one stays.
+- **The agent keeps the time.** Copies go on while the control plane is away. If
+  the server was off, one copy makes up for all missed runs.
+- **On the server:** `app-backups/<app>` next to the agent's token file (usually
+  `/var/lib/turaes/app-backups/<app>`), readable by root only.
+- **In R2:** the control plane uploads them to `apps/<app>/`. The server has no
+  R2 key, and the control plane takes only copies newer than those it has, so a
+  broken-into server cannot delete or replace earlier ones.
+- **Encryption** of the R2 copies is optional and off. Make a key pair with
+  `age-keygen -o backup-key.txt`, enter the public key under Advanced, and keep
+  the file away from the servers. Without it the copies cannot be opened. The
+  copies on the server are not encrypted.
+- Only the database is copied, not other files of the app.
+- An overdue backup, or copies that do not reach R2 for 6 hours, raise an alert.
+- Deleting the app, or stopping its backups, deletes no copies.
+
+#### Restore an app's database
+
+1. Get a copy. On the app's server they are in the directory above. From R2, on
+   the control plane with its settings loaded:
+
+   ```bash
+   set -a; . /etc/turaes/turaes.env; set +a
+   turaes app backups myapp                                  # list
+   turaes app backups myapp --get latest --to /root/copy.gz  # or a name
+   ```
+
+   If the name ends in `.age`, decrypt it where the private key is:
+   `age -d -i backup-key.txt -o copy.gz copy.gz.age`.
+2. Stop the app in the dashboard.
+3. On the app's server, keep the current files and put the copy in place:
+
+   ```bash
+   cd /var/lib/myapp
+   mkdir -m 700 before-restore && mv data.db* before-restore/
+   gunzip -c /root/copy.gz > data.db
+   chown myapp:myapp data.db && chmod 600 data.db
+   ```
+
+   Moving the `-wal` and `-shm` files too is essential: left behind, they would
+   damage the restored database.
+4. Start the app, check it, then delete `before-restore`.
+
 ### Web addresses on workers (nginx + certbot)
 
 For an app on a server with an agent, turaes can set up the site itself: tick
