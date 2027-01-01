@@ -66,6 +66,28 @@ pub async fn run(state: &AppState, cmd: AppCommand, org: Option<&str>, json: boo
         }
         AppCommand::Deploy { name } => deploy(state, &org_id, &name).await,
         AppCommand::Rollback { name } => rollback(state, &org_id, &name).await,
+        AppCommand::Backups { name, get, to } => {
+            apps::validate_name(&name)?;
+            if let Some(copy) = get {
+                let to = crate::routes::backups::fetch(state, &name, &copy, to.as_deref()).await?;
+                println!("{}", to.display());
+                return Ok(());
+            }
+            for copy in crate::routes::backups::names(state, &name).await? {
+                println!("{copy}");
+            }
+            Ok(())
+        }
+        AppCommand::Follow {
+            name,
+            url,
+            token_file,
+            admin_token_file,
+            off,
+        } => match admin_token_file {
+            Some(file) => save_admin_token(state, &org_id, &name, &file).await,
+            None => follow(state, &org_id, &name, url.zip(token_file), off).await,
+        },
         AppCommand::Remove { name } => remove(state, &org_id, &name).await,
         AppCommand::List => list(&state.pool, &org_id, json).await,
         AppCommand::Show { name } => show(state, &org_id, &name, json).await,
@@ -146,6 +168,7 @@ async fn secrets_set(
     crate::routes::env::validate_key(key)?;
     let app = secrets_app(state, org_id, app_name).await?;
     let value = secrets_value(key, value)?;
+    turaes_core::unitsafe::check_env_value(key, &value)?;
     let sealed = state.secrets.seal(&value)?;
     let existed: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM env_vars WHERE application_id = ? AND key = ?)",
@@ -258,6 +281,36 @@ pub async fn run_server(state: &AppState, cmd: ServerCommand, json: bool) -> Res
             println!("{output}");
             Ok(())
         }
+        ServerCommand::ResetAgent { id } => {
+            let server =
+                sqlx::query_as::<_, Server>("SELECT * FROM servers WHERE id = ? OR name = ?")
+                    .bind(&id)
+                    .bind(&id)
+                    .fetch_optional(&state.pool)
+                    .await?
+                    .ok_or_else(|| Error::NotFound(format!("server '{id}'")))?;
+            if !crate::grpc::reset_agent_binding(&state.pool, &server.id).await? {
+                return Err(Error::BadRequest(
+                    "the local server has no agent binding".into(),
+                ));
+            }
+            crate::audit::record(
+                state,
+                None,
+                None,
+                None,
+                "agent.reset",
+                Some("server"),
+                Some(&server.id),
+                None,
+            )
+            .await?;
+            println!(
+                "reset agent binding for {}; the next agent to register as '{}' will be accepted",
+                server.name, server.name
+            );
+            Ok(())
+        }
     }
 }
 
@@ -275,6 +328,13 @@ async fn server_add(
             "server --name and --address are required".into(),
         ));
     }
+    crate::bootstrap::validate_server_input(
+        name,
+        address,
+        ssh_host.as_deref(),
+        ssh_user.as_deref(),
+        ssh_port,
+    )?;
     let ssh_key_enc = match ssh_key_file {
         Some(path) => {
             let key = tokio::fs::read_to_string(&path)
@@ -431,6 +491,7 @@ async fn add(
     args: Option<&str>,
 ) -> Result<()> {
     apps::validate_name(name)?;
+    crate::routes::app_validation::ensure_name_installable(state, name, "local", true).await?;
     if !matches!(runtime, "systemd" | "proc") {
         return Err(Error::BadRequest(
             "runtime must be 'systemd' or 'proc'".into(),
@@ -460,6 +521,10 @@ async fn add(
         auto_restart: None,
         mem_limit_mb: None,
         cpu_quota_pct: None,
+        local_only: None,
+        env: None,
+        builds: None,
+        web: None,
     };
     let (kind, port, binary_path) = apps::resolve_kind_shape(&shape).await?;
     if port != 0 {
@@ -479,8 +544,8 @@ async fn add(
     let app = sqlx::query_as::<_, Application>(
         "INSERT INTO applications \
          (id, org_id, name, binary_path, args, port, health_path, metrics_path, domain, runtime, \
-          auto_restart, kind, command, workdir, publish_dir, status) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 'stopped') RETURNING *",
+          auto_restart, kind, command, workdir, publish_dir, status, desired_state) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 'stopped', 'stopped') RETURNING *",
     )
     .bind(&id)
     .bind(org_id)
@@ -540,7 +605,8 @@ async fn deploy(state: &AppState, org_id: &str, name: &str) -> Result<()> {
     .fetch_optional(&state.pool)
     .await?
     .ok_or_else(|| scoped_not_found(name, org_id))?;
-    let (dep_id, out) = apps::deploy_app(state, &app).await?;
+    let dep_id = crate::deploy::queue_app(state, &app).await?;
+    let out = finish_deploy(state, &dep_id).await?;
     audit::record(
         state,
         Some(org_id),
@@ -561,6 +627,17 @@ async fn deploy(state: &AppState, org_id: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Wait for a queued deploy. Without a running server this process does the
+/// work, and must not exit before the replaced version is stopped.
+async fn finish_deploy(state: &AppState, dep_id: &str) -> Result<turaes_runtime::DeployOutcome> {
+    let out = crate::reconcile::wait(state, dep_id).await;
+    if out.is_ok() && crate::reconcile::is_draining(state, dep_id).await? {
+        eprintln!("the new version is up; stopping the previous one");
+    }
+    crate::reconcile::finish(state).await;
+    out
+}
+
 async fn rollback(state: &AppState, org_id: &str, name: &str) -> Result<()> {
     let app = sqlx::query_as::<_, Application>(
         "SELECT * FROM applications WHERE name = ? AND org_id = ?",
@@ -572,7 +649,8 @@ async fn rollback(state: &AppState, org_id: &str, name: &str) -> Result<()> {
     .ok_or_else(|| scoped_not_found(name, org_id))?;
     // Static trees roll back by cutting to the surviving slot.
     if app.kind == "static" {
-        let (dep_id, out) = apps::rollback_static(state, &app).await?;
+        let dep_id = crate::deploy::queue_static_rollback(state, &app).await?;
+        let out = finish_deploy(state, &dep_id).await?;
         audit::record(
             state,
             Some(org_id),
@@ -589,7 +667,8 @@ async fn rollback(state: &AppState, org_id: &str, name: &str) -> Result<()> {
     }
     // Command apps version config, not bytes: redeploy the current argv.
     if app.command.is_some() {
-        let (dep_id, out) = apps::deploy_app(state, &app).await?;
+        let dep_id = crate::deploy::queue_app(state, &app).await?;
+        let out = finish_deploy(state, &dep_id).await?;
         audit::record(
             state,
             Some(org_id),
@@ -618,20 +697,16 @@ async fn rollback(state: &AppState, org_id: &str, name: &str) -> Result<()> {
     .bind(&app.id)
     .fetch_all(&state.pool)
     .await?;
-    let previous = apps::select_previous_artifact(&hashes).ok_or_else(|| {
+    let previous = crate::deploy::select_previous_artifact(&hashes).ok_or_else(|| {
         Error::BadRequest("no previous build to roll back to (deploy at least twice first)".into())
     })?;
-    if !state.artifacts.has(&previous) {
+    if !crate::remote::ensure_local(state, &previous).await? {
         return Err(Error::NotFound(format!(
             "build {previous} is no longer in the store"
         )));
     }
-    let source = state
-        .artifacts
-        .path_for(&previous)?
-        .to_string_lossy()
-        .to_string();
-    let (dep_id, out) = apps::deploy_app_source(state, &app, source).await?;
+    let dep_id = crate::deploy::queue_hash(state, &app, &previous, Default::default()).await?;
+    let out = finish_deploy(state, &dep_id).await?;
     audit::record(
         state,
         Some(org_id),
@@ -649,6 +724,88 @@ async fn rollback(state: &AppState, org_id: &str, name: &str) -> Result<()> {
         previous,
         out.state.as_status()
     );
+    Ok(())
+}
+
+/// Save the admin key of the store an app follows, once the store accepts it.
+async fn save_admin_token(
+    state: &AppState,
+    org_id: &str,
+    name: &str,
+    file: &std::path::Path,
+) -> Result<()> {
+    let app = secrets_app(state, org_id, name).await?;
+    let follows = crate::follow::status(&state.pool, &app.id)
+        .await?
+        .ok_or_else(|| Error::BadRequest(format!("'{name}' does not follow a build store")))?;
+    let token = tokio::fs::read_to_string(file)
+        .await
+        .map_err(|e| Error::BadRequest(format!("cannot read {}: {e}", file.display())))?;
+    let admin = crate::store_admin::Admin::new(&follows.url, &token);
+    let known = admin.list().await?;
+    admin.save(state).await?;
+    println!(
+        "{} can be managed from the dashboard ({} apps allowed)",
+        follows.url,
+        known.len()
+    );
+    Ok(())
+}
+
+async fn follow(
+    state: &AppState,
+    org_id: &str,
+    name: &str,
+    source: Option<(String, std::path::PathBuf)>,
+    off: bool,
+) -> Result<()> {
+    let app = secrets_app(state, org_id, name).await?;
+    let changed = match (&source, off) {
+        (Some((url, token_file)), _) => {
+            let token = tokio::fs::read_to_string(token_file).await?;
+            let source = crate::follow::Source {
+                url: url.clone(),
+                token: Some(token),
+                repo: None,
+                admin_token: None,
+            };
+            crate::follow::set(state, &app, &source).await?;
+            Some(serde_json::json!({"url": url, "via": "cli"}))
+        }
+        (None, true) => {
+            crate::follow::unset(state, &app.id).await?;
+            Some(serde_json::json!({"off": true, "via": "cli"}))
+        }
+        (None, false) => None,
+    };
+    if let Some(meta) = changed {
+        audit::record(
+            state,
+            Some(org_id),
+            None,
+            Some(&app.id),
+            "app.follow",
+            Some("application"),
+            Some(&app.id),
+            Some(&meta.to_string()),
+        )
+        .await?;
+    }
+    match crate::follow::status(&state.pool, &app.id).await? {
+        None => println!("{name} does not follow any builds"),
+        Some(f) => {
+            println!("{name} follows {}", f.url);
+            println!("  newest build handled: {}", f.last_number);
+            println!(
+                "  last result: {}",
+                f.last_result.as_deref().unwrap_or("none yet")
+            );
+            println!(
+                "  last check (UTC): {}",
+                f.checked_at.as_deref().unwrap_or("never")
+            );
+        }
+    }
     Ok(())
 }
 
@@ -674,21 +831,9 @@ async fn remove(state: &AppState, org_id: &str, name: &str) -> Result<()> {
         Some(&serde_json::json!({"name": app.name, "via": "cli"}).to_string()),
     )
     .await?;
-    let runtime = apps::runtime_for(&state.cfg, &app.runtime);
-    let offset = state.cfg.runtime.slot_offset as i64;
-    let _ = runtime.remove(&apps::spec_for(&state.cfg, &app)).await;
-    for (slot, port) in [
-        (turaes_runtime::Slot::A, app.port),
-        (turaes_runtime::Slot::B, app.port + offset),
-    ] {
-        let spec = apps::spec_for_slot(&state.cfg, &app, Some(slot), port as u16);
-        let _ = runtime.remove(&spec).await;
-    }
-    sqlx::query("DELETE FROM applications WHERE id = ?")
-        .bind(&app.id)
-        .execute(&state.pool)
-        .await?;
-    let _ = apps::refresh_proxy_routes(state).await;
+    let removed = crate::routes::apps::remove_app(state, &app).await;
+    crate::reconcile::finish(state).await;
+    removed?;
     println!("removed {}", app.name);
     Ok(())
 }

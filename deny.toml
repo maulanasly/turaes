@@ -1,0 +1,22 @@
+# cargo-deny policy (CI supply-chain gate: `cargo deny check advisories bans`).
+# Licenses and sources are left to review.
+
+[graph]
+all-features = true
+
+[advisories]
+# A yanked crate in the lockfile fails the gate.
+yanked = "deny"
+# Unmaintained notices fail only for crates we depend on directly; for
+# transitive ones (derivative via pingora-core, unsafe-libyaml via
+# serde_yaml) we cannot act until the upstream moves.
+unmaintained = "workspace"
+ignore = [
+    # chrono: used across the workspace with serde and sqlx integration and no
+    # drop-in maintained replacement yet. Revisit (e.g. jiff) as a follow-up.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained notice, no fix; migration is a follow-up" },
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"

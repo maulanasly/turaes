@@ -93,3 +93,54 @@ fn sandbox_covers_default_runtime_dirs() {
         "deploy/turaes.service ReadWritePaths {writes:?} does not cover: {missing:?}"
     );
 }
+
+/// Directories on root's default `PATH`. Neither the sandbox nor the default
+/// app bin dir may make these writable: an installed app named after a system
+/// tool (or `turaes`) would shadow it for every root process.
+const PATH_DIRS: &[&str] = &[
+    "/usr/local/sbin",
+    "/usr/local/bin",
+    "/usr/sbin",
+    "/usr/bin",
+    "/sbin",
+    "/bin",
+];
+
+#[test]
+fn sandbox_keeps_path_dirs_read_only() {
+    let writes = sandbox_writes(&read("deploy/turaes.service"));
+    for dir in PATH_DIRS {
+        let open: Vec<&String> = writes.iter().filter(|e| covers(e, dir)).collect();
+        assert!(
+            open.is_empty(),
+            "ReadWritePaths {open:?} makes PATH dir {dir} writable"
+        );
+    }
+    // Broad roots would re-open them wholesale.
+    for root in ["/", "/usr", "/usr/local"] {
+        assert!(
+            !writes.iter().any(|e| e == root),
+            "ReadWritePaths must not include {root}"
+        );
+    }
+}
+
+#[test]
+fn default_app_bin_dir_is_off_path() {
+    let dirs = default_runtime_dirs(&read("config/default.toml"));
+    let bin = &dirs
+        .iter()
+        .find(|(k, _)| k == "bin_dir")
+        .expect("runtime.bin_dir default")
+        .1;
+    assert!(
+        !PATH_DIRS.contains(&bin.trim_end_matches('/')),
+        "runtime.bin_dir={bin} is on PATH"
+    );
+    // The Ansible template must not reuse the turaes binary dir for apps.
+    let env = read("deploy/ansible/templates/turaes.env.j2");
+    assert!(
+        env.contains("TURAES_BIN_DIR={{ turaes_app_bin_dir }}"),
+        "ansible env template must set TURAES_BIN_DIR from turaes_app_bin_dir"
+    );
+}

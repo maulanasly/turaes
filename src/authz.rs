@@ -1,16 +1,27 @@
 //! Role-based tenancy: resolving the signed-in principal to a persisted user
-//! plus organization memberships, and enforcing per-org role floors. floors.
+//! plus organization memberships, and enforcing per-org role floors.
 //!
 //! Roles, weakest first: `viewer` (read) › `developer` (deploy, lifecycle,
-//! env, domains) › `admin` (apps, servers, tokens) › `owner` (members, org).
+//! env, domains) › `admin` (apps, tokens) › `owner` (members, org).
 //! Bootstrap: the first user ever to sign in becomes `owner` of the `default`
 //! organization; later users start as `viewer` until an owner raises them.
+//!
+//! Platform operator: `admin` or above in `default` (see
+//! [`CurrentUser::is_operator`]). Roles in any other org stay org-scoped.
 
 use serde::{Deserialize, Serialize};
 
 use turaes_core::{Error, Result};
 
 use crate::state::AppState;
+
+// Only users without memberships take this lock; normal authenticated
+// requests never serialize here. It makes first-owner bootstrap atomic so
+// concurrent first logins cannot both become owner.
+static BOOTSTRAP_MEMBERSHIP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Id of the bootstrap organization; its admins are the platform operators.
+pub const DEFAULT_ORG: &str = "default";
 
 /// Organization role. Declaration order is the privilege order (`Viewer` is
 /// weakest), so `role >= floor` checks work via the derived `Ord`.
@@ -21,7 +32,7 @@ pub enum Role {
     Viewer,
     /// Deploy, lifecycle, env vars, domains.
     Developer,
-    /// Apps, servers, API tokens.
+    /// Apps, API tokens. In `default`, also platform operator.
     Admin,
     /// Members and org settings.
     Owner,
@@ -98,6 +109,17 @@ impl CurrentUser {
         self.orgs.iter().map(|o| o.org_id.clone()).collect()
     }
 
+    /// Platform operator: `admin` or above in the `default` organization.
+    ///
+    /// Only `default` counts because any operator can create further orgs and
+    /// becomes their owner; if a role in those orgs conferred operator, the
+    /// boundary would be self-granting. API tokens carry only their own org,
+    /// so an admin-scope token on `default` is an operator and no other is.
+    pub fn is_operator(&self) -> bool {
+        self.role_in(DEFAULT_ORG)
+            .is_some_and(|role| role >= Role::Admin)
+    }
+
     /// Enforce a minimum role in `org_id`. Non-members get `Forbidden` (never
     /// leak the org's existence through a different status).
     pub fn require(&self, org_id: &str, floor: Role) -> Result<Role> {
@@ -116,26 +138,38 @@ pub async fn resolve(
     login: &str,
     name: Option<&str>,
 ) -> Result<CurrentUser> {
-    let id: Option<String> = sqlx::query_scalar("SELECT id FROM users WHERE github_id = ?")
-        .bind(github_id)
-        .fetch_optional(&state.pool)
-        .await?;
-    let id = match id {
-        Some(id) => {
-            sqlx::query(
-                "UPDATE users SET login = ?, name = ?, last_seen_at = datetime('now') WHERE id = ?",
-            )
-            .bind(login)
-            .bind(name)
-            .bind(&id)
-            .execute(&state.pool)
-            .await?;
+    // Decide in the read whether a write is needed: even a no-op UPDATE takes
+    // SQLite's write lock, and this runs on every cookie-authenticated request.
+    let existing: Option<(String, bool)> = sqlx::query_as(
+        "SELECT id, \
+           (login IS NOT ? OR name IS NOT ? OR last_seen_at IS NULL \
+            OR last_seen_at < datetime('now', '-5 minutes')) \
+         FROM users WHERE github_id = ?",
+    )
+    .bind(login)
+    .bind(name)
+    .bind(github_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    let id = match existing {
+        Some((id, stale)) => {
+            if stale {
+                sqlx::query(
+                    "UPDATE users SET login = ?, name = ?, last_seen_at = datetime('now') \
+                     WHERE id = ?",
+                )
+                .bind(login)
+                .bind(name)
+                .bind(&id)
+                .execute(&state.pool)
+                .await?;
+            }
             id
         }
         None => {
             let id = uuid::Uuid::new_v4().to_string();
             sqlx::query(
-                "INSERT INTO users (id, github_id, login, name, last_seen_at) \
+                "INSERT OR IGNORE INTO users (id, github_id, login, name, last_seen_at) \
                  VALUES (?, ?, ?, ?, datetime('now'))",
             )
             .bind(&id)
@@ -144,7 +178,12 @@ pub async fn resolve(
             .bind(name)
             .execute(&state.pool)
             .await?;
-            id
+            // Another request for the same GitHub identity may have won the
+            // unique-key race; always use the canonical row id.
+            sqlx::query_scalar("SELECT id FROM users WHERE github_id = ?")
+                .bind(github_id)
+                .fetch_one(&state.pool)
+                .await?
         }
     };
 
@@ -159,35 +198,63 @@ pub async fn resolve(
     })
 }
 
-/// Bootstrap rule for a user with no memberships: the very first user becomes
-/// `owner` of `default`; everyone after starts as `viewer`.
+/// One-time bootstrap at a user's first sign-in: if they have no memberships
+/// (i.e. were not invited), the very first user becomes `owner` of `default`
+/// and everyone after starts as `viewer`. It never runs again for that user,
+/// so removing someone from their last organization sticks.
 async fn ensure_bootstrap_membership(state: &AppState, user_id: &str) -> Result<()> {
-    let owned: i64 = sqlx::query_scalar("SELECT count(*) FROM memberships WHERE user_id = ?")
-        .bind(user_id)
-        .fetch_one(&state.pool)
-        .await?;
-    if owned > 0 {
+    if is_bootstrapped(state, user_id).await? {
         return Ok(());
     }
-    let default_members: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM memberships WHERE org_id = 'default'")
-            .fetch_one(&state.pool)
-            .await?;
-    let role = if default_members == 0 {
-        "owner"
-    } else {
-        "viewer"
-    };
-    sqlx::query(
-        "INSERT OR IGNORE INTO memberships (id, org_id, user_id, role) \
-         VALUES (?, 'default', ?, ?)",
-    )
-    .bind(uuid::Uuid::new_v4().to_string())
-    .bind(user_id)
-    .bind(role)
-    .execute(&state.pool)
-    .await?;
+    let _guard = BOOTSTRAP_MEMBERSHIP_LOCK.lock().await;
+    // A concurrent first request for this same user may have finished the
+    // bootstrap while this one waited.
+    if is_bootstrapped(state, user_id).await? {
+        return Ok(());
+    }
+    // Take the write lock up front. A transaction that reads first fails with
+    // "database is locked", without waiting, if anything else writes meanwhile.
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let owned: i64 = sqlx::query_scalar("SELECT count(*) FROM memberships WHERE user_id = ?")
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if owned == 0 {
+        let default_members: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM memberships WHERE org_id = ?")
+                .bind(DEFAULT_ORG)
+                .fetch_one(&mut *tx)
+                .await?;
+        let role = if default_members == 0 {
+            Role::Owner
+        } else {
+            Role::Viewer
+        };
+        sqlx::query(
+            "INSERT OR IGNORE INTO memberships (id, org_id, user_id, role) VALUES (?, ?, ?, ?)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(DEFAULT_ORG)
+        .bind(user_id)
+        .bind(role.as_str())
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query("UPDATE users SET bootstrapped_at = datetime('now') WHERE id = ?")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(())
+}
+
+async fn is_bootstrapped(state: &AppState, user_id: &str) -> Result<bool> {
+    let done: Option<bool> =
+        sqlx::query_scalar("SELECT bootstrapped_at IS NOT NULL FROM users WHERE id = ?")
+            .bind(user_id)
+            .fetch_optional(&state.pool)
+            .await?;
+    Ok(done.unwrap_or(false))
 }
 
 /// Resolve a bearer API token to a principal restricted to the token's org.
@@ -232,10 +299,15 @@ pub async fn resolve_token(state: &AppState, token: &str) -> Result<CurrentUser>
     let (role_str, slug, org_name) =
         mem.ok_or_else(|| Error::Unauthorized("API token owner left the organization".into()))?;
     let role = std::cmp::min(cap, Role::parse(&role_str)?);
-    sqlx::query("UPDATE api_tokens SET last_used_at = datetime('now') WHERE id = ?")
-        .bind(&token_id)
-        .execute(&state.pool)
-        .await?;
+    // Throttled touch: per-request writes contend with monitor ticks on the
+    // single-writer SQLite file, so only record uses older than five minutes.
+    sqlx::query(
+        "UPDATE api_tokens SET last_used_at = datetime('now') WHERE id = ? \
+         AND (last_used_at IS NULL OR last_used_at < datetime('now', '-5 minutes'))",
+    )
+    .bind(&token_id)
+    .execute(&state.pool)
+    .await?;
     Ok(CurrentUser {
         id: uid,
         github_id,
@@ -251,7 +323,10 @@ pub async fn resolve_token(state: &AppState, token: &str) -> Result<CurrentUser>
 }
 
 /// Resolve an org path segment (id or slug) and enforce a role floor.
-/// Unknown orgs yield `NotFound`; insufficient roles yield `Forbidden`.
+///
+/// Unknown orgs and orgs the caller is not a member of both yield
+/// `NotFound`, so slugs cannot be enumerated by status code; members below
+/// the floor still get `Forbidden`.
 pub async fn authorize_org(
     state: &AppState,
     user: &CurrentUser,
@@ -266,6 +341,9 @@ pub async fn authorize_org(
             .await?;
     match org_id {
         Some(id) => {
+            if user.role_in(&id).is_none() {
+                return Err(Error::NotFound(format!("organization {org_ref}")));
+            }
             user.require(&id, floor)?;
             Ok(id)
         }
@@ -273,10 +351,11 @@ pub async fn authorize_org(
     }
 }
 
-/// Fleet management (servers) is platform-global: it needs an operator, i.e.
-/// `admin` or above in any organization. Node-level RBAC is a later step.
+/// Platform-global actions (servers, org creation, quotas, platform alerts,
+/// the unconfined `proc` runtime, arbitrary binary paths) need an operator.
+/// See [`CurrentUser::is_operator`].
 pub fn require_operator(user: &CurrentUser) -> Result<()> {
-    if user.orgs.iter().any(|o| o.role >= Role::Admin) {
+    if user.is_operator() {
         Ok(())
     } else {
         Err(Error::Forbidden("operator role required".into()))
@@ -342,5 +421,37 @@ mod tests {
         assert_eq!(user.require("o", Role::Developer).unwrap(), Role::Developer);
         assert!(user.require("o", Role::Admin).is_err());
         assert!(user.require("other", Role::Viewer).is_err());
+    }
+
+    fn user_with(orgs: &[(&str, Role)]) -> CurrentUser {
+        CurrentUser {
+            id: "u".into(),
+            github_id: 1,
+            login: "a".into(),
+            name: None,
+            orgs: orgs
+                .iter()
+                .map(|(id, role)| OrgMembership {
+                    org_id: (*id).into(),
+                    slug: (*id).into(),
+                    name: (*id).into(),
+                    role: *role,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn operator_is_scoped_to_the_default_org() {
+        assert!(user_with(&[(DEFAULT_ORG, Role::Owner)]).is_operator());
+        assert!(user_with(&[(DEFAULT_ORG, Role::Admin)]).is_operator());
+        assert!(!user_with(&[(DEFAULT_ORG, Role::Developer)]).is_operator());
+        assert!(!user_with(&[(DEFAULT_ORG, Role::Viewer)]).is_operator());
+        // Owning a self-created org must never confer platform rights.
+        let escalator = user_with(&[(DEFAULT_ORG, Role::Viewer), ("mine", Role::Owner)]);
+        assert!(!escalator.is_operator());
+        assert!(require_operator(&escalator).is_err());
+        assert!(!user_with(&[("mine", Role::Owner)]).is_operator());
+        assert!(!user_with(&[]).is_operator());
     }
 }

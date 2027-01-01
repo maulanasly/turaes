@@ -1,28 +1,30 @@
 //! Application CRUD, deploy, and per-app metric/visitor reads.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::collections::BTreeMap;
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use serde::{Deserialize, Deserializer};
-use sha2::{Digest, Sha256};
 
 use turaes_core::config::Config;
 use turaes_core::db::Pool;
 use turaes_core::models::{Application, Deployment};
 use turaes_core::{Error, Result};
-use turaes_monitor::health;
-use turaes_proxy::{ParkedHost, ParkedReason, RouteTable, Upstream};
-use turaes_runtime::proc::ProcRuntime;
-use turaes_runtime::systemd::SystemdRuntime;
-use turaes_runtime::{AppSpec, DeployOutcome, Deployer, RunState, Runtime, Slot};
+use turaes_runtime::Slot;
 
 use crate::audit;
 use crate::authz::{self, CurrentUser, Role};
+use crate::deploy::{
+    queue_app, queue_hash, queue_static_rollback, remove_local_install, request_action,
+    runtime_for, select_previous_artifact, spec_for, spec_for_slot, Label,
+};
+use crate::extract::OptionalJson;
+use crate::reconcile;
 use crate::routes::app_validation::{self, CheckedDraft, PreflightReport};
-use crate::routes::quotas;
+use crate::routes::registry::{self, DeployBody};
+use crate::routes::{quotas, web};
+use crate::routing::refresh_proxy_routes;
 use crate::state::AppState;
 use turaes_core::FieldIssue;
 
@@ -65,6 +67,75 @@ pub struct CreateApp {
     pub mem_limit_mb: Option<i64>,
     /// CPU ceiling in percent of one core (systemd only).
     pub cpu_quota_pct: Option<i64>,
+    /// No network beyond the server itself (systemd only, default false).
+    pub local_only: Option<bool>,
+    /// Variables, stored together with the app so that a build cannot start
+    /// without them.
+    pub env: Option<BTreeMap<String, String>>,
+    /// Build store to follow instead of a binary on this host.
+    pub builds: Option<crate::follow::Source>,
+    /// Let the server's agent set up nginx and a certificate for `domain`.
+    pub web: Option<web::Settings>,
+}
+
+impl CreateApp {
+    /// The upload limit of the web address to set up, if one was asked for.
+    fn check_web(&self, user: &CurrentUser) -> Result<Option<i64>> {
+        let Some(settings) = &self.web else {
+            return Ok(None);
+        };
+        web::require_operator(user)?;
+        web::check(
+            settings,
+            self.kind.as_deref().unwrap_or("service"),
+            self.server_id.as_deref().unwrap_or("local"),
+            self.domain.as_deref(),
+        )
+        .map(Some)
+    }
+
+    /// An app that follows builds never reads its binary path, but the column
+    /// is required.
+    fn fill_binary_path(&mut self, cfg: &Config) {
+        let missing = self
+            .binary_path
+            .as_deref()
+            .is_none_or(|b| b.trim().is_empty());
+        if self.builds.is_some() && missing {
+            self.binary_path = Some(format!("{}/{}", cfg.runtime.bin_dir, self.name));
+        }
+    }
+
+    /// Check the parts only creation has: variables and build store.
+    async fn check_extras(
+        &self,
+        state: &AppState,
+        user: &CurrentUser,
+    ) -> Vec<Result<Option<crate::follow::Checked>>> {
+        let mut results = Vec::new();
+        if let Some(env) = &self.env {
+            results.push(crate::routes::env::check_all(env).map(|()| None));
+        }
+        if let Some(source) = &self.builds {
+            let kind = self.kind.as_deref().unwrap_or("service");
+            results.push(
+                if let Err(e) = crate::routes::builds::require_operator(user) {
+                    Err(e)
+                } else if kind != "service" || self.command.is_some() {
+                    Err(Error::FieldValidation {
+                        field: "builds_url".into(),
+                        detail: "only web services without an explicit command can follow builds"
+                            .into(),
+                    })
+                } else {
+                    crate::follow::resolve(state, &self.name, source, true)
+                        .await
+                        .map(Some)
+                },
+            );
+        }
+        results
+    }
 }
 
 /// Query for historical stats.
@@ -116,6 +187,8 @@ pub struct UpdateApp {
     /// CPU ceiling in percent of one core (systemd only). Same tri-state.
     #[serde(default, deserialize_with = "deserialize_patch_value")]
     pub cpu_quota_pct: PatchValue<i64>,
+    /// No network beyond the server itself (systemd only).
+    pub local_only: Option<bool>,
     /// Exec argv for interpreted apps (absent keeps, `null` clears).
     #[serde(default, deserialize_with = "deserialize_patch_value")]
     pub command: PatchValue<Vec<String>>,
@@ -186,7 +259,12 @@ fn quota_field(error: Error) -> Error {
 }
 
 /// Build the effective draft for a create request.
-fn draft_from_create(state: &AppState, org_id: &str, input: &CreateApp) -> CheckedDraft {
+fn draft_from_create(
+    state: &AppState,
+    org_id: &str,
+    input: &CreateApp,
+    operator: bool,
+) -> CheckedDraft {
     let command = input.command.clone();
     let args = if command.is_some() {
         None
@@ -204,6 +282,7 @@ fn draft_from_create(state: &AppState, org_id: &str, input: &CreateApp) -> Check
         args,
         command,
         publish_dir: input.publish_dir.clone(),
+        workdir: input.workdir.clone(),
         port: input.port.map(|p| p as i64).unwrap_or(0),
         domain: input.domain.clone(),
         server_id: input.server_id.clone().unwrap_or_else(|| "local".into()),
@@ -213,8 +292,12 @@ fn draft_from_create(state: &AppState, org_id: &str, input: &CreateApp) -> Check
             .unwrap_or_else(|| state.cfg.runtime.driver.clone()),
         mem_limit_mb: input.mem_limit_mb,
         cpu_quota_pct: input.cpu_quota_pct,
+        local_only: input.local_only.unwrap_or(false),
         metrics_path: input.metrics_path.clone(),
+        follows_builds: input.builds.is_some(),
+        web_managed: input.web.is_some(),
         except_app_id: String::new(),
+        operator,
         is_create: true,
         check_domain_budget: input
             .domain
@@ -259,6 +342,7 @@ fn draft_from_update(app: &Application, org_id: &str, input: &UpdateApp) -> Chec
         args,
         command,
         publish_dir: input.publish_dir.clone().apply(app.publish_dir.clone()),
+        workdir: input.workdir.clone().apply(app.workdir.clone()),
         port: input.port.map(|p| p as i64).unwrap_or(app.port),
         domain: input.domain.clone().or(app.domain.clone()),
         server_id: input
@@ -268,8 +352,13 @@ fn draft_from_update(app: &Application, org_id: &str, input: &UpdateApp) -> Chec
         runtime: input.runtime.clone().unwrap_or_else(|| app.runtime.clone()),
         mem_limit_mb: input.mem_limit_mb.clone().apply(app.mem_limit_mb),
         cpu_quota_pct: input.cpu_quota_pct.clone().apply(app.cpu_quota_pct),
+        local_only: input.local_only.unwrap_or(app.local_only),
         metrics_path: input.metrics_path.clone().or(app.metrics_path.clone()),
+        follows_builds: false,
+        web_managed: false,
         except_app_id: app.id.clone(),
+        // Create-only checks read this; updates never consult it.
+        operator: false,
         is_create: false,
         check_domain_budget: norm_input_domain.is_some() && norm_input_domain != app.domain,
         org_id: org_id.to_string(),
@@ -281,6 +370,8 @@ fn draft_from_update(app: &Application, org_id: &str, input: &UpdateApp) -> Chec
 pub struct RollbackBody {
     /// Artifact hash to roll back to (defaults to the previous build).
     pub artifact_hash: Option<String>,
+    /// Redeploy even a yanked release (Admin only).
+    pub force: Option<bool>,
 }
 
 pub(crate) fn validate_name(name: &str) -> Result<()> {
@@ -298,6 +389,18 @@ pub(crate) fn validate_name(name: &str) -> Result<()> {
             "name must be a lowercase slug of a-z, 0-9 and '-'".into(),
         ))
     }
+}
+
+/// The `proc` runtime cannot confine, so the setting would promise a protection
+/// that is not there.
+pub(crate) fn validate_local_only(local_only: bool, runtime: &str) -> Result<()> {
+    if local_only && runtime == "proc" {
+        return Err(Error::FieldValidation {
+            field: "local_only".into(),
+            detail: "requires systemd; choose systemd or allow internet access".into(),
+        });
+    }
+    Ok(())
 }
 
 /// Fetch an app scoped to an organization. Cross-org ids yield `NotFound` so
@@ -351,6 +454,17 @@ pub(crate) async fn ensure_port_free(
     offset: i64,
     except_id: &str,
 ) -> Result<()> {
+    // The blue/green pair must fit the 16-bit range: without this, slot B
+    // truncates on `as u16` and the proxy dials a phantom port.
+    if port <= 0 || port > 65535 || port + offset > 65535 {
+        return Err(Error::FieldValidation {
+            field: "port".into(),
+            detail: format!(
+                "port {port} (or its blue/green pair at {}) is outside 1-65535",
+                port + offset
+            ),
+        });
+    }
     let paired = port + offset;
     let clash: Option<String> = sqlx::query_scalar(
         "SELECT name FROM applications \
@@ -373,197 +487,6 @@ pub(crate) async fn ensure_port_free(
         )));
     }
     Ok(())
-}
-
-/// Assemble the runtime spec for an app (unslotted).
-pub fn spec_for(cfg: &Config, app: &Application) -> AppSpec {
-    spec_for_slot(cfg, app, None, app.port as u16)
-}
-
-/// The spec for the currently-active slot (for lifecycle: stop/start/restart).
-pub fn active_spec(cfg: &Config, app: &Application) -> AppSpec {
-    let offset = cfg.runtime.slot_offset as i64;
-    match app.active_port {
-        Some(ap) if ap == app.port + offset => spec_for_slot(cfg, app, Some(Slot::B), ap as u16),
-        Some(ap) => spec_for_slot(cfg, app, Some(Slot::A), ap as u16),
-        None => spec_for(cfg, app),
-    }
-}
-
-/// Assemble a slot-scoped runtime spec (blue/green).
-pub fn spec_for_slot(cfg: &Config, app: &Application, slot: Option<Slot>, port: u16) -> AppSpec {
-    let instance = match slot {
-        Some(s) => format!("{}-{}", app.name, s.as_str()),
-        None => app.name.clone(),
-    };
-    AppSpec {
-        name: app.name.clone(),
-        slot,
-        binary_path: app.binary_path.clone(),
-        installed_path: format!("{}/{}", cfg.runtime.bin_dir, app.name),
-        args: app.args.clone(),
-        port,
-        state_dir: format!("{}/{}", cfg.runtime.state_dir, app.name),
-        env_file: Some(format!("{}/{}.env", cfg.runtime.env_dir, instance)),
-        user: None,
-        mem_limit_mb: app.mem_limit_mb.map(|m| m as u64),
-        cpu_quota_pct: app.cpu_quota_pct.map(|c| c as u32),
-        kind: app.kind.clone(),
-        command: app
-            .command
-            .as_deref()
-            .and_then(|c| serde_json::from_str(c).ok()),
-        workdir: app.workdir.clone(),
-        publish_dir: app.publish_dir.clone(),
-    }
-}
-
-/// Rebuild and publish the proxy routing table from the database.
-///
-/// Routes each app's domain and the dashboard host to their loopback ports.
-/// No-op when the proxy is disabled.
-/// Parked reason for an application status. Anything else routes normally —
-/// notably `deploying` (the old slot still serves until cutover) and
-/// `unknown` (transient probe state that must not flap live traffic).
-/// The explicit maintenance flag wins over every status.
-fn parked_reason(status: &str, maintenance: bool) -> Option<ParkedReason> {
-    if maintenance {
-        return Some(ParkedReason::Maintenance);
-    }
-    match status {
-        "stopped" => Some(ParkedReason::Stopped),
-        "failed" | "unhealthy" => Some(ParkedReason::Unhealthy),
-        _ => None,
-    }
-}
-
-/// Split hostnames into live routes vs parked maintenance entries.
-/// Pure so the partition is unit-tested; only hosts with placed upstreams
-/// are considered (workers and undeployed apps keep their 404).
-fn partition_hosts(
-    status_by_app: &HashMap<String, (String, String, bool)>,
-    by_app: &HashMap<String, Vec<Upstream>>,
-    hostnames: &[(String, String)],
-) -> (HashMap<String, Vec<Upstream>>, HashMap<String, ParkedHost>) {
-    let mut routes: HashMap<String, Vec<Upstream>> = HashMap::new();
-    let mut parked: HashMap<String, ParkedHost> = HashMap::new();
-    for (app_id, domain) in hostnames {
-        let Some(ups) = by_app.get(app_id) else {
-            continue;
-        };
-        let host = domain.to_lowercase();
-        match status_by_app
-            .get(app_id)
-            .and_then(|(_, status, maintenance)| parked_reason(status, *maintenance))
-        {
-            Some(reason) => {
-                let app = status_by_app
-                    .get(app_id)
-                    .map(|(name, _, _)| name.clone())
-                    .unwrap_or_default();
-                parked.insert(host, ParkedHost { app, reason });
-            }
-            None => {
-                routes.entry(host).or_default().extend(ups.iter().cloned());
-            }
-        }
-    }
-    (routes, parked)
-}
-
-pub async fn refresh_proxy_routes(state: &AppState) -> Result<()> {
-    let Some(router) = &state.proxy_router else {
-        return Ok(());
-    };
-
-    // Placements (replicas) joined with their server address.
-    // Route to the active blue/green slot port (falls back to the base port).
-    // Workers bind nothing and are never routed.
-    let placements: Vec<(String, String, i64)> = sqlx::query_as(
-        "SELECT p.application_id, s.address, COALESCE(a.active_port, p.port) AS port \
-         FROM app_servers p \
-         JOIN servers s ON s.id = p.server_id \
-         JOIN applications a ON a.id = p.application_id \
-         WHERE a.kind != 'worker'",
-    )
-    .fetch_all(&state.pool)
-    .await?;
-    let mut by_app: HashMap<String, Vec<Upstream>> = HashMap::new();
-    for (app_id, address, port) in placements {
-        by_app.entry(app_id).or_default().push(Upstream {
-            host: address,
-            port: port as u16,
-            tls: false,
-        });
-    }
-
-    // App name + status + maintenance flag per id; parked hosts name the
-    // application, not the host.
-    let status_rows: Vec<(String, String, String, bool)> =
-        sqlx::query_as("SELECT id, name, status, maintenance FROM applications")
-            .fetch_all(&state.pool)
-            .await?;
-    let status_by_app: HashMap<String, (String, String, bool)> = status_rows
-        .into_iter()
-        .map(|(id, name, status, maintenance)| (id, (name, status, maintenance)))
-        .collect();
-
-    // Primary domain per app.
-    let mut hostnames: Vec<(String, String)> = sqlx::query_as(
-        "SELECT id, domain FROM applications WHERE domain IS NOT NULL AND domain != ''",
-    )
-    .fetch_all(&state.pool)
-    .await?;
-
-    // Domain aliases.
-    let mut aliases: Vec<(String, String)> =
-        sqlx::query_as("SELECT application_id, domain FROM domains")
-            .fetch_all(&state.pool)
-            .await?;
-    hostnames.append(&mut aliases);
-
-    // Split into live routes vs parked maintenance entries by status.
-    let (mut routes, parked) = partition_hosts(&status_by_app, &by_app, &hostnames);
-
-    if let Some(host) = state.cfg.dashboard_host() {
-        routes
-            .entry(host.to_lowercase())
-            .or_default()
-            .push(Upstream {
-                host: "127.0.0.1".into(),
-                port: state.cfg.server.port,
-                tls: false,
-            });
-    }
-
-    router.publish_if_changed(
-        RouteTable::new(state.cfg.server.base_domain.clone(), routes).with_parked(parked),
-    );
-    Ok(())
-}
-
-/// Select a supervisor backend by name.
-pub fn runtime_for(cfg: &Config, driver: &str) -> Arc<dyn Runtime> {
-    match driver {
-        "proc" => Arc::new(ProcRuntime::new(&cfg.runtime.state_dir)),
-        _ => Arc::new(SystemdRuntime::new(
-            &cfg.runtime.unit_dir,
-            &cfg.runtime.bin_dir,
-        )),
-    }
-}
-
-pub(crate) async fn load_env(state: &AppState, app_id: &str) -> Result<BTreeMap<String, String>> {
-    let rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT key, value_enc FROM env_vars WHERE application_id = ?")
-            .bind(app_id)
-            .fetch_all(&state.pool)
-            .await?;
-    let mut env = BTreeMap::new();
-    for (key, sealed) in rows {
-        env.insert(key, state.secrets.open(&sealed)?);
-    }
-    Ok(env)
 }
 
 /// `GET /api/v1/orgs/{org}/apps`
@@ -724,7 +647,12 @@ pub struct PreflightBody {
     pub runtime: Option<String>,
     pub mem_limit_mb: Option<i64>,
     pub cpu_quota_pct: Option<i64>,
+    /// No network beyond the server itself.
+    pub local_only: Option<bool>,
     pub metrics_path: Option<String>,
+    pub env: Option<BTreeMap<String, String>>,
+    pub builds: Option<crate::follow::Source>,
+    pub web: Option<web::Settings>,
 }
 
 /// `POST /api/v1/orgs/{org}/apps/preflight` — validate a draft without
@@ -777,6 +705,7 @@ pub async fn preflight(
                         .cpu_quota_pct
                         .map(PatchValue::Value)
                         .unwrap_or(PatchValue::Missing),
+                    local_only: input.local_only,
                     command: input
                         .command
                         .clone()
@@ -791,10 +720,8 @@ pub async fn preflight(
                 },
             )
         }
-        None => draft_from_create(
-            &state,
-            &org_id,
-            &CreateApp {
+        None => {
+            let mut create = CreateApp {
                 name: input.name.clone().unwrap_or_default(),
                 description: None,
                 binary_path: input.binary_path.clone(),
@@ -812,8 +739,22 @@ pub async fn preflight(
                 auto_restart: None,
                 mem_limit_mb: input.mem_limit_mb,
                 cpu_quota_pct: input.cpu_quota_pct,
-            },
-        ),
+                local_only: input.local_only,
+                env: input.env.clone(),
+                builds: input.builds.clone(),
+                web: input.web.clone(),
+            };
+            if let Err(e) = create.check_web(&user) {
+                extra.push(app_validation::error_to_issue(e, "web"));
+            }
+            create.fill_binary_path(&state.cfg);
+            for result in create.check_extras(&state, &user).await {
+                if let Err(e) = result {
+                    extra.push(app_validation::error_to_issue(e, "builds_url"));
+                }
+            }
+            draft_from_create(&state, &org_id, &create, user.is_operator())
+        }
     };
     let (mut errors, warnings, checks) = app_validation::validate_draft(&state, &draft).await;
     errors.extend(extra);
@@ -830,10 +771,28 @@ pub async fn create(
     State(state): State<AppState>,
     Extension(user): Extension<CurrentUser>,
     Path(org): Path<String>,
-    Json(input): Json<CreateApp>,
+    Json(mut input): Json<CreateApp>,
 ) -> Result<(StatusCode, Json<serde_json::Value>)> {
     let org_id = authz::authorize_org(&state, &user, &org, Role::Admin).await?;
+    // Hold across quota check and INSERT so concurrent creates cannot
+    // over-admit past the org budgets.
+    let _org_guard = state.org_create_lock(&org_id).await;
     validate_name(&input.name).map_err(|error| at_field(error, "name"))?;
+    input.fill_binary_path(&state.cfg);
+    let mut builds = None;
+    for result in input.check_extras(&state, &user).await {
+        builds = result?;
+    }
+    let web = input.check_web(&user)?;
+    app_validation::check_unit_fields(&app_validation::UnitFields {
+        args: input.args.as_deref(),
+        command: input.command.as_deref(),
+        workdir: input.workdir.as_deref(),
+        binary_path: input.binary_path.as_deref(),
+        publish_dir: input.publish_dir.as_deref(),
+        metrics_path: input.metrics_path.as_deref(),
+        health_path: input.health_path.as_deref(),
+    })?;
     let (kind, port, binary_path) = resolve_kind_shape(&input).await?;
     let id = uuid::Uuid::new_v4().to_string();
     let runtime = input
@@ -846,7 +805,26 @@ pub async fn create(
             detail: "choose systemd or turaes (proc)".into(),
         });
     }
+    crate::exec_policy::require_runtime_allowed(&user, &runtime)?;
+    // Command apps exec argv[0] in place as the app user and never copy it;
+    // binaries and static trees are read by the control plane on deploy.
+    if input.command.is_none() {
+        let field = if kind == "static" {
+            "publish_dir"
+        } else {
+            "binary_path"
+        };
+        crate::exec_policy::require_source_allowed(
+            &state.cfg.runtime,
+            &user,
+            &input.name,
+            field,
+            &binary_path,
+        )?;
+    }
     let server_id = input.server_id.clone().unwrap_or_else(|| "local".into());
+    app_validation::ensure_name_installable(&state, &input.name, &server_id, user.is_operator())
+        .await?;
     let server_exists: i64 = sqlx::query_scalar("SELECT count(*) FROM servers WHERE id = ?")
         .bind(&server_id)
         .fetch_one(&state.pool)
@@ -857,12 +835,15 @@ pub async fn create(
             detail: format!("server '{server_id}' does not exist"),
         });
     }
+    app_validation::require_server_can_run(&kind, input.command.is_some(), &server_id)?;
     if port != 0 {
         ensure_port_free(&state.pool, port, state.cfg.runtime.slot_offset as i64, "")
             .await
             .map_err(|error| at_field(error, "port"))?;
     }
     validate_limits(input.mem_limit_mb, input.cpu_quota_pct, &runtime)?;
+    let local_only = input.local_only.unwrap_or(false);
+    validate_local_only(local_only, &runtime)?;
     quotas::ensure_capacity(
         &state.pool,
         &org_id,
@@ -892,12 +873,20 @@ pub async fn create(
         .map(serde_json::to_string)
         .transpose()
         .map_err(|e| Error::BadRequest(format!("invalid command argv: {e}")))?;
+    // Last, so that a refused app leaves nothing at the store, and before the
+    // app exists, so that a refusal by the store leaves no app.
+    if let Some(source) = &builds {
+        source.allow(&state, &input.name).await?;
+    }
+    // One transaction: the follower must never see the app without its variables.
+    let env = input.env.unwrap_or_default();
+    let mut tx = state.pool.begin().await?;
     let inserted = sqlx::query_as::<_, Application>(
         "INSERT INTO applications \
          (id, org_id, name, description, binary_path, args, port, health_path, metrics_path, domain, \
-          server_id, runtime, auto_restart, mem_limit_mb, cpu_quota_pct, kind, command, workdir, \
-          publish_dir, status, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'stopped', datetime('now'), datetime('now')) \
+          server_id, runtime, auto_restart, mem_limit_mb, cpu_quota_pct, local_only, kind, command, workdir, \
+          publish_dir, status, desired_state, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'stopped', 'stopped', datetime('now'), datetime('now')) \
          RETURNING *",
     )
     .bind(&id)
@@ -918,11 +907,12 @@ pub async fn create(
     .bind(input.auto_restart.unwrap_or(true) as i64)
     .bind(input.mem_limit_mb)
     .bind(input.cpu_quota_pct)
+    .bind(local_only)
     .bind(&kind)
     .bind(&command_json)
     .bind(&input.workdir)
     .bind(&input.publish_dir)
-    .fetch_one(&state.pool)
+    .fetch_one(&mut *tx)
     .await
     .map_err(map_unique_name)
     .map_err(|error| at_field(error, "name"))?;
@@ -936,8 +926,26 @@ pub async fn create(
     .bind(&inserted.id)
     .bind(&inserted.server_id)
     .bind(inserted.port)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
+    for (key, value) in &env {
+        sqlx::query(
+            "INSERT INTO env_vars (id, application_id, key, value_enc) VALUES (?, ?, ?, ?)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&inserted.id)
+        .bind(key)
+        .bind(state.secrets.seal(value)?)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if let Some(source) = &builds {
+        crate::follow::save(&mut tx, &inserted.id, source).await?;
+    }
+    if let Some(max_body_mb) = web {
+        web::save(&mut tx, &inserted.id, max_body_mb).await?;
+    }
+    tx.commit().await?;
 
     audit::record(
         &state,
@@ -947,9 +955,23 @@ pub async fn create(
         "app.create",
         Some("application"),
         Some(&inserted.id),
-        Some(&serde_json::json!({"name": inserted.name, "port": inserted.port}).to_string()),
+        Some(
+            &serde_json::json!({
+                "name": inserted.name,
+                "port": inserted.port,
+                "env": env.keys().collect::<Vec<_>>(),
+                "builds": builds.as_ref().map(|b| &b.url),
+                "repo": builds.as_ref().and_then(|b| b.repo()),
+                "web": web.and(inserted.domain.as_ref()),
+            })
+            .to_string(),
+        ),
     )
     .await?;
+
+    // Publish so the new hostname resolves immediately (parked, until the
+    // first deploy cuts a live slot over) instead of 404ing.
+    let _ = refresh_proxy_routes(&state).await;
 
     Ok((
         StatusCode::CREATED,
@@ -974,7 +996,27 @@ pub async fn get(
 ) -> Result<Json<serde_json::Value>> {
     let org_id = authz::authorize_org(&state, &user, &org, Role::Viewer).await?;
     let app = fetch_org_app(&state.pool, &org_id, &id).await?;
-    Ok(Json(serde_json::json!({ "application": app })))
+    let builds = crate::follow::status(&state.pool, &app.id).await?;
+    let web = web::status(&state.pool, &app.id).await?;
+    Ok(Json(
+        serde_json::json!({ "application": app, "builds": builds, "web": web }),
+    ))
+}
+
+/// Remove an app, and its units if they are on this host. A worker's agent
+/// drops its own once the app is gone.
+pub(crate) async fn remove_app(state: &AppState, app: &Application) -> Result<()> {
+    if app.server_id == "local" {
+        let request = request_action(state, app, "remove").await?;
+        reconcile::wait_for_action(state, &app.id, request).await?;
+        return Ok(());
+    }
+    sqlx::query("DELETE FROM applications WHERE id = ?")
+        .bind(&app.id)
+        .execute(&state.pool)
+        .await?;
+    let _ = refresh_proxy_routes(state).await;
+    Ok(())
 }
 
 /// `DELETE /api/v1/orgs/{org}/apps/{id}`
@@ -997,30 +1039,75 @@ pub async fn delete(
         Some(&serde_json::json!({"name": app.name}).to_string()),
     )
     .await?;
-    let runtime = runtime_for(&state.cfg, &app.runtime);
-    let offset = state.cfg.runtime.slot_offset as i64;
-    let _ = runtime.remove(&spec_for(&state.cfg, &app)).await;
-    for (slot, port) in [(Slot::A, app.port), (Slot::B, app.port + offset)] {
-        let spec = spec_for_slot(&state.cfg, &app, Some(slot), port as u16);
-        let _ = runtime.remove(&spec).await;
+    let builds = crate::follow::status(&state.pool, &id).await?;
+    remove_app(&state, &app).await?;
+    if let Some(builds) = builds {
+        crate::store_admin::forbid(&state, &builds.url, &app.name).await;
     }
-    sqlx::query("DELETE FROM applications WHERE id = ?")
-        .bind(&id)
-        .execute(&state.pool)
-        .await?;
     let _ = refresh_proxy_routes(&state).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// `POST /api/v1/orgs/{org}/apps/{id}/deploy`
+///
+/// Without a body, redeploys the app's configured binary path (existing
+/// behavior). With `{version}` or `{channel}`, deploys the pinned registry
+/// hash instead (registry holds service binaries in v1).
 pub async fn deploy(
     State(state): State<AppState>,
     Extension(user): Extension<CurrentUser>,
     Path((org, id)): Path<(String, String)>,
+    OptionalJson(body): OptionalJson<DeployBody>,
 ) -> Result<Json<serde_json::Value>> {
     let org_id = authz::authorize_org(&state, &user, &org, Role::Developer).await?;
     let app = fetch_org_app(&state.pool, &org_id, &id).await?;
-    let (dep_id, out) = deploy_app(&state, &app).await?;
+    // A body naming neither version nor channel is the classic redeploy.
+    let pinned = body.and_then(|b| match (b.version, b.channel) {
+        (None, None) => None,
+        (version, channel) => Some((version, channel)),
+    });
+    let (dep_id, version) = match pinned {
+        None => (queue_app(&state, &app).await?, None),
+        Some((version, channel)) => {
+            // A pushed release is new code; on a proc app it would run as root.
+            crate::exec_policy::require_runtime_allowed(&user, &app.runtime)?;
+            if app.kind != "service" || app.command.is_some() {
+                return Err(Error::BadRequest(format!(
+                    "versioned deploys hold service binaries in v1; '{}' is {}",
+                    app.name,
+                    if app.command.is_some() {
+                        "a command app"
+                    } else {
+                        "not a service"
+                    }
+                )));
+            }
+            let (release, hash) = registry::resolve_release(
+                &state.pool,
+                &org_id,
+                &app.id,
+                version.as_deref(),
+                channel.as_deref(),
+            )
+            .await?;
+            if !crate::remote::ensure_local(&state, &hash).await? {
+                return Err(Error::NotFound(format!(
+                    "release {} pins {} which is not in the store",
+                    release.version, hash
+                )));
+            }
+            // Pin provenance: which release (and human version) this deploy
+            // resolved, so yanked builds stay answerable after the fact.
+            let label = Label {
+                release_id: Some(&release.id),
+                version: Some(&release.version),
+            };
+            let dep_id = queue_hash(&state, &app, &hash, label).await?;
+            (dep_id, Some(release.version))
+        }
+    };
+    // Before waiting, which ends early if the client goes away.
+    let artifact = queued_hash(&state, &dep_id).await?;
     audit::record(
         &state,
         Some(&org_id),
@@ -1029,526 +1116,27 @@ pub async fn deploy(
         "app.deploy",
         Some("deployment"),
         Some(&dep_id),
-        Some(&serde_json::json!({"artifact": out.artifact_hash}).to_string()),
+        Some(&serde_json::json!({"artifact": artifact, "version": version}).to_string()),
     )
     .await?;
+    let out = reconcile::wait(&state, &dep_id).await?;
     Ok(Json(serde_json::json!({
         "deployment_id": dep_id,
         "state": out.state,
         "artifact_hash": out.artifact_hash,
+        "version": version,
         "log": out.log,
     })))
 }
 
-/// Install + restart an app, persisting the deployment record.
-///
-/// Stores the current binary in the artifact store first, then deploys from the
-/// stored (content-addressed) copy — so rollback and remote agents can reuse it.
-/// Shared by the HTTP handler and the `turaes app deploy` CLI command.
-/// Identity hash for command apps: `cmd:<sha256(argv JSON)>`. The code lives
-/// wherever argv[0] resolves (venv, host interpreter); the hash names the
-/// config generation, not bytes, so rollback means a fresh restart cutover.
-pub(crate) fn command_identity_hash(app: &Application) -> Result<String> {
-    let argv = app
-        .command
-        .as_deref()
-        .ok_or_else(|| Error::Internal("command app is missing its argv".into()))?;
-    let digest = Sha256::digest(argv.as_bytes());
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        hex.push_str(&format!("{b:02x}"));
-    }
-    Ok(format!("cmd:{hex}"))
-}
-
-/// What gets installed: a stored file, or an argv identity (command apps
-/// execute in place — argv[0] may be a bare `PATH` name, never stored).
-enum Artifact {
-    File(String),
-    Command(String),
-}
-
-pub async fn deploy_app(state: &AppState, app: &Application) -> Result<(String, DeployOutcome)> {
-    // Static apps sync directories, not files; remote agents only speak files.
-    if app.kind == "static" {
-        if app.server_id != "local" {
-            return Err(Error::BadRequest(format!(
-                "remote deploy of static app '{}' is not implemented yet (agent ships files, not trees)",
-                app.name
-            )));
-        }
-        return deploy_static(state, app).await;
-    }
-
-    // Command apps execute in place; remote agents only speak files.
-    if app.command.is_some() {
-        let hash = command_identity_hash(app)?;
-        if app.server_id == "local" {
-            return deploy_artifact(state, app, Artifact::Command(hash)).await;
-        }
-        return Err(Error::BadRequest(format!(
-            "remote deploy of command app '{}' is not implemented yet (agent transport carries files, not argv)",
-            app.name
-        )));
-    }
-
-    let hash = state
-        .artifacts
-        .put_file(std::path::Path::new(&app.binary_path))
-        .await?;
-
-    if app.server_id == "local" {
-        let source = state
-            .artifacts
-            .path_for(&hash)?
-            .to_string_lossy()
-            .to_string();
-        return deploy_app_source(state, app, source).await;
-    }
-
-    // Remote: queue the artifact for the node's agent to reconcile.
-    let dep_id = uuid::Uuid::new_v4().to_string();
-    sqlx::query(
-        "INSERT INTO deployments (id, application_id, status, artifact_hash, started_at) \
-         VALUES (?, ?, 'queued', ?, datetime('now'))",
+async fn queued_hash(state: &AppState, dep_id: &str) -> Result<Option<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT artifact_hash FROM deployments WHERE id = ?")
+            .bind(dep_id)
+            .fetch_optional(&state.pool)
+            .await?
+            .flatten(),
     )
-    .bind(&dep_id)
-    .bind(&app.id)
-    .bind(&hash)
-    .execute(&state.pool)
-    .await?;
-    sqlx::query(
-        "UPDATE applications SET status = 'deploying', updated_at = datetime('now') WHERE id = ?",
-    )
-    .bind(&app.id)
-    .execute(&state.pool)
-    .await?;
-    tracing::info!(app = %app.name, server = %app.server_id, hash = %hash, "deploy queued for agent");
-    Ok((
-        dep_id,
-        DeployOutcome {
-            artifact_hash: hash,
-            state: RunState::Unknown,
-            log: "queued for agent".into(),
-        },
-    ))
-}
-
-/// Pick the inactive blue/green slot for the next deploy.
-/// Returns (target slot, target port, previous spec, previous is legacy).
-async fn pick_inactive_slot(
-    state: &AppState,
-    app: &Application,
-    runtime: &Arc<dyn Runtime>,
-) -> (Slot, i64, Option<AppSpec>, bool) {
-    let offset = state.cfg.runtime.slot_offset as i64;
-    let port_a = app.port;
-    let port_b = app.port + offset;
-    match app.active_port {
-        None => {
-            // Migrate a running legacy (unslotted) unit to slot B without a
-            // port clash; a never-deployed app starts on slot A.
-            let legacy = spec_for(&state.cfg, app);
-            let running = matches!(runtime.status(&legacy).await, Ok(RunState::Running));
-            if running {
-                (Slot::B, port_b, Some(legacy), true)
-            } else {
-                (Slot::A, port_a, None, false)
-            }
-        }
-        Some(active) if active == port_b => (
-            Slot::A,
-            port_a,
-            Some(spec_for_slot(&state.cfg, app, Some(Slot::B), port_b as u16)),
-            false,
-        ),
-        Some(_) => (
-            Slot::B,
-            port_b,
-            Some(spec_for_slot(&state.cfg, app, Some(Slot::A), port_a as u16)),
-            false,
-        ),
-    }
-}
-
-/// Hash a publish directory (relative paths + bytes) for static deploy history.
-/// Format: `dir:<hex>`. The files themselves live in the per-slot public
-/// directories; the hash is the identity, not a retrieval key.
-async fn dir_content_hash(publish_dir: &str) -> Result<String> {
-    let root = std::path::Path::new(publish_dir);
-    if !root.is_dir() {
-        return Err(Error::BadRequest(format!(
-            "publish_dir '{publish_dir}' is not a directory"
-        )));
-    }
-    let mut files: Vec<std::path::PathBuf> = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let mut entries = tokio::fs::read_dir(&dir)
-            .await
-            .map_err(|e| Error::Internal(format!("failed to read {}: {e}", dir.display())))?;
-        while let Some(entry) = entries
-            .next_entry()
-            .await
-            .map_err(|e| Error::Internal(format!("failed to list {}: {e}", dir.display())))?
-        {
-            let path = entry.path();
-            let ftype = entry
-                .file_type()
-                .await
-                .map_err(|e| Error::Internal(format!("failed to stat {}: {e}", path.display())))?;
-            if ftype.is_dir() {
-                stack.push(path);
-            } else if ftype.is_file() {
-                files.push(path);
-            }
-        }
-    }
-    files.sort();
-    let mut hasher = Sha256::new();
-    let mut empty = true;
-    for path in files {
-        empty = false;
-        let rel = path.strip_prefix(root).unwrap_or(&path);
-        hasher.update(rel.to_string_lossy().as_bytes());
-        hasher.update([0u8]);
-        let bytes = tokio::fs::read(&path)
-            .await
-            .map_err(|e| Error::Internal(format!("failed to read {}: {e}", path.display())))?;
-        hasher.update(&bytes);
-    }
-    if empty {
-        tracing::warn!(dir = publish_dir, "deploying an empty publish directory");
-    }
-    let mut hex = String::with_capacity(64);
-    for b in hasher.finalize() {
-        hex.push_str(&format!("{b:02x}"));
-    }
-    Ok(format!("dir:{hex}"))
-}
-
-/// Finish a successful slot deploy: cut `active_port` over, record history,
-/// refresh the proxy, then drain the previous slot.
-#[allow(clippy::too_many_arguments)]
-async fn cutover(
-    state: &AppState,
-    app: &Application,
-    dep_id: &str,
-    port: i64,
-    artifact_hash: &str,
-    log: &str,
-    previous: Option<AppSpec>,
-    prev_legacy: bool,
-) -> Result<()> {
-    let runtime = runtime_for(&state.cfg, &app.runtime);
-    sqlx::query(
-        "UPDATE applications SET active_port = ?, status = 'running', updated_at = datetime('now') \
-         WHERE id = ?",
-    )
-    .bind(port)
-    .bind(&app.id)
-    .execute(&state.pool)
-    .await?;
-    sqlx::query(
-        "UPDATE deployments SET status = 'running', artifact_hash = ?, log = ?, \
-         finished_at = datetime('now') WHERE id = ?",
-    )
-    .bind(artifact_hash)
-    .bind(log)
-    .bind(dep_id)
-    .execute(&state.pool)
-    .await?;
-    let _ = refresh_proxy_routes(state).await;
-
-    // Drain/replace the previous instance after a short window.
-    if let Some(prev) = previous {
-        tokio::time::sleep(std::time::Duration::from_secs(state.cfg.runtime.drain_secs)).await;
-        if prev_legacy {
-            // Legacy unslotted unit is superseded by the slots.
-            let _ = runtime.remove(&prev).await;
-        } else {
-            let _ = runtime.stop(&prev).await;
-        }
-    }
-    Ok(())
-}
-
-/// Deploy a `static` app: sync the publish dir into the inactive slot's public
-/// directory, serve it, gate on the always-200 health endpoint, then cut over.
-pub async fn deploy_static(state: &AppState, app: &Application) -> Result<(String, DeployOutcome)> {
-    let publish_dir = app
-        .publish_dir
-        .as_deref()
-        .ok_or_else(|| Error::BadRequest("static app is missing publish_dir".into()))?;
-    let hash = dir_content_hash(publish_dir).await?;
-    let env = load_env(state, &app.id).await?;
-    let runtime = runtime_for(&state.cfg, &app.runtime);
-    let (slot, port, previous, prev_legacy) = pick_inactive_slot(state, app, &runtime).await;
-    let spec = spec_for_slot(&state.cfg, app, Some(slot), port as u16);
-    let dep_id = uuid::Uuid::new_v4().to_string();
-    sqlx::query(
-        "INSERT INTO deployments (id, application_id, status, started_at) \
-         VALUES (?, ?, 'installing', datetime('now'))",
-    )
-    .bind(&dep_id)
-    .bind(&app.id)
-    .execute(&state.pool)
-    .await?;
-
-    let outcome = Deployer::new(runtime.clone())
-        .deploy_static(&spec, &env)
-        .await;
-    let out = match outcome {
-        Ok(out) => out,
-        Err(e) => {
-            let _ = runtime.stop(&spec).await;
-            fail_deployment(state, app, &dep_id, &format!("start failed: {e}")).await?;
-            return Err(e);
-        }
-    };
-
-    // The file server always answers 200; the gate still proves it serves.
-    if !health_gate(state, app, port).await {
-        let _ = runtime.stop(&spec).await;
-        fail_deployment(state, app, &dep_id, "new slot failed health check").await?;
-        return Err(Error::Internal(
-            "deploy failed health check; previous slot kept".into(),
-        ));
-    }
-
-    let log = format!("static {hash}\nsynced {publish_dir}\n{}", out.log);
-    cutover(
-        state,
-        app,
-        &dep_id,
-        port,
-        &hash,
-        &log,
-        previous,
-        prev_legacy,
-    )
-    .await?;
-    Ok((
-        dep_id,
-        DeployOutcome {
-            artifact_hash: hash,
-            state: RunState::Running,
-            log,
-        },
-    ))
-}
-
-/// Roll back a `static` app by cutting back to the slot whose public
-/// directory still exists (the generic artifact store holds no file trees).
-pub async fn rollback_static(
-    state: &AppState,
-    app: &Application,
-) -> Result<(String, DeployOutcome)> {
-    let offset = state.cfg.runtime.slot_offset as i64;
-    let other = match app.active_port {
-        Some(ap) if ap == app.port + offset => (Slot::A, app.port),
-        Some(_) => (Slot::B, app.port + offset),
-        None => {
-            return Err(Error::BadRequest(
-                "static app was never deployed; nothing to roll back to".into(),
-            ));
-        }
-    };
-    let spec = spec_for_slot(&state.cfg, app, Some(other.0), other.1 as u16);
-    if tokio::fs::metadata(spec.public_dir()).await.is_err() {
-        return Err(Error::BadRequest(
-            "no previous static slot survives to roll back to".into(),
-        ));
-    }
-    let runtime = runtime_for(&state.cfg, &app.runtime);
-    runtime.start(&spec).await?;
-    if !health_gate(state, app, other.1).await {
-        let _ = runtime.stop(&spec).await;
-        return Err(Error::Internal(
-            "previous static slot failed health check".into(),
-        ));
-    }
-    let dep_id = uuid::Uuid::new_v4().to_string();
-    let hash = dir_content_hash(app.publish_dir.as_deref().unwrap_or_default())
-        .await
-        .unwrap_or_else(|_| "dir:unknown".into());
-    sqlx::query(
-        "INSERT INTO deployments (id, application_id, status, artifact_hash, log, started_at, finished_at) \
-         VALUES (?, ?, 'rolled_back', ?, 'cut back to previous static slot', datetime('now'), datetime('now'))",
-    )
-    .bind(&dep_id)
-    .bind(&app.id)
-    .bind(&hash)
-    .execute(&state.pool)
-    .await?;
-    cutover_no_drain(state, app, other.1).await?;
-    Ok((
-        dep_id,
-        DeployOutcome {
-            artifact_hash: hash,
-            state: RunState::Running,
-            log: "cut back to previous static slot".into(),
-        },
-    ))
-}
-
-/// Cut `active_port` over without draining (rollback already runs the target).
-async fn cutover_no_drain(state: &AppState, app: &Application, port: i64) -> Result<()> {
-    sqlx::query(
-        "UPDATE applications SET active_port = ?, status = 'running', updated_at = datetime('now') \
-         WHERE id = ?",
-    )
-    .bind(port)
-    .bind(&app.id)
-    .execute(&state.pool)
-    .await?;
-    let _ = refresh_proxy_routes(state).await;
-    Ok(())
-}
-
-/// Deploy an app from an explicit on-disk artifact `source`, using blue/green
-/// slots: start the inactive slot, health-gate it, then cut the route over and
-/// drain the previous slot. The previous slot is left installed for rollback.
-///
-/// Workers skip the health gate (nothing listens): a clean start is success.
-pub async fn deploy_app_source(
-    state: &AppState,
-    app: &Application,
-    source: String,
-) -> Result<(String, DeployOutcome)> {
-    deploy_artifact(state, app, Artifact::File(source)).await
-}
-
-/// Shared slot-deploy body for stored files and argv identities.
-async fn deploy_artifact(
-    state: &AppState,
-    app: &Application,
-    artifact: Artifact,
-) -> Result<(String, DeployOutcome)> {
-    let env = load_env(state, &app.id).await?;
-
-    // Target the inactive slot; remember the previous slot to drain on success.
-    let runtime = runtime_for(&state.cfg, &app.runtime);
-
-    // (target slot, target port, previous spec, previous is legacy-unslotted)
-    let (slot, port, previous, prev_legacy) = pick_inactive_slot(state, app, &runtime).await;
-
-    let mut spec = spec_for_slot(&state.cfg, app, Some(slot), port as u16);
-    // Files deploy from the stored copy; argv identities keep executing the
-    // command in place (runtimes skip the install for `command` specs).
-    let precomputed_hash = match artifact {
-        Artifact::File(source) => {
-            spec.binary_path = source;
-            None
-        }
-        Artifact::Command(hash) => Some(hash),
-    };
-    let dep_id = uuid::Uuid::new_v4().to_string();
-
-    sqlx::query(
-        "INSERT INTO deployments (id, application_id, status, started_at) \
-         VALUES (?, ?, 'installing', datetime('now'))",
-    )
-    .bind(&dep_id)
-    .bind(&app.id)
-    .execute(&state.pool)
-    .await?;
-
-    let deployer = Deployer::new(runtime.clone());
-    let outcome = match precomputed_hash {
-        Some(hash) => deployer.deploy_with_hash(&spec, &env, hash).await,
-        None => deployer.deploy(&spec, &env).await,
-    };
-    let out = match outcome {
-        Ok(out) => out,
-        Err(e) => {
-            let _ = runtime.stop(&spec).await;
-            fail_deployment(state, app, &dep_id, &format!("start failed: {e}")).await?;
-            return Err(e);
-        }
-    };
-
-    // Health-gate the new slot before cutting over (zero-downtime only if it
-    // is up). Workers bind nothing: a clean start is success.
-    if app.kind != "worker" && !health_gate(state, app, port).await {
-        let _ = runtime.stop(&spec).await;
-        fail_deployment(state, app, &dep_id, "new slot failed health check").await?;
-        return Err(Error::Internal(
-            "deploy failed health check; previous slot kept".into(),
-        ));
-    }
-
-    cutover(
-        state,
-        app,
-        &dep_id,
-        port,
-        &out.artifact_hash,
-        &out.log,
-        previous,
-        prev_legacy,
-    )
-    .await?;
-
-    Ok((dep_id, out))
-}
-
-/// Poll the app's health endpoint on `port` until healthy (bounded).
-async fn health_gate(state: &AppState, app: &Application, port: i64) -> bool {
-    let url = format!("http://127.0.0.1:{}{}", port, app.health_path);
-    for _ in 0..20 {
-        if health::probe(&state.http, &url, std::time::Duration::from_secs(2))
-            .await
-            .is_healthy()
-        {
-            return true;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    }
-    false
-}
-
-async fn fail_deployment(
-    state: &AppState,
-    app: &Application,
-    dep_id: &str,
-    reason: &str,
-) -> Result<()> {
-    // A failed replacement should not mark a still-serving previous slot down.
-    let app_status = if app.active_port.is_some() && app.status == "running" {
-        "running"
-    } else {
-        "failed"
-    };
-    sqlx::query(
-        "UPDATE deployments SET status = 'failed', log = ?, finished_at = datetime('now') WHERE id = ?",
-    )
-    .bind(reason)
-    .bind(dep_id)
-    .execute(&state.pool)
-    .await?;
-    sqlx::query("UPDATE applications SET status = ?, updated_at = datetime('now') WHERE id = ?")
-        .bind(app_status)
-        .bind(&app.id)
-        .execute(&state.pool)
-        .await?;
-    Ok(())
-}
-
-fn ensure_local(app: &Application) -> Result<()> {
-    if app.server_id != "local" {
-        return Err(Error::BadRequest(format!(
-            "remote deploy to server '{}' is not implemented yet (N1: agent transport)",
-            app.server_id
-        )));
-    }
-    Ok(())
-}
-
-/// Pick the most recent deployment hash that differs from the current one.
-pub(crate) fn select_previous_artifact(hashes: &[String]) -> Option<String> {
-    let current = hashes.first()?;
-    hashes.iter().find(|h| *h != current).cloned()
 }
 
 /// `POST /api/v1/orgs/{org}/apps/{id}/rollback` — redeploy a build (previous by default).
@@ -1556,23 +1144,27 @@ pub async fn rollback(
     State(state): State<AppState>,
     Extension(user): Extension<CurrentUser>,
     Path((org, id)): Path<(String, String)>,
-    body: Option<Json<RollbackBody>>,
+    OptionalJson(body): OptionalJson<RollbackBody>,
 ) -> Result<Json<serde_json::Value>> {
     let org_id = authz::authorize_org(&state, &user, &org, Role::Developer).await?;
     let app = fetch_org_app(&state.pool, &org_id, &id).await?;
-    ensure_local(&app)?;
+    // Earlier builds may predate the app becoming proc (or be any hash the
+    // org holds), so swapping code under a root process is operator-only.
+    crate::exec_policy::require_runtime_allowed(&user, &app.runtime)?;
+    if app.server_id != "local" && (app.kind == "static" || app.command.is_some()) {
+        return Err(Error::BadRequest(
+            "workers only run prebuilt binaries, so there is no build to roll back to".into(),
+        ));
+    }
     // Static trees live in the slot directories, not the artifact store.
     if app.kind == "static" {
-        if body
-            .as_ref()
-            .is_some_and(|Json(b)| b.artifact_hash.is_some())
-        {
+        if body.as_ref().is_some_and(|b| b.artifact_hash.is_some()) {
             return Err(Error::FieldValidation {
                 field: "artifact_hash".into(),
                 detail: "static rollback switches to the previous retained slot; an explicit build target is not supported".into(),
             });
         }
-        let (dep_id, out) = rollback_static(&state, &app).await?;
+        let dep_id = queue_static_rollback(&state, &app).await?;
         audit::record(
             &state,
             Some(&org_id),
@@ -1581,9 +1173,10 @@ pub async fn rollback(
             "app.rollback",
             Some("deployment"),
             Some(&dep_id),
-            Some(&serde_json::json!({"rolled_back_to": out.artifact_hash}).to_string()),
+            Some(&serde_json::json!({"rolled_back_to": "previous slot"}).to_string()),
         )
         .await?;
+        let out = reconcile::wait(&state, &dep_id).await?;
         return Ok(Json(serde_json::json!({
             "deployment_id": dep_id,
             "rolled_back_to": out.artifact_hash,
@@ -1598,13 +1191,19 @@ pub async fn rollback(
             detail: "command apps do not retain previous argv configurations; restore the desired command in turaes.yaml, run turaes apply, then deploy".into(),
         });
     }
-    let target = body.and_then(|Json(b)| b.artifact_hash);
+    let target = body.as_ref().and_then(|b| b.artifact_hash.clone());
+    let force = body.as_ref().is_some_and(|b| b.force == Some(true));
     let previous = match target {
         Some(hash) => hash,
         None => {
             let hashes: Vec<String> = sqlx::query_scalar(
+                // The newest is what to leave, so it counts even if it failed.
+                // Going back to an older one that failed helps nobody.
                 "SELECT artifact_hash FROM deployments \
-                 WHERE application_id = ? AND artifact_hash IS NOT NULL ORDER BY rowid DESC",
+                 WHERE application_id = ?1 AND artifact_hash IS NOT NULL \
+                   AND (status != 'failed' OR rowid = (SELECT max(rowid) FROM deployments \
+                        WHERE application_id = ?1 AND artifact_hash IS NOT NULL)) \
+                 ORDER BY rowid DESC",
             )
             .bind(&app.id)
             .fetch_all(&state.pool)
@@ -1616,17 +1215,59 @@ pub async fn rollback(
             })?
         }
     };
-    if !state.artifacts.has(&previous) {
+    // A hash must have run under this app: store-wide hashes are unguessable
+    // but can leak via logs and dashboards, and cross-app redeploys would
+    // otherwise need no access to the victim.
+    let bare = previous
+        .strip_prefix("sha256:")
+        .unwrap_or(&previous)
+        .to_string();
+    let owned: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM deployments \
+         WHERE application_id = ? AND (artifact_hash = ? OR artifact_hash = ?)",
+    )
+    .bind(&app.id)
+    .bind(&previous)
+    .bind(&bare)
+    .fetch_one(&state.pool)
+    .await?;
+    if owned == 0 {
+        return Err(Error::NotFound(format!(
+            "build {previous} never ran under '{}'",
+            app.name
+        )));
+    }
+    // Yanked releases stay redeployable only deliberately: explicit force by
+    // an admin. Otherwise a yanked (bad) binary comes straight back.
+    let bare = previous
+        .strip_prefix("sha256:")
+        .unwrap_or(&previous)
+        .to_string();
+    let yanked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM releases r JOIN artifacts t ON t.id = r.artifact_id \
+         WHERE r.application_id = ? AND r.is_yanked != 0 \
+           AND (t.hash = ? OR t.hash = ?)",
+    )
+    .bind(&app.id)
+    .bind(&previous)
+    .bind(&bare)
+    .fetch_one(&state.pool)
+    .await?;
+    if yanked > 0 {
+        if !force {
+            return Err(Error::Conflict(format!(
+                "build {previous} was yanked; pass {{\"force\":true}} as an admin to redeploy it"
+            )));
+        }
+        authz::authorize_org(&state, &user, &org, Role::Admin).await?;
+    }
+    // Last, so only a permitted rollback can trigger a download from R2.
+    if !crate::remote::ensure_local(&state, &previous).await? {
         return Err(Error::NotFound(format!(
             "build {previous} is no longer in the store"
         )));
     }
-    let source = state
-        .artifacts
-        .path_for(&previous)?
-        .to_string_lossy()
-        .to_string();
-    let (dep_id, out) = deploy_app_source(&state, &app, source).await?;
+    let dep_id = queue_hash(&state, &app, &previous, Label::default()).await?;
     audit::record(
         &state,
         Some(&org_id),
@@ -1638,6 +1279,7 @@ pub async fn rollback(
         Some(&serde_json::json!({"rolled_back_to": previous}).to_string()),
     )
     .await?;
+    let out = reconcile::wait(&state, &dep_id).await?;
     Ok(Json(serde_json::json!({
         "deployment_id": dep_id,
         "rolled_back_to": previous,
@@ -1645,32 +1287,6 @@ pub async fn rollback(
         "artifact_hash": out.artifact_hash,
         "log": out.log,
     })))
-}
-
-/// Run a lifecycle action (`stop`/`start`/`restart`) and persist the state.
-async fn lifecycle(
-    state: &AppState,
-    app: &Application,
-    action: &str,
-) -> Result<Json<serde_json::Value>> {
-    ensure_local(app)?;
-    let spec = active_spec(&state.cfg, app);
-    let runtime = runtime_for(&state.cfg, &app.runtime);
-    match action {
-        "stop" => runtime.stop(&spec).await?,
-        "start" => runtime.start(&spec).await?,
-        _ => runtime.restart(&spec).await?,
-    }
-    let st = runtime.status(&spec).await.unwrap_or(RunState::Unknown);
-    sqlx::query("UPDATE applications SET status = ?, updated_at = datetime('now') WHERE id = ?")
-        .bind(st.as_status())
-        .bind(&app.id)
-        .execute(&state.pool)
-        .await?;
-    // Republish so stop parks the hostnames (maintenance page) and start
-    // restores them. Change-detected: restarts are a no-op publish.
-    let _ = refresh_proxy_routes(state).await;
-    Ok(Json(serde_json::json!({ "state": st })))
 }
 
 /// `POST /api/v1/orgs/{org}/apps/{id}/stop`
@@ -1681,7 +1297,7 @@ pub async fn stop(
 ) -> Result<Json<serde_json::Value>> {
     let org_id = authz::authorize_org(&state, &user, &org, Role::Developer).await?;
     let app = fetch_org_app(&state.pool, &org_id, &id).await?;
-    let out = lifecycle(&state, &app, "stop").await?;
+    let request = request_action(&state, &app, "stop").await?;
     audit::record(
         &state,
         Some(&org_id),
@@ -1693,7 +1309,8 @@ pub async fn stop(
         None,
     )
     .await?;
-    Ok(out)
+    let st = reconcile::wait_for_action(&state, &app.id, request).await?;
+    Ok(Json(serde_json::json!({ "state": st })))
 }
 
 /// `POST /api/v1/orgs/{org}/apps/{id}/start`
@@ -1704,7 +1321,7 @@ pub async fn start(
 ) -> Result<Json<serde_json::Value>> {
     let org_id = authz::authorize_org(&state, &user, &org, Role::Developer).await?;
     let app = fetch_org_app(&state.pool, &org_id, &id).await?;
-    let out = lifecycle(&state, &app, "start").await?;
+    let request = request_action(&state, &app, "start").await?;
     audit::record(
         &state,
         Some(&org_id),
@@ -1716,7 +1333,8 @@ pub async fn start(
         None,
     )
     .await?;
-    Ok(out)
+    let st = reconcile::wait_for_action(&state, &app.id, request).await?;
+    Ok(Json(serde_json::json!({ "state": st })))
 }
 
 /// `POST /api/v1/orgs/{org}/apps/{id}/restart`
@@ -1727,7 +1345,7 @@ pub async fn restart(
 ) -> Result<Json<serde_json::Value>> {
     let org_id = authz::authorize_org(&state, &user, &org, Role::Developer).await?;
     let app = fetch_org_app(&state.pool, &org_id, &id).await?;
-    let out = lifecycle(&state, &app, "restart").await?;
+    let request = request_action(&state, &app, "restart").await?;
     audit::record(
         &state,
         Some(&org_id),
@@ -1739,7 +1357,8 @@ pub async fn restart(
         None,
     )
     .await?;
-    Ok(out)
+    let st = reconcile::wait_for_action(&state, &app.id, request).await?;
+    Ok(Json(serde_json::json!({ "state": st })))
 }
 
 /// Toggle explicit maintenance mode: the proxy parks the app's hostnames
@@ -1788,7 +1407,31 @@ pub async fn update(
     Json(input): Json<UpdateApp>,
 ) -> Result<Json<serde_json::Value>> {
     let org_id = authz::authorize_org(&state, &user, &org, Role::Admin).await?;
+    // Same quota race as create: hold across check and UPDATE.
+    let _org_guard = state.org_create_lock(&org_id).await;
+    fetch_org_app(&state.pool, &org_id, &id).await?;
+    // A placement change resets active_port and stops slots; interleaved
+    // with a deploy's cutover, that would leave active_port naming the old
+    // placement. Lock only after the org check so unknown ids add no locks.
+    let _deploy_guard = state.deploy_lock(&id).await;
     let app = fetch_org_app(&state.pool, &org_id, &id).await?;
+    // Only the values this request sets: an unrelated edit must not be
+    // blocked by a stored row (the renderer refuses those at deploy).
+    fn set<T>(value: &PatchValue<T>) -> Option<&T> {
+        match value {
+            PatchValue::Value(v) => Some(v),
+            _ => None,
+        }
+    }
+    app_validation::check_unit_fields(&app_validation::UnitFields {
+        args: input.args.as_deref(),
+        command: set(&input.command).map(Vec::as_slice),
+        workdir: set(&input.workdir).map(String::as_str),
+        binary_path: None,
+        publish_dir: set(&input.publish_dir).map(String::as_str),
+        metrics_path: input.metrics_path.as_deref(),
+        health_path: input.health_path.as_deref(),
+    })?;
 
     let runtime = input.runtime.unwrap_or_else(|| app.runtime.clone());
     if !matches!(runtime.as_str(), "systemd" | "proc") {
@@ -1797,6 +1440,9 @@ pub async fn update(
             detail: "choose systemd or turaes (proc)".into(),
         });
     }
+    // Checked on the effective runtime, not just a changed one: editing the
+    // command, args or workdir of an existing proc app is root execution too.
+    crate::exec_policy::require_runtime_allowed(&user, &runtime)?;
     let server_id = input.server_id.unwrap_or_else(|| app.server_id.clone());
     let exists: i64 = sqlx::query_scalar("SELECT count(*) FROM servers WHERE id = ?")
         .bind(&server_id)
@@ -1816,6 +1462,12 @@ pub async fn update(
             detail: "workers do not listen on a port".into(),
         });
     }
+    if app.kind != "worker" && port == 0 {
+        return Err(Error::FieldValidation {
+            field: "port".into(),
+            detail: "is required for a service or static site".into(),
+        });
+    }
     if port != 0 && port != app.port {
         ensure_port_free(&state.pool, port, state.cfg.runtime.slot_offset as i64, &id)
             .await
@@ -1824,6 +1476,8 @@ pub async fn update(
     let mem_limit_mb = input.mem_limit_mb.apply(app.mem_limit_mb);
     let cpu_quota_pct = input.cpu_quota_pct.apply(app.cpu_quota_pct);
     validate_limits(mem_limit_mb, cpu_quota_pct, &runtime)?;
+    let local_only = input.local_only.unwrap_or(app.local_only);
+    validate_local_only(local_only, &runtime)?;
     quotas::ensure_capacity(&state.pool, &org_id, &id, mem_limit_mb, cpu_quota_pct)
         .await
         .map_err(quota_field)?;
@@ -1859,6 +1513,10 @@ pub async fn update(
             app_validation::ensure_domain_available(&state.pool, d, &id).await?;
         }
     }
+    web::guard_update(&state.pool, &user, &app, &server_id, domain.as_deref()).await?;
+    let domain_change = (domain.as_deref().unwrap_or_default()
+        != app.domain.as_deref().unwrap_or_default())
+    .then(|| serde_json::json!({ "from": app.domain, "to": domain }));
     // Command/workdir/publish changes take effect on the next deploy. A new
     // command re-points the executable (binary_path tracks argv[0]).
     let command_was_set = matches!(&input.command, PatchValue::Value(_));
@@ -1898,6 +1556,16 @@ pub async fn update(
             detail: "static sites serve files and cannot run a command".into(),
         });
     }
+    if command_was_set && crate::follow::status(&state.pool, &id).await?.is_some() {
+        return Err(Error::FieldValidation {
+            field: "command".into(),
+            detail: "this app follows a build store; stop following it first".into(),
+        });
+    }
+    // Only when this request causes it, so older rows stay editable.
+    if command_was_set || server_id != app.server_id {
+        app_validation::require_server_can_run(&app.kind, command.is_some(), &server_id)?;
+    }
     let workdir = input.workdir.apply(app.workdir);
     let publish_dir_was_set = matches!(&input.publish_dir, PatchValue::Value(_));
     let publish_dir = input.publish_dir.apply(app.publish_dir);
@@ -1932,16 +1600,41 @@ pub async fn update(
     let args = if command_was_set {
         None
     } else {
-        input.args.or(app.args)
+        // An empty value clears them.
+        input.args.or(app.args).filter(|a| !a.trim().is_empty())
     };
     let binary_path = match &command {
         Some(argv) => argv[0].clone(),
         None => app.binary_path.clone(),
     };
-    let updated = sqlx::query_as::<_, Application>(
+    // Only new sources are checked, so non-operators can still edit apps an
+    // operator pointed at a host path. Clearing a command counts as new: the
+    // old argv[0] becomes a binary the control plane copies on deploy.
+    if app.kind == "static" {
+        if let (true, Some(dir)) = (publish_dir_was_set, publish_dir.as_deref()) {
+            crate::exec_policy::require_source_allowed(
+                &state.cfg.runtime,
+                &user,
+                &app.name,
+                "publish_dir",
+                dir,
+            )?;
+        }
+    } else if command.is_none() && app.command.is_some() {
+        crate::exec_policy::require_source_allowed(
+            &state.cfg.runtime,
+            &user,
+            &app.name,
+            "binary_path",
+            &binary_path,
+        )?;
+    }
+    // Snapshot the previous placement before the UPDATE below moves app fields.
+    let prev_placement = (app.port, app.server_id.clone(), app.runtime.clone());
+    let mut updated = sqlx::query_as::<_, Application>(
         "UPDATE applications SET description = ?, args = ?, port = ?, health_path = ?, \
           metrics_path = ?, domain = ?, runtime = ?, auto_restart = ?, server_id = ?, \
-         mem_limit_mb = ?, cpu_quota_pct = ?, binary_path = ?, command = ?, workdir = ?, \
+         mem_limit_mb = ?, cpu_quota_pct = ?, local_only = ?, binary_path = ?, command = ?, workdir = ?, \
          publish_dir = ?, \
          updated_at = datetime('now') WHERE id = ? RETURNING *",
     )
@@ -1956,6 +1649,7 @@ pub async fn update(
     .bind(&server_id)
     .bind(mem_limit_mb)
     .bind(cpu_quota_pct)
+    .bind(local_only)
     .bind(&binary_path)
     .bind(
         command
@@ -1970,6 +1664,10 @@ pub async fn update(
     .fetch_one(&state.pool)
     .await?;
 
+    if domain_change.is_some() {
+        web::mark_changed(&state.pool, &id).await?;
+    }
+
     // Keep the placement in sync (single-placement model).
     sqlx::query("UPDATE app_servers SET server_id = ?, port = ? WHERE application_id = ?")
         .bind(&server_id)
@@ -1977,6 +1675,63 @@ pub async fn update(
         .bind(&id)
         .execute(&state.pool)
         .await?;
+
+    // A moved app must cut over fresh: reset the slot pointer so lifecycle
+    // and monitor never address the previous ports, stop the previous local
+    // slots best-effort, and tell the caller to redeploy. An app that leaves
+    // this host is removed, since a stopped unit would return on reboot; a
+    // worker's agent does the same when an app leaves it.
+    let mut note = None;
+    let (prev_port, prev_server, prev_runtime) = prev_placement;
+    if updated.port != prev_port || server_id != prev_server || runtime != prev_runtime {
+        sqlx::query(
+            "UPDATE applications SET active_port = NULL, drain_slot = NULL, drain_at = NULL, \
+             action = NULL, \
+             updated_at = datetime('now') WHERE id = ?",
+        )
+        .bind(&id)
+        .execute(&state.pool)
+        .await?;
+        if server_id == "local" && prev_server != "local" {
+            // What the other server never got to must not start here by itself.
+            sqlx::query(
+                "UPDATE deployments SET status = 'superseded', finished_at = datetime('now') \
+                 WHERE application_id = ? AND status = 'queued'",
+            )
+            .bind(&id)
+            .execute(&state.pool)
+            .await?;
+        }
+        updated.active_port = None;
+        if prev_server == "local" && server_id != "local" {
+            let mut prev_app = updated.clone();
+            prev_app.port = prev_port;
+            prev_app.server_id = prev_server;
+            prev_app.runtime = prev_runtime;
+            remove_local_install(&state.cfg, &prev_app).await;
+        } else if prev_server == "local" {
+            let rt = runtime_for(&state.cfg, &prev_runtime);
+            let offset = state.cfg.runtime.slot_offset as i64;
+            // Unit names derive from the app name + slot; reuse the updated
+            // row with the previous port filled back in.
+            let mut prev_app = updated.clone();
+            prev_app.port = prev_port;
+            for slot_port in [prev_port, prev_port + offset] {
+                if let Ok(p) = u16::try_from(slot_port) {
+                    let slot = if slot_port == prev_port + offset {
+                        Slot::B
+                    } else {
+                        Slot::A
+                    };
+                    let _ = rt
+                        .stop(&spec_for_slot(&state.cfg, &prev_app, Some(slot), p))
+                        .await;
+                }
+            }
+            let _ = rt.stop(&spec_for(&state.cfg, &prev_app)).await;
+        }
+        note = Some("placement changed; redeploy to cut over to the new port/server");
+    }
 
     audit::record(
         &state,
@@ -1986,12 +1741,17 @@ pub async fn update(
         "app.update",
         Some("application"),
         Some(&app.id),
-        Some(&serde_json::json!({"port": port, "server_id": server_id}).to_string()),
+        Some(
+            &serde_json::json!({"port": port, "server_id": server_id, "domain": domain_change})
+                .to_string(),
+        ),
     )
     .await?;
 
     let _ = refresh_proxy_routes(&state).await;
-    Ok(Json(serde_json::json!({ "application": updated })))
+    Ok(Json(
+        serde_json::json!({ "application": updated, "note": note }),
+    ))
 }
 
 /// `GET /api/v1/orgs/{org}/apps/{id}/stats`
@@ -2050,7 +1810,7 @@ pub async fn deployments(
     let limit = q.limit.unwrap_or(20).clamp(1, 200);
     let rows = sqlx::query_as::<_, Deployment>(
         "SELECT id, application_id, status, artifact_hash, substr(log, 1, 2000) AS log, \
-         previous_artifact, started_at, finished_at \
+         previous_artifact, release_id, resolved_version, started_at, finished_at \
          FROM deployments WHERE application_id = ? ORDER BY rowid DESC LIMIT ?",
     )
     .bind(&id)
@@ -2062,9 +1822,7 @@ pub async fn deployments(
 
 #[cfg(test)]
 mod tests {
-    use super::{parked_reason, partition_hosts, select_previous_artifact, PatchValue, UpdateApp};
-    use std::collections::HashMap;
-    use turaes_proxy::{ParkedReason, Upstream};
+    use super::*;
 
     #[test]
     fn patch_values_distinguish_missing_null_and_value() {
@@ -2079,80 +1837,16 @@ mod tests {
     }
 
     #[test]
-    fn picks_previous_distinct_artifact() {
-        let hs = vec!["sha256:aa".into(), "sha256:aa".into(), "sha256:bb".into()];
-        assert_eq!(select_previous_artifact(&hs).as_deref(), Some("sha256:bb"));
-        assert_eq!(select_previous_artifact(&["sha256:aa".into()]), None);
-        assert_eq!(select_previous_artifact(&[]), None);
-    }
-
-    fn upstream(port: u16) -> Upstream {
-        Upstream {
-            host: "127.0.0.1".into(),
-            port,
-            tls: false,
-        }
-    }
-
-    #[test]
-    fn parked_reason_covers_non_routable_statuses() {
-        assert_eq!(parked_reason("stopped", false), Some(ParkedReason::Stopped));
+    fn slot_overlap_runs_both_ways() {
+        use crate::routes::app_validation::slot_overlapping_names;
+        assert_eq!(slot_overlapping_names("foo"), vec!["foo-a", "foo-b"]);
         assert_eq!(
-            parked_reason("failed", false),
-            Some(ParkedReason::Unhealthy)
+            slot_overlapping_names("foo-a"),
+            vec!["foo-a-a", "foo-a-b", "foo"]
         );
         assert_eq!(
-            parked_reason("unhealthy", false),
-            Some(ParkedReason::Unhealthy)
+            slot_overlapping_names("foo-b"),
+            vec!["foo-b-a", "foo-b-b", "foo"]
         );
-        // Deploying keeps the old slot live; unknown is transient — both route.
-        assert_eq!(parked_reason("running", false), None);
-        assert_eq!(parked_reason("deploying", false), None);
-        assert_eq!(parked_reason("unknown", false), None);
-        // The explicit flag wins over every status, including running.
-        assert_eq!(
-            parked_reason("running", true),
-            Some(ParkedReason::Maintenance)
-        );
-        assert_eq!(
-            parked_reason("deploying", true),
-            Some(ParkedReason::Maintenance)
-        );
-    }
-
-    #[test]
-    fn partition_hosts_parks_by_status_not_by_absence() {
-        let mut status_by_app = HashMap::new();
-        status_by_app.insert("a".into(), ("web".into(), "running".into(), false));
-        status_by_app.insert("b".into(), ("old".into(), "stopped".into(), false));
-        status_by_app.insert("c".into(), ("sick".into(), "unhealthy".into(), false));
-        status_by_app.insert("m".into(), ("held".into(), "running".into(), true));
-        status_by_app.insert("w".into(), ("bg".into(), "stopped".into(), false));
-        let mut by_app = HashMap::new();
-        by_app.insert("a".into(), vec![upstream(8000)]);
-        by_app.insert("b".into(), vec![upstream(8100)]);
-        by_app.insert("c".into(), vec![upstream(8200)]);
-        by_app.insert("m".into(), vec![upstream(8300)]);
-        // Worker `w` has a domain but no placements: neither routed nor parked.
-        let hostnames = vec![
-            ("a".into(), "web.test".into()),
-            ("b".into(), "old.test".into()),
-            ("c".into(), "sick.test".into()),
-            ("c".into(), "alias.test".into()),
-            ("m".into(), "held.test".into()),
-            ("w".into(), "bg.test".into()),
-            ("ghost".into(), "ghost.test".into()),
-        ];
-        let (routes, parked) = partition_hosts(&status_by_app, &by_app, &hostnames);
-        assert_eq!(routes.len(), 1);
-        assert_eq!(routes["web.test"][0].port, 8000);
-        assert_eq!(parked.len(), 4);
-        assert_eq!(parked["old.test"].app, "old");
-        assert_eq!(parked["old.test"].reason, ParkedReason::Stopped);
-        assert_eq!(parked["sick.test"].reason, ParkedReason::Unhealthy);
-        assert_eq!(parked["alias.test"].app, "sick");
-        assert_eq!(parked["held.test"].reason, ParkedReason::Maintenance);
-        assert!(!parked.contains_key("bg.test"));
-        assert!(!routes.contains_key("ghost.test"));
     }
 }

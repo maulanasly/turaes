@@ -8,6 +8,8 @@ use rust_embed::RustEmbed;
 
 #[derive(RustEmbed)]
 #[folder = "static"]
+// Design previews are dev-only mockups; they must not ship in production.
+#[exclude = "preview/*"]
 struct Assets;
 
 fn mime_for(path: &str) -> &'static str {

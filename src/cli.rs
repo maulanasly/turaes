@@ -31,12 +31,17 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Take a timestamped SQLite snapshot into the backup dir (and prune).
-    Backup,
+    /// Take a timestamped SQLite snapshot into the backup dir (and prune), then
+    /// copy it to R2 when R2 is configured.
+    Backup {
+        /// List the snapshots stored in R2 instead of taking one.
+        #[arg(long)]
+        list_remote: bool,
+    },
     /// Restore the database from a snapshot file. Stop turaes first and pass
     /// `--force` to confirm.
     Restore {
-        /// Snapshot file to restore from.
+        /// Snapshot file, or `r2:latest` / `r2:<name>` to download it from R2.
         file: PathBuf,
         /// Confirm turaes is stopped and the database may be replaced.
         #[arg(long)]
@@ -66,6 +71,40 @@ pub enum Command {
         /// Loopback port to bind.
         #[arg(long)]
         port: u16,
+    },
+    /// Print a checked copy of a SQLite database (internal: the agent runs this
+    /// as the app's user).
+    #[command(hide = true)]
+    CopyDb {
+        #[arg(long)]
+        database: PathBuf,
+    },
+    /// Run a store that CI uploads builds to and a control plane fetches from.
+    /// Needs no other configuration; put HTTPS in front of it.
+    Builds {
+        /// Where builds are kept.
+        #[arg(
+            long,
+            env = "TURAES_BUILDS_DIR",
+            default_value = "/var/lib/turaes-builds"
+        )]
+        dir: PathBuf,
+        /// Listen address.
+        #[arg(long, env = "TURAES_BUILDS_BIND", default_value = "127.0.0.1:8791")]
+        bind: String,
+        /// Public https:// URL, which upload tokens must name as audience.
+        #[arg(long, env = "TURAES_BUILDS_URL")]
+        url: String,
+        /// SHA-256 (hex) of the token that may read builds.
+        #[arg(long, env = "TURAES_BUILDS_READ_TOKEN_SHA256")]
+        read_token_sha256: String,
+        /// SHA-256 (hex) of the token that may change who uploads. Leave it
+        /// out to allow only the sources given here.
+        #[arg(long, env = "TURAES_BUILDS_ADMIN_TOKEN_SHA256", default_value = "")]
+        admin_token_sha256: String,
+        /// Who may upload: `app=owner/repo@branch:workflow.yml`, comma separated.
+        #[arg(long, env = "TURAES_BUILDS_SOURCES", default_value = "")]
+        sources: String,
     },
     /// Apply a `turaes.yaml` manifest: create or update the app, domains, env
     /// and health checks (config only; deploy separately).
@@ -105,7 +144,7 @@ pub enum Command {
     },
     /// Run as a node agent: register with the control plane and heartbeat.
     Agent {
-        /// Control-plane gRPC endpoint, e.g. http://10.0.0.2:9443.
+        /// Control-plane gRPC endpoint, e.g. http://10.0.0.2:9443 or https://… with TLS.
         #[arg(long, env = "TURAES_CONTROL_URL")]
         control: String,
         /// Control-plane HTTP base for artifacts, e.g. http://10.0.0.2:8787.
@@ -123,19 +162,40 @@ pub enum Command {
         /// Heartbeat interval in seconds.
         #[arg(long, env = "TURAES_AGENT_INTERVAL", default_value_t = 15)]
         interval: u64,
+        /// Where the agent keeps its issued token (0600). Re-registering a
+        /// bound server name requires it.
+        #[arg(
+            long,
+            env = "TURAES_AGENT_TOKEN_FILE",
+            default_value = "/var/lib/turaes/agent.token"
+        )]
+        token_file: String,
+        /// PEM CA bundle to trust for an https:// control plane with a
+        /// private or self-signed certificate.
+        #[arg(long, env = "TURAES_CONTROL_CA")]
+        control_ca: Option<String>,
+        /// Address visitors reach this node at. Only used to say which DNS
+        /// record a new domain needs.
+        #[arg(long, env = "TURAES_AGENT_PUBLIC_ADDRESS", default_value = "")]
+        public_address: String,
     },
     /// Run as a standalone Pingora edge that pulls routes from the control plane.
     /// Requires a build with `--features proxy`.
     Edge {
-        /// Control-plane gRPC endpoint, e.g. http://10.0.0.2:9443.
+        /// Control-plane gRPC endpoint, e.g. http://10.0.0.2:9443 or https://… with TLS.
         #[arg(long, env = "TURAES_CONTROL_URL")]
         control: String,
-        /// Shared control token.
-        #[arg(long, env = "TURAES_AGENT_TOKEN")]
+        /// Edge token (must match TURAES_EDGE_TOKEN on the control plane; the
+        /// agent join token is not accepted).
+        #[arg(long, env = "TURAES_EDGE_TOKEN")]
         token: String,
         /// Route refresh interval in seconds.
         #[arg(long, default_value_t = 10)]
         interval: u64,
+        /// PEM CA bundle to trust for an https:// control plane with a
+        /// private or self-signed certificate.
+        #[arg(long, env = "TURAES_CONTROL_CA")]
+        control_ca: Option<String>,
     },
 }
 
@@ -205,12 +265,29 @@ pub enum ServerCommand {
         /// Server id or name.
         id: String,
     },
+    /// Unbind the server's agent so a new agent may register under its name
+    /// (e.g. after reinstalling a node by hand).
+    ResetAgent {
+        /// Server id or name.
+        id: String,
+    },
 }
 
 /// Local (non-HTTP) application management.
 #[derive(Debug, Subcommand)]
 #[allow(clippy::large_enum_variant)]
 pub enum AppCommand {
+    /// List the backups of an app in R2, or download one.
+    Backups {
+        /// Application name; it may be deleted already.
+        name: String,
+        /// Copy to download: a name from the list, or `latest`.
+        #[arg(long)]
+        get: Option<String>,
+        /// Where to put it (default: the copy's name, in this directory).
+        #[arg(long, requires = "get")]
+        to: Option<PathBuf>,
+    },
     /// Register an application.
     Add {
         /// Lowercase slug (unit + install name).
@@ -261,6 +338,25 @@ pub enum AppCommand {
     Rollback {
         /// Application name.
         name: String,
+    },
+    /// Deploy new builds from a build store by themselves. Without options,
+    /// show what the app follows.
+    Follow {
+        /// Application name.
+        name: String,
+        /// Build store URL.
+        #[arg(long, requires = "token_file")]
+        url: Option<String>,
+        /// File holding the read token.
+        #[arg(long, requires = "url")]
+        token_file: Option<PathBuf>,
+        /// File holding the store's admin key. Saves it, so that the dashboard
+        /// can set which repository uploads an app.
+        #[arg(long, conflicts_with_all = ["url", "off"])]
+        admin_token_file: Option<PathBuf>,
+        /// Stop following.
+        #[arg(long, conflicts_with = "url")]
+        off: bool,
     },
     /// Remove an application: stop its runtime units and delete it.
     Remove {

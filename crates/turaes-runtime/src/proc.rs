@@ -44,25 +44,8 @@ impl ProcRuntime {
     }
 }
 
-/// Parse an `EnvironmentFile` body (KEY=VALUE, optional double quotes).
-pub fn parse_env_file(body: &str) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    for line in body.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            let v = v.trim();
-            let v = v
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(v);
-            map.insert(k.trim().to_string(), v.replace("\\\"", "\""));
-        }
-    }
-    map
-}
+/// Shared with the systemd runtime so a value parses the same under both.
+pub use crate::systemd::parse_env_file;
 
 /// Keep the last `n` lines of a log body.
 pub fn tail(body: &str, n: usize) -> String {
@@ -88,11 +71,10 @@ impl Runtime for ProcRuntime {
             if let Some(parent) = Path::new(env_file).parent() {
                 tokio::fs::create_dir_all(parent).await?;
             }
-            let body = env
-                .iter()
-                .map(|(k, v)| format!("{k}={v}\n"))
-                .collect::<String>();
-            tokio::fs::write(env_file, body).await?;
+            // Raw `k=v` lines would let a newline in one value define
+            // another variable; the systemd encoding quotes it instead.
+            let body = crate::systemd::render_env_file(env)?;
+            crate::runtime::write_env_file(env_file, &body).await?;
         }
         Ok(())
     }
@@ -163,7 +145,10 @@ impl Runtime for ProcRuntime {
 
     async fn stop(&self, spec: &AppSpec) -> Result<()> {
         if let Some(pid) = self.read_pid(spec).await {
-            let _ = Command::new("kill").arg(pid.to_string()).status().await;
+            let _ = Command::new(crate::tools::KILL)
+                .arg(pid.to_string())
+                .status()
+                .await;
             let _ = tokio::fs::remove_file(self.pid_path(spec)).await;
         }
         Ok(())
@@ -185,7 +170,7 @@ impl Runtime for ProcRuntime {
         let Some(pid) = self.read_pid(spec).await else {
             return Ok(RunState::Stopped);
         };
-        let alive = Command::new("kill")
+        let alive = Command::new(crate::tools::KILL)
             .args(["-0", &pid.to_string()])
             .status()
             .await
@@ -242,6 +227,7 @@ mod tests {
             user: None,
             mem_limit_mb: None,
             cpu_quota_pct: None,
+            local_only: false,
             kind: "service".into(),
             command: None,
             workdir: None,

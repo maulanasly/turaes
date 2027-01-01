@@ -19,8 +19,8 @@ LimitNOFILE=65535
 NoNewPrivileges=true
 # Sandbox the control plane. It still runs as root (it writes app units,
 # installs binaries and binds :80/:443), but the filesystem, devices, kernel
-# interfaces and namespaces are locked down to what it needs: unit/binary/env
-# writes under /etc and /usr/local, D-Bus + journal sockets (AF_UNIX),
+# interfaces and namespaces are locked down to what it needs: unit/env writes
+# under /etc, app binaries and state under /var/lib, D-Bus + journal sockets (AF_UNIX),
 # loopback/VPC traffic (AF_INET/AF_INET6) and interface lookups (AF_NETLINK).
 ProtectSystem=strict
 # Writable paths mirror the runtime defaults (bin/unit/env/state dirs). The
@@ -28,7 +28,12 @@ ProtectSystem=strict
 # a deploy's first filesystem write outside these paths fails with EROFS
 # ("Read-only file system"). If the [runtime] dirs are relocated, extend this
 # list to match.
-ReadWritePaths=/var/lib /etc /usr/local/bin
+# /etc cannot be narrowed to /etc/systemd/system: useradd (service accounts)
+# rewrites /etc/passwd, /etc/shadow and /etc/group via lock files and renames
+# inside /etc itself. /usr/local/bin is deliberately absent: app binaries live
+# in /var/lib/turaes/bin, off PATH, so nothing turaes installs can shadow a
+# system tool or its own binary.
+ReadWritePaths=/var/lib /etc
 ProtectHome=true
 PrivateTmp=true
 PrivateDevices=true

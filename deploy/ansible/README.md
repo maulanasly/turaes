@@ -22,6 +22,7 @@ playbooks/
   provision.yml              # control plane: base → turaes → tls → first-app (tags)
   agent.yml                  # worker prep: base (hardening) + agent (fleet key)
   join.yml                   # control: `turaes server add` + `bootstrap` workers
+  vpn-worker.yml             # worker outside the control plane's network (WireGuard)
   edge.yml                   # edge node: base + turaes_binary + edge
   group_vars/                # ansible-playbook loads group vars next to the playbook:
     workers.yml              #   per-group files (workers, edges)
@@ -38,6 +39,7 @@ roles/
   tls/                       # DNS assert → certbot webroot → renewal timer
   first_app/                 # declarative manifest → turaes apply → deploy
   agent/                     # worker prep for the control-plane SSH bootstrap
+  vpn_agent/                 # WireGuard + turaes agent, without the SSH bootstrap
   edge/                      # edge.env + turaes-edge@a on :80/:443
 ```
 
@@ -118,16 +120,47 @@ Tags let you compose: `--skip-tags first-app`, or run roles individually.
   for `turaes_node_ssh_user` (default `root` — the bootstrap script needs root
   writes and never uses sudo).
 - **edge**: UFW `22/80/443`; `edge.env` + `turaes-edge@a` serve the fleet and
-  pull routes/certs from the control plane with the same join token.
+  pull routes/certs from the control plane with `turaes_edge_token` (the join
+  token is not accepted for edge RPCs).
 
 Run order for a new worker: `make ansible-agent` (prep), then `make ansible-join`
 (register + bootstrap). `join.yml` is idempotent: it skips already-registered
 names and re-bootstraps only nodes not `online`. Edges: `make ansible-edge`.
 
 Note: the control plane must be provisioned **with** `turaes_grpc_enabled`,
-`turaes_agent_join_token` and `turaes_control_address` for join/edge to work.
+`turaes_agent_join_token` and `turaes_control_address` for join/edge to work,
+and `turaes_edge_token` for edges.
 Env seeding is one-shot — an already-live single-host control plane needs those
 vars added to `/etc/turaes/turaes.env` by hand before joining workers.
+
+## Workers over WireGuard
+
+For a control plane at home (or anywhere without a reachable address), or one on
+a different CPU than the worker. The control plane dials the worker's public
+UDP port, and turaes traffic stays inside the tunnel. `join.yml` cannot do this:
+it copies the control plane's own binary over SSH.
+
+1. Put the worker in `vpn_workers` (see the example inventory) and open
+   UDP 51820 in its cloud firewall.
+2. Build `turaes` for the worker from the **same commit** as the control plane.
+3. Set `turaes_vpn_control_pubkey` and run:
+
+   ```bash
+   export TURAES_AGENT_TOKEN=...   # the control plane's join token
+   ansible-playbook playbooks/vpn-worker.yml -e turaes_agent_binary_src=/path/to/turaes
+   ```
+
+   It prints the worker's WireGuard public key.
+4. On the control plane, run `deploy/vpn-control.sh` with that key
+   (`--help` lists the options). The worker then appears under Servers.
+
+Every further worker needs its own `turaes_vpn_address` (10.77.0.3 and up),
+passed to `vpn-control.sh` as `--peer-address`. For a server that already runs
+other things, set `turaes_vpn_base: false`: that skips updates, firewall and SSH
+hardening, which could lock out existing users or close ports in use.
+
+The worker can reach only the gRPC port and artifact downloads on the control
+plane, not the dashboard.
 
 ## Safety notes
 

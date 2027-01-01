@@ -14,7 +14,7 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use rand::RngCore;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -39,6 +39,7 @@ pub struct Claims {
 #[derive(Clone)]
 pub struct TokenIssuer {
     key: Vec<u8>,
+    previous: Vec<Vec<u8>>,
     ttl_days: i64,
 }
 
@@ -47,8 +48,17 @@ impl TokenIssuer {
     pub fn new(secret: &str, ttl_days: i64) -> Self {
         Self {
             key: secret.as_bytes().to_vec(),
+            previous: Vec::new(),
             ttl_days,
         }
+    }
+
+    /// Accept tokens signed by a previous secret (decrypt-only fallback for
+    /// rotation: sessions minted before the switch keep working until they
+    /// expire naturally, instead of signing everyone out at once).
+    pub fn with_previous(mut self, secret: &str) -> Self {
+        self.previous.push(secret.as_bytes().to_vec());
+        self
     }
 
     /// Mint a fresh token for a signed-in user.
@@ -61,23 +71,24 @@ impl TokenIssuer {
             iat: now.timestamp(),
             exp: (now + chrono::Duration::days(self.ttl_days)).timestamp(),
         };
-        jsonwebtoken::encode(
-            &jsonwebtoken::Header::default(),
-            &claims,
-            &jsonwebtoken::EncodingKey::from_secret(&self.key),
-        )
-        .map_err(|e| Error::Internal(format!("failed to mint token: {e}")))
+        jsonwebtoken::EncodingKey::from_secret(&self.key)
+            .and_then(|key| jsonwebtoken::encode(&jsonwebtoken::Header::default(), &claims, &key))
+            .map_err(|e| Error::Internal(format!("failed to mint token: {e}")))
     }
 
-    /// Verify a token and return its claims.
+    /// Verify a token and return its claims. During rotation, the previous
+    /// secret is accepted as a fallback.
     pub fn verify(&self, token: &str) -> Result<Claims> {
-        let data = jsonwebtoken::decode::<Claims>(
-            token,
-            &jsonwebtoken::DecodingKey::from_secret(&self.key),
-            &jsonwebtoken::Validation::default(),
-        )
-        .map_err(|_| Error::Unauthorized("invalid or expired session".into()))?;
-        Ok(data.claims)
+        let keys = std::iter::once(&self.key).chain(self.previous.iter());
+        for key in keys {
+            let data = jsonwebtoken::DecodingKey::from_secret(key).and_then(|key| {
+                jsonwebtoken::decode::<Claims>(token, &key, &jsonwebtoken::Validation::default())
+            });
+            if let Ok(data) = data {
+                return Ok(data.claims);
+            }
+        }
+        Err(Error::Unauthorized("invalid or expired session".into()))
     }
 }
 
@@ -149,10 +160,10 @@ impl SecretBox {
     /// blob using the primary cipher.
     pub fn seal(&self, plaintext: &str) -> Result<String> {
         let mut nonce_bytes = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        rand::rng().fill_bytes(&mut nonce_bytes);
+        let nonce = Nonce::from(nonce_bytes);
         let ciphertext = self.primary[0]
-            .encrypt(nonce, plaintext.as_bytes())
+            .encrypt(&nonce, plaintext.as_bytes())
             .map_err(|_| Error::Internal("failed to seal secret".into()))?;
         let mut out = Vec::with_capacity(nonce_bytes.len() + ciphertext.len());
         out.extend_from_slice(&nonce_bytes);
@@ -167,10 +178,10 @@ impl SecretBox {
     /// tests only — everything else must use [`SecretBox::seal`].
     pub fn seal_legacy(&self, plaintext: &str) -> Result<String> {
         let mut nonce_bytes = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        rand::rng().fill_bytes(&mut nonce_bytes);
+        let nonce = Nonce::from(nonce_bytes);
         let ciphertext = self.legacy[0]
-            .encrypt(nonce, plaintext.as_bytes())
+            .encrypt(&nonce, plaintext.as_bytes())
             .map_err(|_| Error::Internal("failed to seal secret".into()))?;
         let mut out = Vec::with_capacity(nonce_bytes.len() + ciphertext.len());
         out.extend_from_slice(&nonce_bytes);
@@ -193,12 +204,15 @@ impl SecretBox {
         let raw = URL_SAFE_NO_PAD
             .decode(body)
             .map_err(|_| Error::Internal("invalid sealed secret encoding".into()))?;
-        if raw.len() < 13 {
+        let Some((nonce_bytes, ciphertext)) = raw
+            .split_first_chunk::<12>()
+            .filter(|(_, ciphertext)| !ciphertext.is_empty())
+        else {
             return Err(Error::Internal("sealed secret too short".into()));
-        }
-        let (nonce_bytes, ciphertext) = raw.split_at(12);
+        };
+        let nonce = Nonce::from(*nonce_bytes);
         for cipher in ciphers {
-            if let Ok(plaintext) = cipher.decrypt(Nonce::from_slice(nonce_bytes), ciphertext) {
+            if let Ok(plaintext) = cipher.decrypt(&nonce, ciphertext) {
                 return String::from_utf8(plaintext)
                     .map_err(|_| Error::Internal("sealed secret is not valid UTF-8".into()));
             }
@@ -210,7 +224,7 @@ impl SecretBox {
 /// Generate a URL-safe random token of `bytes` entropy (CSRF/OAuth state).
 pub fn random_token(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
-    rand::thread_rng().fill_bytes(&mut buf);
+    rand::rng().fill_bytes(&mut buf);
     URL_SAFE_NO_PAD.encode(buf)
 }
 
@@ -223,6 +237,20 @@ pub fn token_hash(token: &str) -> String {
         out.push_str(&format!("{b:02x}"));
     }
     out
+}
+
+/// Constant-time string equality for secrets (tokens). Lengths are fixed
+/// format by construction, so only content comparison needs hardening.
+pub fn secrets_equal(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 #[cfg(test)]
@@ -245,6 +273,22 @@ mod tests {
         let b = TokenIssuer::new("secret-b-very-long-string-bbbbbbbbbb", 1);
         let token = a.mint(1, "x", None).unwrap();
         assert!(b.verify(&token).is_err());
+    }
+
+    #[test]
+    fn jwt_previous_secret_verifies_during_rotation() {
+        let old = TokenIssuer::new("secret-a-very-long-string-aaaaaaaaaa", 30);
+        let token = old.mint(7, "octocat", None).unwrap();
+        // After rotation the new primary signs, but the old secret still
+        // verifies until those sessions expire naturally.
+        let rotated = TokenIssuer::new("secret-b-very-long-string-bbbbbbbbbb", 30)
+            .with_previous("secret-a-very-long-string-aaaaaaaaaa");
+        let claims = rotated.verify(&token).unwrap();
+        assert_eq!(claims.sub, "7");
+        assert!(rotated.mint(8, "new", None).is_ok());
+        // An unrelated secret still fails.
+        let stranger = TokenIssuer::new("secret-c-very-long-string-cccccccccc", 30);
+        assert!(stranger.verify(&token).is_err());
     }
 
     #[test]
@@ -275,6 +319,25 @@ mod tests {
         assert!(SecretBox::is_legacy_format(&legacy));
         assert!(!SecretBox::is_legacy_format(&sbox.seal("x").unwrap()));
         assert_eq!(sbox.open(&legacy).unwrap(), "postgres://legacy");
+    }
+
+    /// Sealed by a build on aes-gcm 0.10: values already stored in a
+    /// database must keep opening after the crate is upgraded.
+    #[test]
+    fn blobs_sealed_before_the_aes_gcm_upgrade_still_open() {
+        let sbox = SecretBox::new("master-secret");
+        for (blob, want) in [
+            (
+                "v1$z7NLcp_OUYT9qyTuO9xoX4deUSQYNzyX-54EKvlDwTQ9EzqW8Z-799trJ_2f",
+                "postgres://secret",
+            ),
+            (
+                "Q2Iy58wkiOvDFgrBOvH_1ZRzPal6uSiGpCSW6KX_ujK8AyzPq9cYtqHi7h1F",
+                "postgres://legacy",
+            ),
+        ] {
+            assert_eq!(sbox.open(blob).unwrap(), want);
+        }
     }
 
     #[test]
@@ -311,5 +374,13 @@ mod tests {
         assert_eq!(h, token_hash("abc"));
         assert_ne!(h, token_hash("abd"));
         assert!(h.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn secrets_equal_is_exact() {
+        assert!(secrets_equal("turaes_abc", "turaes_abc"));
+        assert!(!secrets_equal("turaes_abc", "turaes_abd"));
+        assert!(!secrets_equal("turaes_abc", "turaes_ab"));
+        assert!(!secrets_equal("", "x"));
     }
 }

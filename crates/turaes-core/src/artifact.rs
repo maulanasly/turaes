@@ -53,26 +53,40 @@ impl ArtifactStore {
             .unwrap_or(false)
     }
 
-    /// Store in-memory bytes under a known `hash` (used by agent downloads).
+    /// Store in-memory bytes under `hash`, refusing them unless they hash to it.
     pub async fn store_bytes(&self, hash: &str, bytes: &[u8]) -> Result<PathBuf> {
-        let dest = self.path_for(hash)?;
-        if dest.exists() {
-            return Ok(dest);
-        }
+        let mut pending = self.begin_verified(hash).await?;
+        pending.write(bytes).await?;
+        pending.commit().await
+    }
+
+    /// Start writing an artifact whose content must hash to `expected`.
+    ///
+    /// Bytes go to a temp file in the store and are hashed as they arrive, so
+    /// large downloads never sit in memory. Nothing becomes visible under
+    /// `expected` until [`PendingArtifact::commit`] confirms the digest; a
+    /// mismatch or an abandoned write deletes the temp file.
+    pub async fn begin_verified(&self, expected: &str) -> Result<PendingArtifact> {
+        let hex = Self::hex(expected)?.to_ascii_lowercase();
+        let dest = self.root.join("sha256").join(&hex);
         let dir = self.root.join("sha256");
         tokio::fs::create_dir_all(&dir).await?;
         let tmp = dir.join(format!(".tmp-{}", uuid::Uuid::new_v4()));
-        tokio::fs::write(&tmp, bytes).await?;
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        // Artifacts are executables; set the mode at creation so there is no
+        // window where the file exists with a different one.
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(mut perms) = tokio::fs::metadata(&tmp).await.map(|m| m.permissions()) {
-                perms.set_mode(0o755);
-                let _ = tokio::fs::set_permissions(&tmp, perms).await;
-            }
-        }
-        tokio::fs::rename(&tmp, &dest).await?;
-        Ok(dest)
+        opts.mode(0o755);
+        let file = opts.open(&tmp).await?;
+        Ok(PendingArtifact {
+            file: Some(file),
+            tmp,
+            dest,
+            expected_hex: hex,
+            hasher: Sha256::new(),
+            done: false,
+        })
     }
 
     /// Store the file at `src`, returning its `sha256:<hex>` hash.
@@ -127,6 +141,70 @@ impl ArtifactStore {
     }
 }
 
+/// An in-progress, hash-verified write into an [`ArtifactStore`].
+#[derive(Debug)]
+pub struct PendingArtifact {
+    file: Option<tokio::fs::File>,
+    tmp: PathBuf,
+    dest: PathBuf,
+    expected_hex: String,
+    hasher: Sha256,
+    done: bool,
+}
+
+impl PendingArtifact {
+    /// Append a chunk.
+    pub async fn write(&mut self, chunk: &[u8]) -> Result<()> {
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| Error::Internal("artifact write after commit".into()))?;
+        self.hasher.update(chunk);
+        file.write_all(chunk).await?;
+        Ok(())
+    }
+
+    /// Verify the digest and move the artifact into place.
+    ///
+    /// On mismatch the temp file is removed and the store is left untouched.
+    pub async fn commit(mut self) -> Result<PathBuf> {
+        let mut file = self
+            .file
+            .take()
+            .ok_or_else(|| Error::Internal("artifact already committed".into()))?;
+        file.flush().await?;
+        file.sync_all().await?;
+        drop(file);
+
+        let actual = to_hex(&std::mem::take(&mut self.hasher).finalize());
+        if actual != self.expected_hex {
+            let _ = tokio::fs::remove_file(&self.tmp).await;
+            self.done = true;
+            return Err(Error::BadRequest(format!(
+                "artifact hash mismatch: expected sha256:{}, got sha256:{actual}",
+                self.expected_hex
+            )));
+        }
+        if self.dest.exists() {
+            let _ = tokio::fs::remove_file(&self.tmp).await;
+        } else {
+            tokio::fs::rename(&self.tmp, &self.dest).await?;
+        }
+        self.done = true;
+        Ok(self.dest.clone())
+    }
+}
+
+impl Drop for PendingArtifact {
+    fn drop(&mut self) {
+        // A dropped write (network error, mismatch path already handled) must
+        // not leave a partial blob behind for GC to find later.
+        if !self.done {
+            let _ = std::fs::remove_file(&self.tmp);
+        }
+    }
+}
+
 fn to_hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -157,6 +235,55 @@ mod tests {
         // Idempotent: storing the same bytes yields the same hash.
         let again = store.put_file(&src).await.unwrap();
         assert_eq!(hash, again);
+    }
+
+    fn sha(bytes: &[u8]) -> String {
+        format!("sha256:{}", to_hex(&Sha256::digest(bytes)))
+    }
+
+    fn sha_dir_entries(store: &ArtifactStore) -> Vec<String> {
+        std::fs::read_dir(store.root().join("sha256"))
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn verified_write_accepts_matching_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArtifactStore::new(dir.path());
+        let hash = sha(b"hello world");
+        let mut pending = store.begin_verified(&hash).await.unwrap();
+        pending.write(b"hello ").await.unwrap();
+        pending.write(b"world").await.unwrap();
+        let path = pending.commit().await.unwrap();
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"hello world");
+        assert!(store.has(&hash));
+        assert_eq!(sha_dir_entries(&store).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn verified_write_rejects_mismatch_and_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArtifactStore::new(dir.path());
+        let claimed = sha(b"the real binary");
+        let err = store.store_bytes(&claimed, b"evil").await.unwrap_err();
+        assert!(matches!(err, Error::BadRequest(ref m) if m.contains("mismatch")));
+        assert!(!store.has(&claimed));
+        assert!(sha_dir_entries(&store).is_empty());
+    }
+
+    #[tokio::test]
+    async fn abandoned_write_is_cleaned_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArtifactStore::new(dir.path());
+        let mut pending = store.begin_verified(&sha(b"x")).await.unwrap();
+        pending.write(b"partial").await.unwrap();
+        drop(pending);
+        assert!(sha_dir_entries(&store).is_empty());
     }
 
     #[tokio::test]

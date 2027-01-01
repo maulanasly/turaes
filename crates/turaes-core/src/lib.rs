@@ -11,6 +11,7 @@ pub mod db;
 pub mod error;
 pub mod manifest;
 pub mod models;
+pub mod unitsafe;
 
 pub use config::Config;
 pub use error::{Error, FieldIssue, Result};

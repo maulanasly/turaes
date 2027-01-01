@@ -19,9 +19,6 @@ pub async fn download(
     Extension(user): Extension<CurrentUser>,
     Path(hash): Path<String>,
 ) -> Result<Response> {
-    if !state.artifacts.has(&hash) {
-        return Err(Error::NotFound(format!("artifact {hash}")));
-    }
     let orgs = user.org_ids();
     if orgs.is_empty() {
         return Err(Error::NotFound(format!("artifact {hash}")));
@@ -31,12 +28,16 @@ pub async fn download(
         "SELECT count(*) FROM deployments d JOIN applications a ON a.id = d.application_id \
          WHERE d.artifact_hash = ? AND a.org_id IN ({placeholders})"
     );
-    let mut q = sqlx::query_scalar::<_, i64>(&sql).bind(&hash);
+    // Only `?` placeholders are interpolated; every value is bound.
+    let mut q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql)).bind(&hash);
     for org in &orgs {
         q = q.bind(org);
     }
     let hits: i64 = q.fetch_one(&state.pool).await?;
     if hits == 0 {
+        return Err(Error::NotFound(format!("artifact {hash}")));
+    }
+    if !crate::remote::ensure_local(&state, &hash).await? {
         return Err(Error::NotFound(format!("artifact {hash}")));
     }
     let path = state.artifacts.path_for(&hash)?;

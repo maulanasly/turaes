@@ -37,13 +37,27 @@ fn timestamp() -> String {
 pub async fn snapshot_to(pool: &Pool, dest: &Path) -> Result<()> {
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent).await.map_err(Error::Io)?;
+        #[cfg(unix)]
+        {
+            // Snapshots contain sealed secrets and token hashes: owner-only.
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                tokio::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).await;
+        }
     }
     // The destination is operator configuration, not user input; quote it for
     // SQL by doubling single quotes (bound parameters are not accepted here).
     let quoted = dest.to_string_lossy().replace('\'', "''");
-    sqlx::query(&format!("VACUUM INTO '{quoted}'"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("VACUUM INTO '{quoted}'")))
         .execute(pool)
         .await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o600))
+            .await
+            .map_err(Error::Io)?;
+    }
     Ok(())
 }
 
@@ -69,6 +83,10 @@ pub async fn snapshot_before_migrate(cfg: &Config, pool: &Pool) -> Result<PathBu
 
 /// Delete all but the newest `retain` `*.db` snapshots in `dir`.
 /// Returns the number of files removed. Always keeps at least one.
+///
+/// Nightly snapshots outrank pre-migration ones, except that with room for two
+/// the newest pre-migration snapshot stays: it is the way back from the
+/// migration that is about to run.
 pub fn prune_dir(dir: &Path, retain: usize) -> Result<usize> {
     let keep = retain.max(1);
     let entries = std::fs::read_dir(dir).map_err(Error::Io)?;
@@ -77,6 +95,17 @@ pub fn prune_dir(dir: &Path, retain: usize) -> Result<usize> {
         .filter(|p| p.extension().is_some_and(|e| e == "db"))
         .collect();
     snaps.sort();
+    if let Some(newest) = snaps
+        .iter()
+        .rposition(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("pre-migration-"))
+        })
+        .filter(|_| keep > 1)
+    {
+        let snap = snaps.remove(newest);
+        snaps.push(snap);
+    }
     if snaps.len() <= keep {
         return Ok(0);
     }
@@ -118,7 +147,38 @@ pub fn restore_file(src: &Path, dest: &Path) -> Result<()> {
             "snapshot and destination are the same file".into(),
         ));
     }
+    // Refuse while the service holds the database: a live writer's WAL would
+    // replay stale pages over the restored file on next boot. Best-effort on
+    // non-systemd platforms (the --force contract covers the rest).
+    #[cfg(target_os = "linux")]
+    {
+        if std::process::Command::new(turaes_runtime::tools::SYSTEMCTL)
+            .arg("is-active")
+            .arg("--quiet")
+            .arg("turaes")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return Err(Error::BadRequest(
+                "turaes is still running (systemctl stop turaes first)".into(),
+            ));
+        }
+    }
     std::fs::copy(src, dest).map_err(Error::Io)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o600))
+            .map_err(Error::Io)?;
+    }
+    // Drop WAL sidecars next to the destination: they belong to the
+    // pre-restore generation and would replay over the restored file.
+    for ext in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = dest.as_os_str().to_owned();
+        sidecar.push(ext);
+        let _ = std::fs::remove_file(std::path::Path::new(&sidecar));
+    }
     Ok(())
 }
 
@@ -201,6 +261,25 @@ mod tests {
     }
 
     #[test]
+    fn prune_keeps_the_snapshot_taken_before_migrating() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "pre-migration-20260101T000000Z.db",
+            "pre-migration-20260104T000000Z.db",
+            "turaes-20260102T000000Z.db",
+            "turaes-20260103T000000Z.db",
+        ] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        assert_eq!(prune_dir(dir.path(), 2).unwrap(), 2);
+        assert!(dir
+            .path()
+            .join("pre-migration-20260104T000000Z.db")
+            .exists());
+        assert!(dir.path().join("turaes-20260103T000000Z.db").exists());
+    }
+
+    #[test]
     fn verify_rejects_non_sqlite() {
         let dir = tempfile::tempdir().unwrap();
         let bad = dir.path().join("bad.db");
@@ -225,5 +304,44 @@ mod tests {
         std::fs::write(&bad, b"junk").unwrap();
         assert!(restore_file(&bad, &dest).is_err());
         verify_sqlite(&dest).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn snapshots_are_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = test_pool(dir.path()).await;
+        let dest = dir.path().join("backups").join("turaes-test.db");
+        snapshot_to(&pool, &dest).await.unwrap();
+        assert_eq!(mode_of(&dest), 0o600);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn restore_sets_owner_only_and_drops_wal_sidecars() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        // Minimal valid SQLite header so verify_sqlite passes.
+        let snap = dir.path().join("snap.db");
+        {
+            let mut f = std::fs::File::create(&snap).unwrap();
+            f.write_all(b"SQLite format 3\0").unwrap();
+            f.write_all(&[0u8; 100]).unwrap();
+        }
+        let dest = dir.path().join("live.db");
+        std::fs::write(&dest, b"junk").unwrap();
+        // Stale sidecars from the pre-restore generation must not survive.
+        std::fs::write(dir.path().join("live.db-wal"), b"stale").unwrap();
+        std::fs::write(dir.path().join("live.db-shm"), b"stale").unwrap();
+        restore_file(&snap, &dest).unwrap();
+        assert_eq!(mode_of(&dest), 0o600);
+        assert!(!dir.path().join("live.db-wal").exists());
+        assert!(!dir.path().join("live.db-shm").exists());
     }
 }

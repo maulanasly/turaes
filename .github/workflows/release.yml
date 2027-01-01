@@ -14,14 +14,19 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 
+permissions:
+  contents: read
+
 jobs:
   build:
     name: build (linux x86_64, proxy)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install build deps (OpenSSL + cmake/zlib-ng)
         run: sudo apt-get update && sudo apt-get install -y clang perl pkg-config libssl-dev cmake
       # sqlx::migrate! reads migrations/ at compile time but is not tracked as a
@@ -34,16 +39,31 @@ jobs:
       - name: Strip
         run: strip target/release/turaes || true
       - name: Upload binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: turaes-linux-x86_64
           path: target/release/turaes
           if-no-files-found: error
-      - name: Publish GitHub Release (tags only)
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+
+  # Publishing is its own job so only it holds a write token; the build job
+  # runs third-party build scripts with read-only access.
+  publish:
+    name: publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          files: target/release/turaes
+          name: turaes-linux-x86_64
+          path: dist
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          files: dist/turaes
 
   deploy:
     name: deploy (VPS)
@@ -53,36 +73,70 @@ jobs:
     environment: production
     steps:
       - name: Download binary
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: turaes-linux-x86_64
           path: dist
+      # An unguessable, freshly created (mkdir fails if it exists) 0700
+      # staging dir: the binary is installed as root, so it must never pass
+      # through a fixed, world-writable /tmp path another user could
+      # pre-create or swap. scp-action needs the target up front, hence the
+      # name is minted here rather than by mktemp on the host.
+      - name: Choose a private staging dir
+        id: stage
+        run: echo "dir=/tmp/turaes-deploy-$(openssl rand -hex 16)" >> "$GITHUB_OUTPUT"
+      - name: Create the staging dir on the server
+        uses: appleboy/ssh-action@7eaf76671a0d7eec5d98ee897acda4f968735a17 # v1.2.0
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          envs: STAGE
+          script: |
+            set -e
+            (umask 077 && mkdir "$STAGE")
+        env:
+          STAGE: ${{ steps.stage.outputs.dir }}
       - name: Copy binary to the server
-        uses: appleboy/scp-action@v0.1.7
+        uses: appleboy/scp-action@917f8b81dfc1ccd331fef9e2d61bdc6c8be94634 # v0.1.7
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
           source: dist/turaes
-          target: /tmp
+          target: ${{ steps.stage.outputs.dir }}
+          # The intermediate tarball lands here too (the plugin concatenates,
+          # hence the trailing slash), so nothing touches a shared path.
+          tar_tmp_path: ${{ steps.stage.outputs.dir }}/
           strip_components: 1
       - name: Install and restart
-        uses: appleboy/ssh-action@v1.2.0
+        uses: appleboy/ssh-action@7eaf76671a0d7eec5d98ee897acda4f968735a17 # v1.2.0
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
+          envs: STAGE
           script: |
             set -e
+            trap 'rm -rf "$STAGE"' EXIT
+            # The dir must still be ours and private before root installs from it.
+            [ -d "$STAGE" ] && [ ! -L "$STAGE" ] && [ -O "$STAGE" ] || { echo "staging dir tampered"; exit 1; }
             # Keep the previous binary for auto-rollback.
             cp -f /usr/local/bin/turaes /usr/local/bin/turaes.previous
-            install -m 0755 /tmp/turaes /usr/local/bin/turaes
-            rm -f /tmp/turaes
+            install -m 0755 "$STAGE/turaes" /usr/local/bin/turaes
             # Control restarts drain in-flight API requests (graceful shutdown);
             # the edge (if running) keeps serving traffic independently.
             systemctl restart turaes
-            sleep 1
-            if ! curl -fsS http://127.0.0.1:8787/health >/dev/null; then
+            # Migrations and startup can take a while; give it ~30s.
+            healthy=0
+            for _ in $(seq 1 30); do
+              if curl -fsS --max-time 2 http://127.0.0.1:8787/health >/dev/null; then
+                healthy=1
+                break
+              fi
+              sleep 1
+            done
+            if [ "$healthy" != 1 ]; then
               echo "health check failed; rolling back"
               install -m 0755 /usr/local/bin/turaes.previous /usr/local/bin/turaes
               systemctl restart turaes
@@ -106,3 +160,5 @@ jobs:
               fi
             fi
             echo "turaes healthy"
+        env:
+          STAGE: ${{ steps.stage.outputs.dir }}

@@ -10,7 +10,7 @@ Rust (Axum + SQLite) + embedded zero-build UI. The proxy is
 
 ## Environment
 
-- **Rust**: 1.85+ (workspace `rust-version`)
+- **Rust**: 1.94+ (workspace `rust-version`; sqlx 0.9 floor)
 - **SQLite**: bundled via `sqlx`
 - **Proxy**: Pingora (optional `pingora` feature; Linux for the data plane)
 - **GitHub**: `gh` CLI authenticated as `maulanasly`
@@ -26,6 +26,22 @@ Rust (Axum + SQLite) + embedded zero-build UI. The proxy is
 
 - Always interact in English — chat, commits, PR titles/bodies, code comments.
 - App UI strings and user-provided Indonesian domain terms stay as-is.
+- UI copy must not use the em dash character; use commas, periods, colons or parentheses instead.
+
+## AI guide rail (anti-slop)
+
+- This repo's AI output filter is [anti-slop](https://github.com/miqdadbadjuber/anti-slop)
+  (MIT): rules that reject generic AI-generated UI, filler copy, and AI-shaped
+  code. It is a **filter, not a style guide** — direction stays here
+  (`docs/UX-REVIEW.md`, palette tokens, zero-build UI) and in this file.
+- Load it per task, not wholesale: `antislop` (always), `antislop-code` (Rust
+  comments — keep what explains why, drop what restates the code),
+  `antislop-ui` / `antislop-copywriting` / `antislop-human` /
+  `antislop-layoutmobile` (dashboard static/ work only).
+- Single-file fallback (no install): `curl -o antislop.md https://raw.githubusercontent.com/miqdadbadjuber/anti-slop/main/antislop.md`.
+  Full install: `npx antislop-ai` (or `npx skills add miqdadbadjuber/anti-slop).
+- Close every change with its Delivery Gate report (PASS/FAIL) alongside
+  `make verify` in the PR body.
 
 ## Feature / Bug Fix Workflow (MANDATORY)
 
@@ -102,3 +118,10 @@ docs/                   ARCHITECTURE, ROADMAP, MILESTONES, API, DEPLOY
   a new snapshot — never mutate in place.
 - Visitor series are best-effort (headers are spoofable); never store raw
   identifiers.
+
+## Local machine safety (MANDATORY)
+
+- **Never run a container with `--privileged` and systemd or `/sbin/init`** on
+  the developer's desktop. It gets the host's real devices, including `tty1`,
+  and ends the desktop session (happened 2026-12-31).
+- Test systemd units and server setup scripts in a VM (KVM/libvirt) instead.

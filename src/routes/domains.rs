@@ -10,8 +10,9 @@ use turaes_core::{Error, Result};
 
 use crate::audit;
 use crate::authz::{self, CurrentUser, Role};
-use crate::routes::apps::{fetch_org_app, refresh_proxy_routes};
-use crate::routes::quotas;
+use crate::routes::apps::fetch_org_app;
+use crate::routes::{quotas, web};
+use crate::routing::refresh_proxy_routes;
 use crate::state::AppState;
 
 /// Body for adding an alias.
@@ -80,6 +81,7 @@ pub async fn add(
             detail: "background workers do not have HTTP routes".into(),
         });
     }
+    let managed = web::guard_domains(&state.pool, &user, &id).await?;
     quotas::ensure_domain_capacity(&state.pool, &org_id)
         .await
         .map_err(|error| match error {
@@ -90,6 +92,14 @@ pub async fn add(
             other => other,
         })?;
     let domain = validate_domain(&input.domain)?;
+    if managed {
+        web::check(
+            &web::Settings::default(),
+            &app.kind,
+            &app.server_id,
+            Some(&domain),
+        )?;
+    }
     if app.domain.as_deref() == Some(domain.as_str()) {
         return Err(Error::FieldConflict {
             field: "domain".into(),
@@ -129,6 +139,9 @@ pub async fn add(
     )
     .await?;
 
+    if managed {
+        web::mark_changed(&state.pool, &id).await?;
+    }
     let _ = refresh_proxy_routes(&state).await;
     Ok((
         StatusCode::CREATED,
@@ -144,6 +157,7 @@ pub async fn delete(
 ) -> Result<StatusCode> {
     let org_id = authz::authorize_org(&state, &user, &org, Role::Developer).await?;
     fetch_org_app(&state.pool, &org_id, &id).await?;
+    let managed = web::guard_domains(&state.pool, &user, &id).await?;
     let affected = sqlx::query("DELETE FROM domains WHERE application_id = ? AND domain = ?")
         .bind(&id)
         .bind(domain.to_ascii_lowercase())
@@ -164,6 +178,9 @@ pub async fn delete(
         Some(&serde_json::json!({"domain": domain.to_ascii_lowercase()}).to_string()),
     )
     .await?;
+    if managed {
+        web::mark_changed(&state.pool, &id).await?;
+    }
     let _ = refresh_proxy_routes(&state).await;
     Ok(StatusCode::NO_CONTENT)
 }

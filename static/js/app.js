@@ -2,13 +2,19 @@
 import { render } from "preact";
 import { useEffect, useState, useCallback, useRef } from "preact/hooks";
 import { html } from "./lib/html.js";
-import { api, setOrg, getOrg, oapi } from "./lib/api.js";
+import { api, setOrg, getOrg, oapi, onUnauthorized } from "./lib/api.js";
 import { toast } from "./lib/toast.js";
-import { useRoute, pathFor } from "./lib/router.js";
+import { confirmLeave } from "./lib/unsaved.js";
+import { useRoute, pathFor, navigate, pageTitle } from "./lib/router.js";
 import { Toasts } from "./components/Toasts.js";
 import { ConfirmHost } from "./components/ConfirmHost.js";
+import { ErrorBoundary } from "./components/ErrorBoundary.js";
 import { BrandMark } from "./components/Brand.js";
+import { AlertBanner } from "./components/AlertBanner.js";
+import { alertCounts } from "./lib/status.js";
 import { AppsView } from "./views/AppsView.js";
+import { NewAppView } from "./views/NewAppView.js";
+import { AlertsView } from "./views/AlertsView.js";
 import { AppDetailView } from "./views/AppDetailView.js";
 import { ServersView } from "./views/ServersView.js";
 import { ServerDetailView } from "./views/ServerDetailView.js";
@@ -28,11 +34,11 @@ function useTheme() {
   return [theme, toggle];
 }
 
-function NavLink({ route, view, match, label, badge }) {
-  const active = route.view === view || (match && route.view === match);
+function NavLink({ route, view, match, label, badge, critical }) {
+  const active = route.view === view || (match || []).includes(route.view);
   return html`<a href=${pathFor({ view })} class=${active ? "active" : ""}
     aria-current=${active ? "page" : null}>${label}${badge > 0
-      ? html`<span class="nav-badge" aria-label=${`${badge} firing alerts`}>${badge}</span>`
+      ? html`<span class=${"nav-badge" + (critical ? " is-critical" : "")} aria-label=${`${badge} firing alerts`}>${badge}</span>`
       : null}</a>`;
 }
 
@@ -45,9 +51,9 @@ function ThemeIcon({ theme }) {
 
 const VIEW_TITLES = {
   apps: "Applications",
-  app: "Application",
+  newapp: "New application",
+  alerts: "Alerts",
   servers: "Servers",
-  server: "Server",
   tokens: "API tokens",
   org: "Organization",
   about: "About",
@@ -59,12 +65,15 @@ function Shell() {
   const [user, setUser] = useState(undefined);
   const [servers, setServers] = useState([]);
   const [alerts, setAlerts] = useState([]);
-  const [health, setHealth] = useState(null);
+  // undefined until the first check answers, null when the API is unreachable.
+  const [health, setHealth] = useState(undefined);
   const [theme, toggleTheme] = useTheme();
   // Active org lives in Shell state so a switch remounts the org-scoped views
   // (via `key`) instead of a full page reload.
   const [org, setOrgState] = useState(() => getOrg() || "default");
   const [orgs, setOrgs] = useState([]);
+  // Platform operator (admin of `default`), as decided server-side.
+  const [isOperator, setIsOperator] = useState(false);
   const [fleetKnown, setFleetKnown] = useState(false);
   const [fleetFailed, setFleetFailed] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -80,13 +89,16 @@ function Shell() {
   // scrolling) so keyboard/SR users land on fresh content. Keyed on id/tab as
   // well as view so app→app and tab→tab moves are announced too.
   useEffect(() => {
-    document.title = `turaes — ${VIEW_TITLES[route.view] || "Applications"}`;
+    // App and server pages put their own name in the title once it is known.
+    if (route.view !== "app" && route.view !== "server") {
+      document.title = pageTitle(VIEW_TITLES[route.view] || "Applications");
+    }
     setMenuOpen(false);
     setUserMenuOpen(false);
     if (mainRef.current) {
       try { mainRef.current.focus({ preventScroll: true }); } catch (e) {}
     }
-  }, [route.view, route.id, route.tab]);
+  }, [route.view, route.id, route.tab, route.section]);
 
   // Mobile nav is a disclosure: focus the first link when it opens, let Escape
   // close it from anywhere, and return focus to the toggle.
@@ -108,11 +120,22 @@ function Shell() {
   // dismiss it, and focus returns to the avatar button.
   useEffect(() => {
     if (!userMenuOpen) return undefined;
+    const items = () => [...userMenuRef.current.querySelectorAll('[role="menuitem"]')];
+    if (userMenuRef.current) items()[0].focus();
     const onKey = (e) => {
       if (e.key === "Escape") {
         setUserMenuOpen(false);
         if (userMenuBtnRef.current) userMenuBtnRef.current.focus();
+        return;
       }
+      // Arrows inside the organization select belong to the select.
+      const list = userMenuRef.current ? items() : [];
+      const at = list.indexOf(document.activeElement);
+      if (at < 0) return;
+      const to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: list.length - 1 }[e.key];
+      if (to === undefined) return;
+      e.preventDefault();
+      list[(to + list.length) % list.length].focus();
     };
     const onPointer = (e) => {
       const el = userMenuRef.current;
@@ -131,12 +154,13 @@ function Shell() {
 
   const loadUser = useCallback(async () => {
     try {
-      setUser(await api("/auth/me"));
+      const account = await api("/auth/me");
       // Resolve the tenant principal and pin API calls to an org.
       try {
         const me = await api("/api/v1/me");
         const list = me.orgs || [];
         setOrgs(list);
+        setIsOperator(me.is_operator === true);
         let stored = null;
         try { stored = localStorage.getItem("turaes-org"); } catch (e) {}
         const pick = list.find((o) => o.slug === stored)
@@ -144,6 +168,8 @@ function Shell() {
           || list[0];
         if (pick) { setOrg(pick.slug); setOrgState(pick.slug); }
       } catch (e) {}
+      // Last, so the first signed-in render already knows org and role.
+      setUser(account);
     } catch { setUser(null); }
   }, []);
   const loadServers = useCallback(async () => {
@@ -162,10 +188,24 @@ function Shell() {
     try { setHealth(await api("/health")); } catch { setHealth(null); }
   }, []);
   const loadAlerts = useCallback(async () => {
-    try { const r = await oapi("/alerts?status=firing&limit=10"); setAlerts(r.alerts || []); } catch { setAlerts([]); }
+    // A failed poll keeps the last list: hiding alerts would read as "all clear".
+    const asked = getOrg();
+    try {
+      const r = await oapi("/alerts?status=firing&limit=200");
+      if (asked === getOrg()) setAlerts(r.alerts || []);
+    } catch (e) {}
   }, []);
 
   useEffect(() => { loadUser(); }, [loadUser]);
+
+  // Session-expiry fan-out: any view hitting 401 re-checks the session.
+  // A dead session flips user to null (LoginView); a live one keeps state.
+  // The ref avoids resubscribing (and stampeding loadUser) on every render.
+  const userRef = useRef(user);
+  userRef.current = user;
+  useEffect(() => onUnauthorized(() => {
+    if (userRef.current) loadUser();
+  }), [loadUser]);
 
   // Only poll once authenticated. Alerts are org-scoped, so refetch when the
   // active org changes.
@@ -178,10 +218,14 @@ function Shell() {
     return () => clearInterval(t);
   }, [user, org, loadServers, loadHealth, loadAlerts]);
 
-  const changeOrg = useCallback((slug) => {
+  const changeOrg = useCallback(async (slug) => {
+    if (!(await confirmLeave())) return;
     try { localStorage.setItem("turaes-org", slug); } catch (e) {}
     setOrg(slug);
     setOrgState(slug);
+    setAlerts([]);
+    // An app belongs to one org, so its page cannot follow the switch.
+    if (/^#\/apps\/(?!new\b)/.test(location.hash)) navigate("#/apps", { force: true });
   }, []);
 
   // Remember the intended route across a full-page sign-in redirect.
@@ -213,12 +257,9 @@ function Shell() {
 
   const attention = alerts.length;
   const onlineServers = servers.filter((s) => s.status === "online").length;
-  const offlineServers = servers.filter((s) => s.status !== "online").length;
-  const crits = alerts.filter((a) => a.severity === "critical");
-  const warns = alerts.filter((a) => a.severity !== "critical");
+  const offlineServers = servers.filter((s) => s.status === "offline").length;
   // Servers is operator-gated and Tokens is org-admin-gated server-side; the
   // nav mirrors that so restricted users never hit a dead end.
-  const isOperator = orgs.some((o) => o.role === "admin" || o.role === "owner");
   const orgRole = (orgs.find((o) => o.slug === org) || {}).role;
   const canManageTokens = orgRole === "admin" || orgRole === "owner";
 
@@ -227,14 +268,12 @@ function Shell() {
     <span class="fleet-separator" aria-hidden="true">·</span>
     <span class="fleet-item"><strong>${onlineServers}</strong><span>online</span></span>
     ${offlineServers > 0 ? html`<span class="fleet-separator" aria-hidden="true">·</span>
-      <span class="fleet-item"><strong>${offlineServers}</strong><span>offline</span></span>` : null}
-    ${attention > 0 ? html`<span class="fleet-separator" aria-hidden="true">·</span>
-      <span class="fleet-item"><strong>${attention}</strong><span>attention</span></span>` : null}`;
+      <span class="fleet-item"><strong>${offlineServers}</strong><span>offline</span></span>` : null}`;
 
   // Single status signal: API reachability wins over fleet counts so the
   // header never shows "Healthy" while servers are offline.
   const degraded = offlineServers > 0 || attention > 0;
-  const statusPill = !health
+  const statusPill = health === undefined ? null : !health
     ? html`<span class="fleet-summary is-bad" role="status">API unreachable</span>`
     : !fleetKnown ? null
       : fleetFailed
@@ -257,18 +296,6 @@ function Shell() {
     location.assign("/");
   };
 
-  function AlertSection({ cls, title, items }) {
-    if (items.length === 0) return null;
-    return html`<section class=${"panel notice " + cls} role="alert">
-      <div class="panel-head"><strong>${title}</strong></div>
-      ${items.map((a) => html`<div>
-        ${a.application_id
-          ? html`<a href=${`#/apps/${a.application_id}/overview`}>${a.subject}</a>`
-          : a.subject}
-      </div>`)}
-    </section>`;
-  }
-
   return html`
     <a class="skip-link" href="#main" onClick=${(e) => {
       // Focus without touching the hash: "#main" is not a route.
@@ -283,8 +310,9 @@ function Shell() {
       <nav ref=${navRef} class=${"nav" + (menuOpen ? " open" : "")} id="primary-nav" aria-label="Primary"
         onClick=${(e) => { if (e.target && e.target.closest && e.target.closest("a")) setMenuOpen(false); }}>
         <ul class="nav-list">
-          <li><${NavLink} route=${route} view="apps" match="app" label="Applications" badge=${attention} /></li>
-          ${isOperator && html`<li><${NavLink} route=${route} view="servers" match="server" label="Servers" /></li>`}
+          <li><${NavLink} route=${route} view="apps" match=${["app", "newapp"]} label="Applications" /></li>
+          ${isOperator && html`<li><${NavLink} route=${route} view="servers" match=${["server"]} label="Servers" /></li>`}
+          <li><${NavLink} route=${route} view="alerts" label="Alerts" badge=${attention} critical=${alertCounts(alerts).critical > 0} /></li>
         </ul>
       </nav>
       <div class="controls">
@@ -300,7 +328,7 @@ function Shell() {
               <span class="muted small">${orgRole ? `${org} · ${orgRole}` : org}</span></div>
             ${orgs.length > 1 && html`<label class="avatar-org"><span class="avatar-org-label">Active organization</span>
               <select value=${org} onChange=${(e) => { changeOrg(e.target.value); setUserMenuOpen(false); }}>
-                ${orgs.map((o) => html`<option value=${o.slug}>${o.slug} — ${o.role}</option>`)}
+                ${orgs.map((o) => html`<option value=${o.slug}>${o.slug} · ${o.role}</option>`)}
               </select></label>`}
             <a role="menuitem" href="#/org" class=${route.view === "org" ? "active" : ""}
               onClick=${() => setUserMenuOpen(false)}>Organization</a>
@@ -315,14 +343,18 @@ function Shell() {
     </header>
 
     <main id="main" tabindex="-1" ref=${mainRef}>
-      ${crits.length > 0 && html`<${AlertSection} cls="notice-critical"
-        title=${`Critical (${crits.length})`} items=${crits} />`}
-      ${warns.length > 0 && html`<${AlertSection} cls="notice-warning"
-        title=${`Warnings (${warns.length})`} items=${warns} />`}
-      ${route.view === "apps" && html`<${AppsView} key=${org} user=${user} servers=${servers} />`}
-      ${route.view === "app" && html`<${AppDetailView} key=${org} id=${route.id} tab=${route.tab} range=${route.range} user=${user} servers=${servers} />`}
-      ${route.view === "servers" && html`<${ServersView} key=${org} user=${user} onChanged=${loadServers} />`}
-      ${route.view === "server" && html`<${ServerDetailView} key=${org} id=${route.id} />`}
+      ${route.view !== "alerts" && html`<${AlertBanner} alerts=${alerts} />`}
+      <${ErrorBoundary} key=${route.view + "/" + (route.id || "")}>
+      ${route.view === "apps" && html`<${AppsView} key=${org} servers=${servers} role=${orgRole} />`}
+      ${route.view === "newapp" && html`<${NewAppView} key=${`${org}/${route.template || ""}`} servers=${servers} isOperator=${isOperator} role=${orgRole} template=${route.template} />`}
+      ${route.view === "alerts" && html`<${AlertsView} key=${org} role=${orgRole} onChanged=${loadAlerts} />`}
+      ${route.view === "app" && html`<${AppDetailView} key=${org} id=${route.id} tab=${route.tab} section=${route.section} range=${route.range} role=${orgRole} servers=${servers} isOperator=${isOperator} />`}
+      ${(route.view === "servers" || route.view === "server") && !isOperator && html`<section class="panel">
+        <h1>Servers</h1>
+        <p class="muted">Servers are managed by platform operators. Ask one if you need a change here.</p>
+      </section>`}
+      ${route.view === "servers" && isOperator && html`<${ServersView} key=${org} onChanged=${loadServers} />`}
+      ${route.view === "server" && isOperator && html`<${ServerDetailView} key=${org} id=${route.id} onChanged=${loadServers} />`}
       ${route.view === "tokens" && html`<${TokensView} key=${org} user=${user} />`}
       ${route.view === "org" && html`<${OrgView} key=${org} user=${user} onOrgChange=${changeOrg} />`}
       ${route.view === "about" && html`<${AboutView} health=${health} user=${user} theme=${theme} />`}
@@ -331,9 +363,10 @@ function Shell() {
         <p class="muted">No view matches <span class="mono">${route.path || ""}</span>.</p>
         <div class="controls">
           <a class="btn ghost" href="#/apps">Applications</a>
-          <a class="btn ghost" href="#/servers">Servers</a>
+          ${isOperator && html`<a class="btn ghost" href="#/servers">Servers</a>`}
         </div>
       </section>`}
+      </${ErrorBoundary}>
     </main>
 
     <${Toasts} />

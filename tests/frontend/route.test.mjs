@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseRoute, pathFor, APP_TABS, RANGES, DEFAULT_RANGE, normalizeRange, rangeToHours } from "../../static/js/lib/route.js";
+import { pageTitle, parseRoute, pathFor, APP_TABS, RANGES, DEFAULT_RANGE, normalizeRange, rangeToHours } from "../../static/js/lib/route.js";
 
 test("default and empty hash -> apps", () => {
   assert.deepEqual(parseRoute(""), { view: "apps" });
@@ -26,6 +26,21 @@ test("unknown routes go to notfound instead of silently aliasing", () => {
 test("servers and server detail", () => {
   assert.deepEqual(parseRoute("#/servers"), { view: "servers" });
   assert.deepEqual(parseRoute("#/servers/s1"), { view: "server", id: "s1" });
+});
+
+test("the former catalog page opens the wizard", () => {
+  assert.deepEqual(parseRoute("#/catalog"), { view: "newapp" });
+});
+
+test("settings sections have their own links", () => {
+  const web = { view: "app", id: "a", tab: "settings", section: "web" };
+  assert.equal(pathFor(web), "#/apps/a/settings/web");
+  assert.deepEqual(parseRoute("#/apps/a/settings/web"), web);
+  // General is the plain Settings link; anything unknown falls back to it.
+  assert.equal(pathFor({ ...web, section: "general" }), "#/apps/a/settings");
+  for (const hash of ["#/apps/a/settings", "#/apps/a/settings/general", "#/apps/a/settings/nope"]) {
+    assert.deepEqual(parseRoute(hash), { view: "app", id: "a", tab: "settings" });
+  }
 });
 
 test("about view", () => {
@@ -79,4 +94,22 @@ test("pathFor serializes only non-default ranges", () => {
   assert.equal(pathFor({ view: "app", id: "x", tab: "overview", range: "bogus" }), "#/apps/x/overview");
   // Round-trip: pathFor(parseRoute(h)) == h for non-default ranges.
   assert.equal(pathFor(parseRoute("#/apps/x/overview?range=30d")), "#/apps/x/overview?range=30d");
+});
+
+test("create wizard and alerts are routes", () => {
+  assert.deepEqual(parseRoute("#/apps/new"), { view: "newapp" });
+  assert.deepEqual(parseRoute("#/apps/new?template=web"), { view: "newapp", template: "web" });
+  assert.deepEqual(parseRoute("#/alerts"), { view: "alerts" });
+  for (const r of [{ view: "newapp" }, { view: "newapp", template: "a b" }, { view: "alerts" }]) {
+    assert.deepEqual(parseRoute(pathFor(r)), r);
+  }
+});
+
+test("old catalog links still open the wizard", () => {
+  assert.deepEqual(parseRoute("#/apps?template=web"), { view: "newapp", template: "web" });
+});
+
+test("page titles start with the name", () => {
+  assert.equal(pageTitle("beruang", "Settings"), "beruang · Settings · turaes");
+  assert.equal(pageTitle("Servers"), "Servers · turaes");
 });

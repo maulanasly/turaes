@@ -1,5 +1,7 @@
 //! Per-application environment variables (values sealed at rest, never returned).
 
+use std::collections::BTreeMap;
+
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -36,6 +38,19 @@ pub(crate) fn validate_key(key: &str) -> Result<()> {
     }
 }
 
+/// Check the variables of a new app. Errors name the variable, never its value.
+pub(crate) fn check_all(env: &BTreeMap<String, String>) -> Result<()> {
+    for (key, value) in env {
+        validate_key(key)
+            .and_then(|()| turaes_core::unitsafe::check_env_value("value", value))
+            .map_err(|e| Error::FieldValidation {
+                field: "env".into(),
+                detail: format!("'{key}': {e}"),
+            })?;
+    }
+    Ok(())
+}
+
 /// `GET /api/v1/orgs/{org}/apps/{id}/env` — list keys only (values are never returned).
 pub async fn list(
     State(state): State<AppState>,
@@ -68,8 +83,12 @@ pub async fn put(
     Json(body): Json<PutEnv>,
 ) -> Result<Response> {
     validate_key(&key)?;
+    turaes_core::unitsafe::check_env_value("value", &body.value)?;
     let org_id = authz::authorize_org(&state, &user, &org, Role::Developer).await?;
-    fetch_org_app(&state.pool, &org_id, &id).await?;
+    let app = fetch_org_app(&state.pool, &org_id, &id).await?;
+    // A proc app runs as the control-plane user, so env (LD_PRELOAD, PATH)
+    // is code execution as root.
+    crate::exec_policy::require_runtime_allowed(&user, &app.runtime)?;
     let sealed = state.secrets.seal(&body.value)?;
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM env_vars WHERE application_id = ? AND key = ?)",
@@ -114,7 +133,8 @@ pub async fn delete(
     Path((org, id, key)): Path<(String, String, String)>,
 ) -> Result<StatusCode> {
     let org_id = authz::authorize_org(&state, &user, &org, Role::Developer).await?;
-    fetch_org_app(&state.pool, &org_id, &id).await?;
+    let app = fetch_org_app(&state.pool, &org_id, &id).await?;
+    crate::exec_policy::require_runtime_allowed(&user, &app.runtime)?;
     let affected = sqlx::query("DELETE FROM env_vars WHERE application_id = ? AND key = ?")
         .bind(&id)
         .bind(&key)

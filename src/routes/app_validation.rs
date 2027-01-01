@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 use turaes_core::db::Pool;
-use turaes_core::{Error, FieldIssue, Result};
+use turaes_core::{unitsafe, Error, FieldIssue, Result};
 
 use crate::routes::{apps, domains, quotas};
 use crate::state::AppState;
@@ -36,6 +36,8 @@ pub struct CheckedDraft {
     pub command: Option<Vec<String>>,
     /// Effective static source directory.
     pub publish_dir: Option<String>,
+    /// Effective working directory override.
+    pub workdir: Option<String>,
     /// Effective loopback port (`0` means none).
     pub port: i64,
     /// Effective primary domain (`None` means no route).
@@ -48,14 +50,23 @@ pub struct CheckedDraft {
     pub mem_limit_mb: Option<i64>,
     /// Effective CPU ceiling.
     pub cpu_quota_pct: Option<i64>,
+    /// No network beyond the server itself.
+    pub local_only: bool,
     /// Effective metrics path.
     pub metrics_path: Option<String>,
+    /// Builds come from a build store, so the binary path is never read.
+    pub follows_builds: bool,
+    /// The server's agent routes the domain.
+    pub web_managed: bool,
     /// App id to exclude from clash checks (`""` on create).
     pub except_app_id: String,
     /// True on create. Gates rules the update flow never enforces: name
     /// uniqueness, binary/port presence, and args+command exclusion (an
     /// update supersedes args instead of rejecting them).
     pub is_create: bool,
+    /// Whether the caller is a platform operator. Create-only: operators may
+    /// adopt an existing `{state_dir}/{name}`; tenants may not.
+    pub operator: bool,
     /// Whether a changed domain should consume budget (create with a domain,
     /// or update to a different domain).
     pub check_domain_budget: bool,
@@ -113,6 +124,60 @@ pub fn error_to_issue(error: Error, fallback_field: &str) -> FieldIssue {
     }
 }
 
+/// User-supplied strings that reach the generated systemd unit (or sit next
+/// to it as paths and probe routes). `None` means "not provided".
+pub(crate) struct UnitFields<'a> {
+    pub args: Option<&'a str>,
+    pub command: Option<&'a [String]>,
+    pub workdir: Option<&'a str>,
+    pub binary_path: Option<&'a str>,
+    pub publish_dir: Option<&'a str>,
+    pub metrics_path: Option<&'a str>,
+    pub health_path: Option<&'a str>,
+}
+
+/// Unit-injection guards for every provided field, in field order. Create,
+/// update and preflight share this list so they always agree; the renderer
+/// repeats the checks for rows that predate them.
+pub(crate) fn unit_field_errors(fields: &UnitFields<'_>) -> Vec<Error> {
+    let mut errors = Vec::new();
+    let mut push = |result: Result<()>| {
+        if let Err(e) = result {
+            errors.push(e);
+        }
+    };
+    if let Some(args) = fields.args {
+        push(unitsafe::check_exec_args("args", args));
+    }
+    if let Some(argv) = fields.command {
+        push(unitsafe::check_command("command", argv));
+    }
+    if let Some(workdir) = fields.workdir {
+        push(unitsafe::check_directive_value("workdir", workdir));
+    }
+    if let Some(binary_path) = fields.binary_path {
+        push(unitsafe::reject_control_chars("binary_path", binary_path));
+    }
+    if let Some(publish_dir) = fields.publish_dir {
+        push(unitsafe::reject_control_chars("publish_dir", publish_dir));
+    }
+    if let Some(metrics_path) = fields.metrics_path {
+        push(unitsafe::reject_control_chars("metrics_path", metrics_path));
+    }
+    if let Some(health_path) = fields.health_path {
+        push(unitsafe::reject_control_chars("health_path", health_path));
+    }
+    errors
+}
+
+/// First unit-field problem as an error, for the fail-fast handlers.
+pub(crate) fn check_unit_fields(fields: &UnitFields<'_>) -> Result<()> {
+    match unit_field_errors(fields).into_iter().next() {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
 fn warn(field: Option<&str>, detail: impl Into<String>) -> DraftWarning {
     DraftWarning {
         field: field.map(str::to_string),
@@ -165,6 +230,157 @@ pub(crate) async fn ensure_domain_available(
     Ok(())
 }
 
+/// Names a new app may never take. The app name becomes the installed binary
+/// name, the systemd unit, the service account and `{state_dir}/{name}`, so a
+/// name that matches turaes itself or a core account/tool is a takeover
+/// vector. This list is defense in depth only: absolute tool paths, an
+/// off-`PATH` bin dir and the service-account ownership check are the real
+/// boundary, so it stays short instead of trying to enumerate a distro.
+pub(crate) const RESERVED_NAMES: &[&str] = &[
+    "turaes",
+    "root",
+    "daemon",
+    "bin",
+    "sys",
+    "nobody",
+    "sudo",
+    "su",
+    "sshd",
+    "ssh",
+    "login",
+    "systemd",
+    "systemctl",
+    "journalctl",
+    "useradd",
+    "getent",
+    "chown",
+    "kill",
+    "dpkg",
+    "apt",
+];
+
+/// Reject reserved names (422).
+pub(crate) fn ensure_name_not_reserved(name: &str) -> Result<()> {
+    if RESERVED_NAMES.contains(&name) || name.starts_with("turaes-") {
+        return Err(Error::FieldValidation {
+            field: "name".into(),
+            detail: format!("'{name}' is reserved; choose another name"),
+        });
+    }
+    Ok(())
+}
+
+/// Workers receive single files, so they cannot run file trees or commands.
+pub(crate) fn require_server_can_run(kind: &str, command: bool, server_id: &str) -> Result<()> {
+    if server_id == "local" || !(kind == "static" || command) {
+        return Ok(());
+    }
+    let what = if kind == "static" {
+        "static sites"
+    } else {
+        "apps with an explicit command"
+    };
+    Err(Error::FieldValidation {
+        field: "server_id".into(),
+        detail: format!("{what} only run on the control plane's own server for now"),
+    })
+}
+
+/// Refuse a new local app whose install path is already occupied by a file
+/// turaes does not manage (409). Installing would silently overwrite it.
+/// Remote placements install on the node, which the control plane cannot
+/// inspect here; the agent's service-account check still applies there.
+pub(crate) async fn ensure_install_path_free(
+    state: &AppState,
+    name: &str,
+    server_id: &str,
+) -> Result<()> {
+    if server_id != "local" {
+        return Ok(());
+    }
+    let managed: Option<String> =
+        sqlx::query_scalar("SELECT id FROM applications WHERE name = ? LIMIT 1")
+            .bind(name)
+            .fetch_optional(&state.pool)
+            .await?;
+    if managed.is_some() {
+        // The UNIQUE name constraint reports this clash with a clearer message.
+        return Ok(());
+    }
+    for path in crate::deploy::installed_paths(&state.cfg, name) {
+        // symlink_metadata: a dangling symlink still occupies the path.
+        if std::fs::symlink_metadata(&path).is_ok() {
+            return Err(Error::FieldConflict {
+                field: "name".into(),
+                detail: format!(
+                    "'{path}' already exists and is not managed by turaes; choose another name"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Names whose slot instances overlap `name`'s. Slot A of `foo` is
+/// `foo-a` (unit and env file), which is exactly the unslotted
+/// identity of an app named `foo-a`; the overlap runs both ways.
+pub(crate) fn slot_overlapping_names(name: &str) -> Vec<String> {
+    let mut names = vec![format!("{name}-a"), format!("{name}-b")];
+    if let Some(stem) = name.strip_suffix("-a").or_else(|| name.strip_suffix("-b")) {
+        if !stem.is_empty() {
+            names.push(stem.to_string());
+        }
+    }
+    names
+}
+
+/// Refuse a name that would share unit and env file paths with another
+/// app's blue/green slot (409). Applies to every placement: an app can move
+/// between servers later, and the names are global.
+pub(crate) async fn ensure_no_slot_overlap(state: &AppState, name: &str) -> Result<()> {
+    for other in slot_overlapping_names(name) {
+        let taken: Option<String> =
+            sqlx::query_scalar("SELECT id FROM applications WHERE name = ? LIMIT 1")
+                .bind(&other)
+                .fetch_optional(&state.pool)
+                .await?;
+        if taken.is_some() {
+            return Err(Error::FieldConflict {
+                field: "name".into(),
+                detail: format!(
+                    "'{name}' would share blue/green slot names with the app '{other}'; choose another name"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The single create-time name check. Every create path (API create and
+/// preflight, manifest apply, CLI `app add`) runs it before inserting:
+///
+/// - reserved name: 422, for everyone;
+/// - name overlapping another app's slot names (`foo` vs `foo-a`): 409;
+/// - unmanaged file at `{bin_dir}/{name}` or `{bin_dir}/{name}.{a,b}`: 409,
+///   for everyone;
+/// - existing `{state_dir}/{name}`: 403 for non-operators
+///   ([`crate::exec_policy::require_state_dir_unclaimed`]).
+///
+/// Manifest apply and the CLI run on the host as root, so they pass
+/// `operator = true`. Deploy keeps its own guard: a new service user is never
+/// handed a populated state dir (`turaes_runtime::identity`).
+pub(crate) async fn ensure_name_installable(
+    state: &AppState,
+    name: &str,
+    server_id: &str,
+    operator: bool,
+) -> Result<()> {
+    ensure_name_not_reserved(name)?;
+    ensure_no_slot_overlap(state, name).await?;
+    ensure_install_path_free(state, name, server_id).await?;
+    crate::exec_policy::require_state_dir_unclaimed(&state.cfg.runtime, operator, name)
+}
+
 /// Run every draft check independently and collect all problems.
 /// Returns `(errors, warnings, checks)`.
 pub async fn validate_draft(
@@ -188,6 +404,12 @@ pub async fn validate_draft(
     match apps::validate_name(&draft.name) {
         Ok(()) => {
             if draft.is_create {
+                if let Err(e) =
+                    ensure_name_installable(state, &draft.name, &draft.server_id, draft.operator)
+                        .await
+                {
+                    check(&mut failed, &mut errors, "name", error_to_issue(e, "name"));
+                }
                 let clash: Option<String> = sqlx::query_scalar(
                     "SELECT id FROM applications WHERE name = ? AND id != ? LIMIT 1",
                 )
@@ -252,7 +474,26 @@ pub async fn validate_draft(
             ),
         );
     }
-    if let Some(argv) = &draft.command {
+    let unit_errors = unit_field_errors(&UnitFields {
+        args: draft.args.as_deref(),
+        command: draft.command.as_deref(),
+        workdir: draft.workdir.as_deref(),
+        // For argv apps binary_path is command[0], already checked above.
+        binary_path: draft
+            .binary_path
+            .as_deref()
+            .filter(|_| draft.command.is_none()),
+        publish_dir: draft.publish_dir.as_deref(),
+        metrics_path: draft.metrics_path.as_deref(),
+        health_path: None,
+    });
+    let unsafe_command = unit_errors
+        .iter()
+        .any(|e| matches!(e, Error::FieldValidation { field, .. } if field == "command"));
+    for e in unit_errors {
+        check(&mut failed, &mut errors, "kind", error_to_issue(e, "kind"));
+    }
+    if let Some(argv) = draft.command.as_ref().filter(|_| !unsafe_command) {
         if argv.is_empty() || argv.iter().any(|a| a.trim().is_empty()) {
             check(
                 &mut failed,
@@ -442,6 +683,15 @@ pub async fn validate_draft(
         );
     }
 
+    if let Err(e) = require_server_can_run(&draft.kind, draft.command.is_some(), &draft.server_id) {
+        check(
+            &mut failed,
+            &mut errors,
+            "server",
+            error_to_issue(e, "server_id"),
+        );
+    }
+
     // Loopback port (and blue/green pair) availability.
     if draft.port != 0 {
         match apps::ensure_port_free(
@@ -465,6 +715,15 @@ pub async fn validate_draft(
             &mut errors,
             "limits",
             error_to_issue(e, "runtime"),
+        ),
+    }
+    match apps::validate_local_only(draft.local_only, &draft.runtime) {
+        Ok(()) => {}
+        Err(e) => check(
+            &mut failed,
+            &mut errors,
+            "limits",
+            error_to_issue(e, "local_only"),
         ),
     }
     match quotas::ensure_capacity(
@@ -535,6 +794,19 @@ pub async fn validate_draft(
         }
     }
 
+    if draft
+        .domain
+        .as_deref()
+        .is_some_and(|d| !d.trim().is_empty())
+        && !draft.web_managed
+        && !turaes_proxy::pingora_enabled()
+    {
+        warnings.push(warn(
+            Some("domain"),
+            "This turaes runs without its web proxy, so the domain is only recorded. Point a web server at the app's port to make it reachable.",
+        ));
+    }
+
     // Launch source presence. Advisory only: create accepts a missing binary
     // (deploy fails later), so this never blocks — except argv executables,
     // which the shape check above already rejects.
@@ -549,28 +821,22 @@ pub async fn validate_draft(
                 draft.binary_path.clone()
             }
         });
-    let source = match (draft.server_id.as_str(), source_path) {
-        (server, _) if server != "local" => {
-            warnings.push(warn(
-                Some("server_id"),
-                "Source paths on a remote node cannot be verified from the control plane.",
-            ));
-            "unknown"
-        }
-        (_, Some(path)) if path.trim().is_empty() => "unknown",
-        (_, Some(path)) => match tokio::fs::metadata(&path).await {
-            Ok(_) => "pass",
-            Err(_) => {
+    // Read here whatever the app's server is: workers get a copy.
+    let source = match source_path {
+        Some(path) if !draft.follows_builds && !path.trim().is_empty() => {
+            if tokio::fs::metadata(&path).await.is_ok() {
+                "pass"
+            } else {
                 warnings.push(warn(
                     None,
                     format!(
-                        "Source '{path}' was not found on this host; it must exist before deploy."
+                        "Source '{path}' was not found on the control plane's server; it must exist there before deploy."
                     ),
                 ));
                 "unknown"
             }
-        },
-        (_, None) => "unknown",
+        }
+        _ => "unknown",
     };
 
     let mut checks = BTreeMap::new();

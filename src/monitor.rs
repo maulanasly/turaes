@@ -15,7 +15,8 @@ use turaes_core::models::Application;
 use turaes_monitor::{health, scrape, stats};
 use turaes_runtime::RunState;
 
-use crate::routes::apps::{active_spec, refresh_proxy_routes, runtime_for};
+use crate::deploy::{active_spec, auto_restart, runtime_for};
+use crate::routing::refresh_proxy_routes;
 use crate::state::AppState;
 
 /// Running aggregate for one app's current minute.
@@ -30,9 +31,19 @@ struct Bucket {
     visits: HashMap<String, (i64, i64)>,
 }
 
+/// Counter delta that never counts a lifetime total as one minute: first
+/// sight baselines at zero, restarts-from-zero count in full.
+fn visit_delta(previous: Option<i64>, current: i64) -> i64 {
+    match previous {
+        None => 0,
+        Some(prev) if current >= prev => current - prev,
+        _ => current,
+    }
+}
+
 /// Per-app state kept in memory between ticks (never persisted).
 #[derive(Default)]
-struct AppMemo {
+pub(crate) struct AppMemo {
     threshold: health::Threshold,
     last_cpu_usec: Option<u64>,
     last_tick: Option<Instant>,
@@ -73,7 +84,16 @@ async fn tick(
             .await?;
 
     for app in &apps {
-        let entry = memo.entry(app.id.clone()).or_default();
+        let entry = memo.entry(app.id.clone()).or_insert_with(|| AppMemo {
+            // Apps already running stay believed-healthy across restarts;
+            // anything else starts unknown until probes prove otherwise.
+            threshold: if app.status == "running" {
+                health::Threshold::healthy()
+            } else {
+                health::Threshold::default()
+            },
+            ..Default::default()
+        });
         if let Err(e) = watch_app(state, app, entry).await {
             tracing::debug!(app = %app.name, error = %e, "app monitor step failed");
         }
@@ -92,8 +112,7 @@ async fn tick(
 }
 
 /// Sample this host's CPU/memory into `server_metrics` for the local node.
-/// Silent on non-Linux hosts (no `/proc`): remote capacity simply reads back
-/// as unknown until agents report host stats.
+/// Silent on non-Linux hosts (no `/proc`). Workers push their own samples.
 async fn sample_host(state: &AppState, prev: &mut Option<(u64, u64)>) {
     let Some(reading) = stats::read_host().await else {
         return;
@@ -121,7 +140,7 @@ async fn sample_host(state: &AppState, prev: &mut Option<(u64, u64)>) {
     }
 }
 
-/// Minute-bucket upsert shared by the monitor tick (and tests).
+/// Minute-bucket upsert shared by the monitor tick and agent pushes.
 pub(crate) async fn upsert_host_metrics(
     pool: &turaes_core::db::Pool,
     server_id: &str,
@@ -148,11 +167,22 @@ pub(crate) async fn upsert_host_metrics(
     Ok(())
 }
 
-async fn watch_app(
+pub(crate) async fn watch_app(
     state: &AppState,
     app: &Application,
     memo: &mut AppMemo,
 ) -> turaes_core::Result<()> {
+    // Nobody wants it running, so there is nothing to judge, and a check would
+    // only report it unhealthy.
+    if app.desired_state == "stopped" {
+        return Ok(());
+    }
+    // Something other than these checks says it runs: it was started or
+    // deployed since. Checks from before that say nothing about it now.
+    if app.status == "running" && !memo.threshold.is_healthy() {
+        memo.threshold = health::Threshold::healthy();
+    }
+
     // Probe and scrape the live blue/green slot, not the base port (which is
     // dead while the other slot serves).
     let base = format!("http://127.0.0.1:{}", live_port(app));
@@ -187,13 +217,15 @@ async fn watch_app(
 
 /// Mirror a worker's supervisor state into the database.
 async fn watch_worker(state: &AppState, app: &Application) -> turaes_core::Result<()> {
-    use crate::routes::apps::{active_spec, runtime_for};
-
     let runtime = runtime_for(&state.cfg, &app.runtime);
     let spec = active_spec(&state.cfg, app);
     let observed = runtime.status(&spec).await.unwrap_or(RunState::Unknown);
-    let desired = observed.as_status();
-    if app.status != desired && app.status != "stopped" {
+    // It is wanted running, so being gone is a failure, not a stop.
+    let desired = match observed {
+        RunState::Stopped => "failed",
+        other => other.as_status(),
+    };
+    if app.status != desired {
         set_status(state, &app.id, desired).await?;
         record_event(
             state,
@@ -203,10 +235,8 @@ async fn watch_worker(state: &AppState, app: &Application) -> turaes_core::Resul
         )
         .await?;
     }
-    // Never touch a manually stopped (or never-started) worker: no restart
-    // spam against missing units, no status churn.
-    if observed != RunState::Running && app.auto_restart && app.status != "stopped" {
-        if let Err(e) = runtime.restart(&spec).await {
+    if observed != RunState::Running && app.auto_restart {
+        if let Err(e) = auto_restart(state, &app.id).await {
             tracing::warn!(app = %app.name, error = %e, "worker auto-restart failed");
         }
     }
@@ -252,20 +282,18 @@ async fn probe_health(
             )
             .await?;
             if app.auto_restart {
-                let runtime = runtime_for(&state.cfg, &app.runtime);
-                // Restart the live slot — never the legacy unslotted unit,
-                // which would resurrect a stale listener on the base port.
-                let spec = active_spec(&state.cfg, app);
-                if let Err(e) = runtime.restart(&spec).await {
-                    tracing::warn!(app = %app.name, error = %e, "auto-restart failed");
-                } else {
-                    record_event(
-                        state,
-                        Some(app.id.as_str()),
-                        "restart",
-                        "auto-restarted after unhealthy",
-                    )
-                    .await?;
+                match auto_restart(state, &app.id).await {
+                    Err(e) => tracing::warn!(app = %app.name, error = %e, "auto-restart failed"),
+                    Ok(false) => {}
+                    Ok(true) => {
+                        record_event(
+                            state,
+                            Some(app.id.as_str()),
+                            "restart",
+                            "auto-restarted after unhealthy",
+                        )
+                        .await?;
+                    }
                 }
             }
         }
@@ -287,7 +315,7 @@ async fn probe_health(
             } else {
                 "unhealthy"
             };
-            if app.status != desired && app.status != "stopped" {
+            if app.status != desired {
                 set_status(state, &app.id, desired).await?;
                 // Reconciled flips change routability; republish if so.
                 let _ = refresh_proxy_routes(state).await;
@@ -317,12 +345,13 @@ async fn scrape_metrics(state: &AppState, app: &Application, base: &str, memo: &
     };
     let samples = scrape::parse(&body);
     for visit in scrape::visitor_samples(&samples) {
-        let prev = memo.visit_counters.get(&visit.region).copied().unwrap_or(0);
-        let delta = if visit.visits >= prev {
-            visit.visits - prev
-        } else {
-            visit.visits
-        };
+        // First sight of a region baselines without adding: the in-memory
+        // counters reset on every monitor restart, and counting the whole
+        // lifetime counter as one minute of visits would inflate history.
+        let delta = visit_delta(
+            memo.visit_counters.get(&visit.region).copied(),
+            visit.visits,
+        );
         memo.visit_counters
             .insert(visit.region.clone(), visit.visits);
         let entry = memo.bucket.visits.entry(visit.region).or_insert((0, 0));
@@ -437,8 +466,13 @@ async fn read_proc_reading(
     Some(stats::proc_to_stats(parsed, 100, 4096))
 }
 
-async fn set_status(state: &AppState, id: &str, status: &str) -> turaes_core::Result<()> {
-    sqlx::query("UPDATE applications SET status = ?, updated_at = datetime('now') WHERE id = ?")
+pub(crate) async fn set_status(
+    state: &AppState,
+    id: &str,
+    status: &str,
+) -> turaes_core::Result<()> {
+    // The caller's row may predate a stop: what it observed no longer counts.
+    sqlx::query("UPDATE applications SET status = ?, updated_at = datetime('now') WHERE id = ? AND desired_state != 'stopped'")
         .bind(status)
         .bind(id)
         .execute(&state.pool)
@@ -473,7 +507,11 @@ async fn cleanup(state: &AppState) -> turaes_core::Result<()> {
         ("server_metrics", "recorded_at"),
     ] {
         let sql = format!("DELETE FROM {table} WHERE {ts} < datetime('now', ?)");
-        sqlx::query(&sql).bind(&cutoff).execute(&state.pool).await?;
+        // Table and column names come from the fixed list above.
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(&cutoff)
+            .execute(&state.pool)
+            .await?;
     }
     Ok(())
 }
@@ -498,6 +536,7 @@ mod tests {
             org_id: "default".into(),
             mem_limit_mb: None,
             cpu_quota_pct: None,
+            local_only: false,
             kind: "service".into(),
             command: None,
             workdir: None,
@@ -505,6 +544,7 @@ mod tests {
             runtime: "systemd".into(),
             auto_restart: true,
             status: "running".into(),
+            desired_state: "running".into(),
             maintenance: false,
             created_at: String::new(),
             updated_at: String::new(),
@@ -516,5 +556,15 @@ mod tests {
         assert_eq!(live_port(&app(8000, None)), 8000);
         assert_eq!(live_port(&app(8000, Some(8000))), 8000);
         assert_eq!(live_port(&app(8000, Some(18000))), 18000);
+    }
+
+    #[test]
+    fn visit_delta_baselines_first_sight() {
+        // A lifetime counter seen first must not count as one minute.
+        assert_eq!(visit_delta(None, 1_000_000), 0);
+        // Normal increments pass through; counter resets count in full.
+        assert_eq!(visit_delta(Some(100), 150), 50);
+        assert_eq!(visit_delta(Some(200), 30), 30);
+        assert_eq!(visit_delta(Some(100), 100), 0);
     }
 }
