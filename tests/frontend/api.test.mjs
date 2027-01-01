@@ -102,7 +102,7 @@ test("api notifies unauthorized subscribers on 401 only", async () => {
   }
 });
 
-test("only requests with a body are labelled as JSON", async () => {
+test("every change is labelled as JSON, also without a body", async () => {
   const previousFetch = globalThis.fetch;
   const sent = [];
   globalThis.fetch = async (_path, options) => {
@@ -110,10 +110,13 @@ test("only requests with a body are labelled as JSON", async () => {
     return new Response("{}", { status: 200 });
   };
   try {
+    await api("/api/v1/test");
     await api("/api/v1/test", { method: "POST" });
+    await api("/api/v1/test", { method: "DELETE" });
     await api("/api/v1/test", { method: "POST", body: "{}" });
   } finally {
     globalThis.fetch = previousFetch;
   }
-  assert.deepEqual(sent, [undefined, "application/json"]);
+  const json = "application/json";
+  assert.deepEqual(sent, [undefined, json, json, json]);
 });
