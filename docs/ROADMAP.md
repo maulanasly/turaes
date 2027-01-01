@@ -22,7 +22,7 @@ Status legend: ✅ done · 🔄 in progress · ⏳ planned
 
 > **Live instance (2026-10-01):** turaes is deployed on `<vps-ip>`
 > (Debian 13, systemd) and beruang is running under it with live health, CPU,
-> memory and visitor monitoring. See [DEPLOY.md](./DEPLOY.md#live-instance).
+> memory and visitor monitoring. See [DEPLOY.md](./DEPLOY.md).
 >
 > **M2 shipped (2026-10-01):** `https://turaes.rayakala.ink` serves the
 > dashboard over HTTP/2 with a Let's Encrypt cert, built in GitHub Actions and

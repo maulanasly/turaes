@@ -133,7 +133,7 @@ async fn create_then_list_application() {
         "name": "beruang",
         "binary_path": "/srv/beruang/beruang-gateway",
         "port": 8000,
-        "domain": "kalkulator.rayakala.ink"
+        "domain": "kalkulator.example.com"
     });
     let resp = router
         .clone()

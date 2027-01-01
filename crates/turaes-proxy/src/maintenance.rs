@@ -58,7 +58,7 @@ mod tests {
         assert!(html.contains("beruang-dev"));
         assert!(html.contains("temporarily unavailable"));
         assert!(!html.contains('\u{2014}'));
-        assert!(!html.contains("beruang-dev.rayakala.ink"));
+        assert!(!html.contains("beruang-dev.example.com"));
         let html = body("dev-lp", ParkedReason::Unhealthy);
         assert!(html.contains("experiencing problems"));
         let html = body("dev-lp", ParkedReason::Maintenance);

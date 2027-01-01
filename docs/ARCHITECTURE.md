@@ -115,7 +115,7 @@ Visitor semantics follow tonggeret exactly:
 ### Proxy routing
 
 ```
-Host: kalkulator.rayakala.ink
+Host: kalkulator.example.com
   → RouteTable.resolve: exact match, else strip ".{base_domain}" and match app
   → Upstream { 127.0.0.1:8000, tls }
   → HttpPeer::new(addr, tls, sni)

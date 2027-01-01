@@ -8,51 +8,38 @@ turaes itself is a single binary with an embedded UI.
 > run on macOS, but the Pingora data plane is Linux tier-1. Run the proxy inside
 > OrbStack/a Linux VM. See [ARCHITECTURE.md](./ARCHITECTURE.md).
 
-## Live instance
+## At a glance
 
-> The repo never carries identifying host details. The current production
-> host's IP, sizing and layout live in the **gitignored** ops sheet
-> `docs/ops/live.md` (create it from the template below). Replace `<vps-ip>`
-> below with that value.
+The examples use `turaes.example.com` for the dashboard and an app called
+`beruang`. After following this guide, a server looks like this:
 
 | | |
 |---|---|
-| Host | `<vps-ip>` (Debian, systemd) — see `docs/ops/live.md` |
-| Dashboard | **https://turaes.rayakala.ink** (Pingora :80/:443, certbot TLS) |
-| API (localhost) | `http://127.0.0.1:8787` (external 8787 blocked by the cloud SG) |
-| Binary | `/usr/local/bin/turaes` — built in GitHub Actions (no Rust on the box) |
+| Dashboard | `https://turaes.example.com` (Pingora on :80/:443, certbot TLS) |
+| API (localhost) | `http://127.0.0.1:8787` (keep 8787 closed to the internet) |
+| Binary | `/usr/local/bin/turaes` |
 | Config | `/etc/turaes/turaes.env` (mode 0600) |
 | Data | `/var/lib/turaes/turaes.db` |
-| Cert | `/etc/letsencrypt/live/turaes.rayakala.ink/` (webroot renewals; proxy reloads on change) |
-| App | `beruang` → `beruang.service`, loopback `:8000` |
-
-Ops sheet template (`docs/ops/live.md`, not committed):
-
-```markdown
-# Live instance (ops-only — do not commit)
-
-- Host: <vps-ip> (Debian 13, systemd, 2 vCPU / 3.6 GB)
-- Dashboard: https://turaes.rayakala.ink
-- SSH: <user>@<vps-ip> (key-only)
-```
+| Certificate | `/etc/letsencrypt/live/turaes.example.com/` (the proxy reloads it after a renewal) |
+| App | `beruang.service`, loopback `:8000` |
 
 ```bash
 sudo systemctl status turaes beruang
 turaes app list
 turaes app show beruang        # status + cpu/mem/visitors/health
-curl -sI https://turaes.rayakala.ink/health
+curl -sI https://turaes.example.com/health
 ```
 
-**Deploy/update the platform:**
+**Deploy or update turaes from your fork with GitHub Actions:**
 
 ```bash
 gh workflow run release.yml -f deploy=true     # CI builds --features proxy + deploys
 ```
 
-**GitHub OAuth:** configured. Credentials live as repo secrets
+**GitHub OAuth:** store the credentials as repository secrets
 (`TURAES_GITHUB_CLIENT_ID`, `TURAES_GITHUB_CLIENT_SECRET`,
-`TURAES_ALLOWED_GITHUB_IDS`) and are applied to `/etc/turaes/turaes.env` by
-the `Configure` workflow (`.github/workflows/configure.yml`):
+`TURAES_ALLOWED_GITHUB_IDS`). The `Configure` workflow
+(`.github/workflows/configure.yml`) writes them to `/etc/turaes/turaes.env`:
 
 ```bash
 gh workflow run configure.yml      # writes env from secrets + restarts turaes
@@ -65,19 +52,13 @@ directly on the box. The secret is read from stdin or `TURAES_GITHUB_CLIENT_SECR
 passing it as `--client-secret <value>` is refused because argv is visible in `ps`.)
 
 The OAuth App's **Authorization callback URL must be exactly**
-`https://turaes.rayakala.ink/auth/callback`. Allowed ids are numeric GitHub
+`https://turaes.example.com/auth/callback`. Allowed ids are numeric GitHub
 user ids (`gh api user -q .id`). Set `TURAES_APP_ORIGIN` to the dashboard
 origin **before** signing in — the callback URL is derived from it, and
 session cookies are bound to it (mismatches fail boot in release, or silently
 drop cookies).
 
-**Outstanding on this host**
-
-- HTTP (`:80`) serves the dashboard directly; an HTTP→HTTPS redirect is a planned
-  proxy enhancement.
-- beruang is localhost-only until given its own hostname (do **not** use
-  `kalkulator.rayakala.ink`; it points at another server).
-- Edit `/etc/turaes/turaes.env` then `sudo systemctl restart turaes`.
+After editing `/etc/turaes/turaes.env`, run `sudo systemctl restart turaes`.
 
 ## 1. Build (in GitHub Actions)
 
@@ -149,7 +130,7 @@ TURAES_JWT_SECRET=$(openssl rand -hex 32)
 TURAES_GITHUB_CLIENT_ID=...
 TURAES_GITHUB_CLIENT_SECRET=...
 TURAES_ALLOWED_GITHUB_IDS=12345678     # numeric ids, comma-separated
-TURAES_APP_ORIGIN=https://turaes.rayakala.ink
+TURAES_APP_ORIGIN=https://turaes.example.com
 TURAES_DATABASE_URL=sqlite:///var/lib/turaes/turaes.db?mode=rwc
 ```
 
@@ -167,8 +148,7 @@ TURAES_PROXY_HTTPS_PORT=443
 TURAES_CERT_DIR=/etc/letsencrypt/live
 ```
 
-Pingora owns 80/443. If nginx already holds those ports (as on the current
-fleet), retire the app vhosts there — turaes replaces them — or front Pingora
+Pingora owns 80/443. If nginx already holds those ports, retire the app vhosts there — turaes replaces them — or front Pingora
 with nginx during migration.
 
 ### Runtime
@@ -281,7 +261,7 @@ freed:
 ```bash
 sudo mkdir -p /var/lib/turaes/acme
 sudo certbot certonly --webroot -w /var/lib/turaes/acme \
-  -d turaes.rayakala.ink --agree-tos -m <ops-email> --non-interactive
+  -d turaes.example.com --agree-tos -m <ops-email> --non-interactive
 ```
 
 Renewal (`systemctl enable --now certbot.timer`) rewrites the files; the proxy
@@ -323,7 +303,7 @@ to the local database directly (fastest for bootstrap):
 ```bash
 turaes app add --name beruang \
   --binary /srv/beruang/target/release/beruang-gateway \
-  --port 8000 --domain beruang.turaes.rayakala.ink
+  --port 8000 --domain beruang.turaes.example.com
 turaes app deploy beruang
 ```
 
@@ -343,21 +323,21 @@ from your browser's devtools as `$SESSION`, or mint a token headlessly:
 ```bash
 # headless auth: mint a deploy-scoped token (paste a session cookie once,
 # or do this in the Tokens dashboard page and skip the cookie entirely)
-curl -X POST https://turaes.rayakala.ink/api/v1/orgs/default/tokens \
+curl -X POST https://turaes.example.com/api/v1/orgs/default/tokens \
   -H 'content-type: application/json' --cookie "$SESSION" \
   -d '{"name":"bootstrap","scopes":"deploy"}'
 # → { "plaintext": "turaes_…" } — shown once, store it as $TOKEN
 ```
 
 ```bash
-curl -X POST https://turaes.rayakala.ink/api/v1/orgs/default/apps \
+curl -X POST https://turaes.example.com/api/v1/orgs/default/apps \
   -H 'content-type: application/json' -H "Authorization: Bearer $TOKEN" \
   -d '{"name":"beruang",
        "binary_path":"/srv/beruang/target/release/beruang-gateway",
-       "port":8000,"domain":"beruang.turaes.rayakala.ink",
+       "port":8000,"domain":"beruang.turaes.example.com",
        "health_path":"/health","metrics_path":"/metrics"}'
 
-curl -X POST https://turaes.rayakala.ink/api/v1/orgs/default/apps/<id>/deploy \
+curl -X POST https://turaes.example.com/api/v1/orgs/default/apps/<id>/deploy \
   -H "Authorization: Bearer $TOKEN"
 ```
 
@@ -384,7 +364,7 @@ Verify:
 systemctl status beruang-a beruang-b   # slots; one is active
 turaes app show beruang                # status + cpu/mem/visitors/health
 curl -s 127.0.0.1:8000/health         # base port (slot A when active)
-curl -sk https://beruang.turaes.rayakala.ink/health
+curl -sk https://beruang.turaes.example.com/health
 turaes doctor                           # disk reserve, cert expiry, timer activation
 ```
 
@@ -675,9 +655,9 @@ are not removed automatically; delete them once every app is redeployed.
 
 ```bash
 turaes app rollback beruang                    # previous build
-curl -X POST https://turaes.rayakala.ink/api/v1/orgs/default/apps/<id>/rollback \
+curl -X POST https://turaes.example.com/api/v1/orgs/default/apps/<id>/rollback \
   -H "Authorization: Bearer $TOKEN"            # previous build
-curl -X POST https://turaes.rayakala.ink/api/v1/orgs/default/apps/<id>/rollback \
+curl -X POST https://turaes.example.com/api/v1/orgs/default/apps/<id>/rollback \
   -H 'content-type: application/json' -H "Authorization: Bearer $TOKEN" \
   -d '{"artifact_hash":"sha256:<hex>"}'        # a specific build (see Deployments tab)
 ```

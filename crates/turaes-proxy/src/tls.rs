@@ -75,14 +75,14 @@ mod tests {
     #[test]
     fn paths_follow_certbot_layout() {
         let store = CertStore::new("/etc/letsencrypt/live");
-        let p = store.paths("kalkulator.rayakala.ink");
+        let p = store.paths("kalkulator.example.com");
         assert_eq!(
             p.fullchain,
-            PathBuf::from("/etc/letsencrypt/live/kalkulator.rayakala.ink/fullchain.pem")
+            PathBuf::from("/etc/letsencrypt/live/kalkulator.example.com/fullchain.pem")
         );
         assert_eq!(
             p.private_key,
-            PathBuf::from("/etc/letsencrypt/live/kalkulator.rayakala.ink/privkey.pem")
+            PathBuf::from("/etc/letsencrypt/live/kalkulator.example.com/privkey.pem")
         );
     }
 

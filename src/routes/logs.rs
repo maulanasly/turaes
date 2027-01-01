@@ -267,16 +267,16 @@ mod tests {
     #[test]
     fn origin_must_match_dashboard() {
         use super::origin_allowed;
-        let dash = "https://turaes.rayakala.ink";
-        assert!(origin_allowed("https://turaes.rayakala.ink", dash));
-        assert!(origin_allowed("https://TURAES.rayakala.ink:443", dash));
+        let dash = "https://turaes.example.com";
+        assert!(origin_allowed("https://turaes.example.com", dash));
+        assert!(origin_allowed("https://TURAES.example.com:443", dash));
         assert!(!origin_allowed("https://evil.test", dash));
-        assert!(!origin_allowed("http://turaes.rayakala.ink", dash));
+        assert!(!origin_allowed("http://turaes.example.com", dash));
         assert!(!origin_allowed(
-            "https://turaes.rayakala.ink.evil.test",
+            "https://turaes.example.com.evil.test",
             dash
         ));
         assert!(!origin_allowed("not-a-url", dash));
-        assert!(!origin_allowed("https://turaes.rayakala.ink", "not-a-url"));
+        assert!(!origin_allowed("https://turaes.example.com", "not-a-url"));
     }
 }
