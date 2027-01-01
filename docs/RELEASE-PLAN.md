@@ -38,7 +38,7 @@ Anything merged to `main` before the release goes out with it. Add it here.
 - [ ] An app build has arrived on the Raspberry Pi with #183 installed, and the
       log shows fewer waits. Before the fix, one build on 1 January gave four
       `slow threshold` warnings of 2 to 3 seconds.
-- [ ] `CHANGELOG.md` has lines for #177, #178 and #179.
+- [x] `CHANGELOG.md` has lines for #177, #178 and #179.
 - [ ] `main` has no unfinished work, and its CI is green.
 
 ### Release
