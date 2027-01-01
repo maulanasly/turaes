@@ -91,8 +91,12 @@ pub enum Command {
         /// SHA-256 (hex) of the token that may read builds.
         #[arg(long, env = "TURAES_BUILDS_READ_TOKEN_SHA256")]
         read_token_sha256: String,
+        /// SHA-256 (hex) of the token that may change who uploads. Leave it
+        /// out to allow only the sources given here.
+        #[arg(long, env = "TURAES_BUILDS_ADMIN_TOKEN_SHA256", default_value = "")]
+        admin_token_sha256: String,
         /// Who may upload: `app=owner/repo@branch:workflow.yml`, comma separated.
-        #[arg(long, env = "TURAES_BUILDS_SOURCES")]
+        #[arg(long, env = "TURAES_BUILDS_SOURCES", default_value = "")]
         sources: String,
     },
     /// Apply a `turaes.yaml` manifest: create or update the app, domains, env
@@ -328,6 +332,10 @@ pub enum AppCommand {
         /// File holding the read token.
         #[arg(long, requires = "url")]
         token_file: Option<PathBuf>,
+        /// File holding the store's admin key. Saves it, so that the dashboard
+        /// can set which repository uploads an app.
+        #[arg(long, conflicts_with_all = ["url", "off"])]
+        admin_token_file: Option<PathBuf>,
         /// Stop following.
         #[arg(long, conflicts_with = "url")]
         off: bool,

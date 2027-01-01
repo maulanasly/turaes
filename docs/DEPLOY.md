@@ -495,6 +495,19 @@ CI stores no secret: GitHub signs who is asking, and only the configured
 repository, branch and workflow file are accepted. The store keeps the newest 20
 builds per app and cannot deploy anything itself.
 
+With an admin key, the dashboard sets which repository uploads each app. Put the
+key's hash in `TURAES_BUILDS_ADMIN_TOKEN_SHA256` on the store, restart it, and
+enter the key once in the form, or run `turaes app follow <app>
+--admin-token-file <file>` for an app that already follows the store.
+
+- The list is kept in `sources.json` in the store's data directory. Entries in
+  `TURAES_BUILDS_SOURCES` win and can only be changed on the host.
+- Removing an app, or stopping its builds, ends its uploads and deletes its
+  builds from the store. So does choosing another workflow, because GitHub
+  numbers the runs of each workflow separately.
+- Whoever has the key can choose what gets deployed to every app in the store.
+  turaes keeps it encrypted and only operators can use it.
+
 For an app that follows a store, **Deploy** (and `turaes app deploy`) repeats the
 build in use with the current variables and limits. To run another build, choose
 it on the Deployments tab.

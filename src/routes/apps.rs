@@ -126,7 +126,9 @@ impl CreateApp {
                             .into(),
                     })
                 } else {
-                    crate::follow::resolve(state, source).await.map(Some)
+                    crate::follow::resolve(state, &self.name, source, true)
+                        .await
+                        .map(Some)
                 },
             );
         }
@@ -1122,6 +1124,11 @@ pub async fn create(
         .map(serde_json::to_string)
         .transpose()
         .map_err(|e| Error::BadRequest(format!("invalid command argv: {e}")))?;
+    // Last, so that a refused app leaves nothing at the store, and before the
+    // app exists, so that a refusal by the store leaves no app.
+    if let Some(source) = &builds {
+        source.allow(&state, &input.name).await?;
+    }
     // One transaction: the follower must never see the app without its variables.
     let env = input.env.unwrap_or_default();
     let mut tx = state.pool.begin().await?;
@@ -1203,7 +1210,8 @@ pub async fn create(
                 "name": inserted.name,
                 "port": inserted.port,
                 "env": env.keys().collect::<Vec<_>>(),
-                "builds": builds.map(|b| b.url),
+                "builds": builds.as_ref().map(|b| &b.url),
+                "repo": builds.as_ref().and_then(|b| b.repo()),
                 "web": web.and(inserted.domain.as_ref()),
             })
             .to_string(),
@@ -1269,10 +1277,14 @@ pub async fn delete(
     // reinstall a slot for a deleted app.
     let _deploy_guard = state.deploy_lock(&app.id).await;
     remove_local_install(&state.cfg, &app).await;
+    let builds = crate::follow::status(&state.pool, &id).await?;
     sqlx::query("DELETE FROM applications WHERE id = ?")
         .bind(&id)
         .execute(&state.pool)
         .await?;
+    if let Some(builds) = builds {
+        crate::store_admin::forbid(&state, &builds.url, &app.name).await;
+    }
     let _ = refresh_proxy_routes(&state).await;
     Ok(StatusCode::NO_CONTENT)
 }
