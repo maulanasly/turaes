@@ -4,16 +4,17 @@
 //!
 //! Requires a build with `--features proxy`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use turaes_core::config::Config;
 use turaes_core::Result;
-use turaes_proxy::{RouteTable, Router, Upstream};
+use turaes_proxy::{ParkedHost, ParkedReason, Router, Upstream};
 
 use crate::grpc::pb;
+use crate::routing::{route_table, HostRoute};
 
 /// Arguments for the edge role.
 #[derive(Debug, Clone)]
@@ -22,7 +23,7 @@ pub struct EdgeArgs {
     pub control: String,
     /// Edge token (`TURAES_EDGE_TOKEN`), distinct from the agent join token.
     pub token: String,
-    /// Route/cert refresh interval, seconds.
+    /// Longest time between route/cert refreshes, seconds.
     pub interval: u64,
     /// Extra CA (PEM path) trusted for an https:// control plane.
     pub control_ca: Option<String>,
@@ -72,28 +73,21 @@ pub async fn run(cfg: Arc<Config>, args: EdgeArgs) -> Result<()> {
             }
         };
 
+        // A control plane that waits answers as soon as routes change.
+        let mut version = String::new();
         loop {
-            match client
-                .edge_routes(pb::EdgeRoutesRequest {
-                    token: args.token.clone(),
-                })
-                .await
-            {
+            let asked = client.edge_routes(pb::EdgeRoutesRequest {
+                token: args.token.clone(),
+                known_version: version,
+                wait_seconds: interval.as_secs() as u32,
+            });
+            match asked.await {
                 Ok(resp) => {
-                    let mut routes: HashMap<String, Vec<Upstream>> = HashMap::new();
-                    for r in resp.into_inner().routes {
-                        routes
-                            .entry(r.host.to_lowercase())
-                            .or_default()
-                            .push(Upstream {
-                                host: r.address,
-                                port: r.port as u16,
-                                tls: r.tls,
-                            });
-                    }
-                    let count = routes.len();
-                    router.publish(RouteTable::new(cfg.server.base_domain.clone(), routes));
-                    tracing::debug!(routes = count, "edge routes updated");
+                    let resp = resp.into_inner();
+                    version = resp.version;
+                    let table = route_table(&cfg.server.base_domain, hosts(resp.routes));
+                    tracing::debug!(routes = table.len(), "edge routes updated");
+                    router.publish_if_changed(table);
 
                     if let Ok(certs) = fetch_certs_with(&mut client, &args.token).await {
                         write_certs(&cfg.proxy.cert_dir, certs).await;
@@ -104,10 +98,40 @@ pub async fn run(cfg: Arc<Config>, args: EdgeArgs) -> Result<()> {
                     break;
                 }
             }
-            tokio::time::sleep(interval).await;
+            if version.is_empty() {
+                tokio::time::sleep(interval).await;
+            }
         }
         tokio::time::sleep(interval).await;
     }
+}
+
+/// Collect the backends of each host.
+fn hosts(routes: Vec<pb::EdgeRoute>) -> Vec<HostRoute> {
+    let mut hosts: BTreeMap<String, HostRoute> = BTreeMap::new();
+    for r in routes {
+        let reason = match r.parked() {
+            pb::EdgeParked::None => None,
+            pb::EdgeParked::Stopped => Some(ParkedReason::Stopped),
+            pb::EdgeParked::Unhealthy => Some(ParkedReason::Unhealthy),
+            pb::EdgeParked::Maintenance => Some(ParkedReason::Maintenance),
+        };
+        let host = r.host.to_lowercase();
+        hosts
+            .entry(host.clone())
+            .or_insert_with(|| HostRoute {
+                host,
+                upstreams: Vec::new(),
+                parked: reason.map(|reason| ParkedHost { app: r.app, reason }),
+            })
+            .upstreams
+            .push(Upstream {
+                host: r.address,
+                port: r.port as u16,
+                tls: r.tls,
+            });
+    }
+    hosts.into_values().collect()
 }
 
 async fn fetch_certs(
@@ -183,7 +207,33 @@ async fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::write_if_changed;
+    use super::*;
+
+    #[test]
+    fn parked_hosts_are_not_routed() {
+        let route = |host: &str, port, parked: pb::EdgeParked| pb::EdgeRoute {
+            host: host.into(),
+            address: "10.0.0.5".into(),
+            port,
+            parked: parked.into(),
+            app: "shop".into(),
+            ..Default::default()
+        };
+        let table = route_table(
+            "",
+            hosts(vec![
+                // A control plane from before parked hosts never sets the field.
+                route("Live.test", 8000, pb::EdgeParked::None),
+                route("live.test", 8001, pb::EdgeParked::None),
+                route("held.test", 8002, pb::EdgeParked::Maintenance),
+            ]),
+        );
+        assert_eq!(table.resolve_all("live.test").len(), 2);
+        assert!(table.resolve("held.test").is_none());
+        let parked = table.is_parked("held.test").unwrap();
+        assert_eq!(parked.reason, ParkedReason::Maintenance);
+        assert_eq!(parked.app, "shop");
+    }
 
     #[tokio::test]
     async fn cert_write_is_atomic_and_owner_only() {

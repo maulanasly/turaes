@@ -867,6 +867,7 @@ async fn edge_routes_lists_apps_and_rejects_bad_token() {
             &state,
             EdgeRoutesRequest {
                 token: token.into(),
+                ..Default::default()
             },
         )
         .await
@@ -878,6 +879,7 @@ async fn edge_routes_lists_apps_and_rejects_bad_token() {
         &state,
         EdgeRoutesRequest {
             token: "test-edge".into(),
+            ..Default::default()
         },
     )
     .await
@@ -886,6 +888,105 @@ async fn edge_routes_lists_apps_and_rejects_bad_token() {
         .routes
         .iter()
         .any(|r| r.host == "app.test" && r.address == "127.0.0.1" && r.port == 9900));
+}
+
+/// A routed app with an alias, as if deployed.
+async fn edge_app(state: &AppState) -> String {
+    let router = app::build_router(state.clone());
+    let resp = post_json(
+        router,
+        "/api/v1/orgs/default/apps",
+        json!({"name": "shop", "binary_path": "/usr/bin/true", "port": 9901, "domain": "shop.test"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let id = body_json(resp).await["application"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    sqlx::query("INSERT INTO domains (id, application_id, domain) VALUES ('al', ?, 'Alias.test')")
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE applications SET status = 'running', desired_state = 'running'")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    id
+}
+
+async fn ask_as_edge(
+    state: &AppState,
+    known_version: &str,
+    wait_seconds: u32,
+) -> crate::grpc::pb::EdgeRoutesResponse {
+    let req = crate::grpc::pb::EdgeRoutesRequest {
+        token: "test-edge".into(),
+        known_version: known_version.into(),
+        wait_seconds,
+    };
+    crate::grpc::edge_routes(state, req).await.unwrap()
+}
+
+#[tokio::test]
+async fn edge_learns_which_hosts_are_parked() {
+    use crate::grpc::pb::EdgeParked;
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    edge_app(&state).await;
+    for (change, want) in [
+        ("status = 'running'", EdgeParked::None),
+        ("status = 'unhealthy'", EdgeParked::Unhealthy),
+        ("maintenance = 1", EdgeParked::Maintenance),
+        (
+            "maintenance = 0, desired_state = 'stopped'",
+            EdgeParked::Stopped,
+        ),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE applications SET {change}"
+        )))
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let routes = ask_as_edge(&state, "", 0).await.routes;
+        for host in ["shop.test", "alias.test"] {
+            let route = routes.iter().find(|r| r.host == host).unwrap();
+            assert_eq!(route.parked(), want, "{host}: {change}");
+            // For edges that do not know `parked`.
+            assert_eq!(route.port, 9901);
+        }
+    }
+}
+
+#[tokio::test]
+async fn edge_waits_until_routes_change() {
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    edge_app(&state).await;
+    let first = ask_as_edge(&state, "", 30).await;
+
+    let start = Instant::now();
+    let same = ask_as_edge(&state, &first.version, 1).await;
+    assert_eq!(same.version, first.version);
+    assert!(start.elapsed() >= Duration::from_secs(1));
+
+    // As a deploy by another process leaves it.
+    let pool = state.pool.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        sqlx::query("UPDATE applications SET active_port = 19901")
+            .execute(&pool)
+            .await
+            .unwrap();
+    });
+    let start = Instant::now();
+    let next = ask_as_edge(&state, &first.version, 30).await;
+    assert_ne!(next.version, first.version);
+    assert!(next.routes.iter().all(|r| r.port == 19901));
+    assert!(start.elapsed() < Duration::from_secs(5));
 }
 
 #[tokio::test]
@@ -912,6 +1013,17 @@ async fn edge_certs_serves_cert_material() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
 
+    sqlx::query(
+        "INSERT INTO domains (id, application_id, domain) \
+         SELECT 'al', id, 'Also.test' FROM applications",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let alias_dir = dir.path().join("certs/also.test");
+    std::fs::create_dir_all(&alias_dir).unwrap();
+    std::fs::write(alias_dir.join("fullchain.pem"), b"ALIASCHAIN").unwrap();
+    std::fs::write(alias_dir.join("privkey.pem"), b"ALIASKEY").unwrap();
     let cert_dir = dir.path().join("certs/x.test");
     std::fs::create_dir_all(&cert_dir).unwrap();
     std::fs::write(cert_dir.join("fullchain.pem"), b"FULLCHAIN").unwrap();
@@ -941,6 +1053,8 @@ async fn edge_certs_serves_cert_material() {
     let cert = resp.certs.iter().find(|c| c.host == "x.test").unwrap();
     assert_eq!(cert.fullchain_pem, b"FULLCHAIN");
     assert_eq!(cert.privkey_pem, b"PRIVKEY");
+    let alias = resp.certs.iter().find(|c| c.host == "also.test").unwrap();
+    assert_eq!(alias.privkey_pem, b"ALIASKEY");
 }
 
 #[tokio::test]
@@ -8522,6 +8636,7 @@ async fn edge_rpcs_disabled_without_edge_token() {
             &state,
             EdgeRoutesRequest {
                 token: token.into(),
+                ..Default::default()
             },
         )
         .await

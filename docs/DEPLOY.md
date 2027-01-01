@@ -208,6 +208,14 @@ accepted for them. An empty `TURAES_EDGE_TOKEN`, or one equal to the join
 token, disables the edge RPCs. Set the same `TURAES_EDGE_TOKEN` in the edge's
 `/etc/turaes/edge.env`.
 
+An edge learns of deploys, stops and maintenance mode within about a second and
+shows the same maintenance page as the built-in proxy. `--interval` is the
+longest it goes without asking, which also bounds how soon it has a new or
+renewed certificate. Both the edge and the control plane need a version that
+supports this. With an older one on either side, the edge asks once per interval
+and ignores stops and maintenance mode. Keep `--interval` below
+`TURAES_DRAIN_SECS` then, or deploys cause errors.
+
 The join token only admits *new* nodes. A server name that already has an
 agent re-registers only with that agent's current token, which the agent keeps
 in `/var/lib/turaes/agent.token` (`TURAES_AGENT_TOKEN_FILE`).
