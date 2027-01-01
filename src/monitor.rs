@@ -15,7 +15,7 @@ use turaes_core::models::Application;
 use turaes_monitor::{health, scrape, stats};
 use turaes_runtime::RunState;
 
-use crate::routes::apps::{active_spec, refresh_proxy_routes, runtime_for};
+use crate::routes::apps::{active_spec, auto_restart, refresh_proxy_routes, runtime_for};
 use crate::state::AppState;
 
 /// Running aggregate for one app's current minute.
@@ -42,7 +42,7 @@ fn visit_delta(previous: Option<i64>, current: i64) -> i64 {
 
 /// Per-app state kept in memory between ticks (never persisted).
 #[derive(Default)]
-struct AppMemo {
+pub(crate) struct AppMemo {
     threshold: health::Threshold,
     last_cpu_usec: Option<u64>,
     last_tick: Option<Instant>,
@@ -166,7 +166,7 @@ pub(crate) async fn upsert_host_metrics(
     Ok(())
 }
 
-async fn watch_app(
+pub(crate) async fn watch_app(
     state: &AppState,
     app: &Application,
     memo: &mut AppMemo,
@@ -205,12 +205,15 @@ async fn watch_app(
 
 /// Mirror a worker's supervisor state into the database.
 async fn watch_worker(state: &AppState, app: &Application) -> turaes_core::Result<()> {
-    use crate::routes::apps::{active_spec, runtime_for};
-
     let runtime = runtime_for(&state.cfg, &app.runtime);
     let spec = active_spec(&state.cfg, app);
     let observed = runtime.status(&spec).await.unwrap_or(RunState::Unknown);
-    let desired = observed.as_status();
+    // `stopped` means someone asked for it. A worker that is merely gone has
+    // failed; recording it as stopped would keep it from ever being restarted.
+    let desired = match observed {
+        RunState::Stopped => "failed",
+        other => other.as_status(),
+    };
     if app.status != desired && app.status != "stopped" {
         set_status(state, &app.id, desired).await?;
         record_event(
@@ -224,7 +227,7 @@ async fn watch_worker(state: &AppState, app: &Application) -> turaes_core::Resul
     // Never touch a manually stopped (or never-started) worker: no restart
     // spam against missing units, no status churn.
     if observed != RunState::Running && app.auto_restart && app.status != "stopped" {
-        if let Err(e) = runtime.restart(&spec).await {
+        if let Err(e) = auto_restart(state, &app.id).await {
             tracing::warn!(app = %app.name, error = %e, "worker auto-restart failed");
         }
     }
@@ -270,20 +273,18 @@ async fn probe_health(
             )
             .await?;
             if app.auto_restart {
-                let runtime = runtime_for(&state.cfg, &app.runtime);
-                // Restart the live slot — never the legacy unslotted unit,
-                // which would resurrect a stale listener on the base port.
-                let spec = active_spec(&state.cfg, app);
-                if let Err(e) = runtime.restart(&spec).await {
-                    tracing::warn!(app = %app.name, error = %e, "auto-restart failed");
-                } else {
-                    record_event(
-                        state,
-                        Some(app.id.as_str()),
-                        "restart",
-                        "auto-restarted after unhealthy",
-                    )
-                    .await?;
+                match auto_restart(state, &app.id).await {
+                    Err(e) => tracing::warn!(app = %app.name, error = %e, "auto-restart failed"),
+                    Ok(false) => {}
+                    Ok(true) => {
+                        record_event(
+                            state,
+                            Some(app.id.as_str()),
+                            "restart",
+                            "auto-restarted after unhealthy",
+                        )
+                        .await?;
+                    }
                 }
             }
         }

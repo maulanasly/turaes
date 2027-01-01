@@ -1,0 +1,102 @@
+# Plan: reconcile local apps
+
+Make the control plane's own host work the way workers already do: the database
+says what should run, and one loop makes it so.
+
+Status: **proposed**, nothing below is implemented.
+
+## Why
+
+Workers converge: `turaes agent` polls the wanted state and repeats until the
+node matches it. Local apps do not. A request handler or the CLI runs the steps
+itself and holds the progress in memory, so:
+
+- **An interrupted deploy is never finished.** `deploy_artifact` runs inside
+  the HTTP request. If the client disconnects or the control plane restarts, the
+  row stays `installing` and the new slot may keep running until the next start
+  of the control plane.
+- **A CLI deploy loses its drain.** `cutover` spawns the drain and `turaes app
+  deploy` exits before it runs. Until the control plane restarts, both builds
+  run. For a worker app that means both do work.
+- **The CLI and the server do not share a lock.** `deploy_lock` lives in one
+  process, so both can pick the same slot.
+- **`status` means two things.** `stopped` is an instruction, every other value
+  is an observation. `desired_state` exists but only remote apps use it.
+
+## Decisions
+
+| Question | Choice |
+|---|---|
+| Where intent lives | `applications.desired_state` for local apps too; `status` becomes observation only |
+| What a deploy is | A `deployments` row, `queued` first, as remote deploys already are |
+| Who carries it out | One reconciler per database, whichever process holds its file lock |
+| Interrupted deploy | Back to `queued` once, then `failed`. Installing into the inactive slot can be repeated safely |
+| Drain | A due time in the database instead of a sleeping task |
+| API | Unchanged. The handler waits for the row to finish and returns the same body |
+
+**Lock.** The reconciler holds an exclusive `flock` next to the database. The
+server normally has it. The CLI queues its row and waits for it. If the lock is
+free (a fresh host, or the server is down) the CLI takes it, runs the same
+loop until its row and drain are done, and exits. Deploying without a running
+server keeps working. The kernel frees the lock if the holder dies.
+
+## Steps
+
+Each step is one PR and leaves `main` working.
+
+**1. Record local intent.** Stop, start, restart and deploy write
+`desired_state` for local apps. The monitor, `follow.rs` and the proxy read it
+instead of `status = 'stopped'`. The migration sets `desired_state = 'stopped'`
+for local apps that were deployed and have `status = 'stopped'`. Before the
+monitor was fixed, a worker app that died could be recorded as `stopped` too, so
+list the affected apps in the release note.
+
+**2. Move deploys out of the handlers.** Slot choice, install, health gate,
+cutover, drain and rollback move from `src/routes/apps.rs` to `src/deploy.rs`.
+No change in behaviour. This comes before the rewrite so that one is reviewable.
+
+**3. Queue and run.** Migration: `deployments.attempts`, and on `applications`
+`drain_slot` and `drain_at`. Handlers, CLI and `follow.rs` insert a `queued` row
+and wait. The loop, woken by a notification and by a timer, does per app:
+
+1. put `installing` rows nobody is working on back to `queued`, or fail them on
+   the second attempt
+2. run the newest `queued` row and mark older ones `superseded`
+3. stop `drain_slot` once `drain_at` has passed and it is still inactive
+4. start or stop the active slot if it does not match `desired_state`
+
+Apps run in parallel, one job per app. `follow.rs` currently waits only while a
+row is `queued`; it must also wait while it is `installing`. Every reader of
+deployment status has to know `superseded`, including the dashboard and alerts.
+
+**4. Remove what it replaces.** `deploy_lock`, `try_deploy_lock`,
+`drain_previous`, `auto_restart` and `stop_inactive_slots`.
+
+## Verification
+
+- Kill the control plane during the health gate: after the restart the row ends
+  as `running` or `failed`, and one slot runs.
+- Drop the HTTP connection during a deploy: it finishes.
+- CLI deploy with the server up, and with it down: the old slot is stopped
+  both times.
+- CLI and API deploy of one app at once: one slot runs, the newest row wins.
+- Stop an app and reboot a VM: it stays stopped. Deploy twice and reboot: one
+  slot runs. Use a VM, never a privileged container (see `AGENTS.md`).
+- Roll the binary back to the previous release on a migrated database.
+
+## Not included
+
+- **The edge.** It serves no alias certificates, does not know maintenance mode
+  or stopped apps, and refreshes routes every 10s against a 10s drain. This
+  needs its own change. Step 3 helps, because a stored `drain_at` can wait until
+  the edge has confirmed the new routes.
+- **Blue/green on workers.** The agent still restarts in place.
+- **`proc` apps after a reboot.** Nothing starts them today. Step 3 would, which
+  is new behaviour to mention in the release note.
+
+## To decide before step 3
+
+- Should an interrupted deploy run again, or fail and wait for a person? This
+  plan retries once.
+- Should a newer deploy cancel one that is in its health gate? This plan lets it
+  finish and then runs the newer one.

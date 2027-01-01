@@ -261,10 +261,11 @@ pub trait Runtime: Send + Sync {
     /// Install/update the artifact and (re)write supervision config.
     async fn apply(&self, spec: &AppSpec, env: &BTreeMap<String, String>) -> Result<()>;
 
-    /// Start the app (idempotent).
+    /// Start the app (idempotent). Where the supervisor can, it also starts
+    /// at boot from now on.
     async fn start(&self, spec: &AppSpec) -> Result<()>;
 
-    /// Stop the app (idempotent).
+    /// Stop the app (idempotent), and keep it stopped across a reboot.
     async fn stop(&self, spec: &AppSpec) -> Result<()>;
 
     /// Restart the app.
