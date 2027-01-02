@@ -5,6 +5,7 @@
 //! are no longer desired are removed. Outbound only.
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -200,8 +201,12 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
     if let Err(e) = store.private_dir().await {
         tracing::warn!(error = %e, "cannot close the artifact store to other users");
     }
-    let http = http_client(args.control_ca.as_deref()).await?;
-    let http_base = args.http.trim_end_matches('/').to_string();
+    let origin = Origin {
+        http: http_client(args.control_ca.as_deref()).await?,
+        http_base: args.http.trim_end_matches('/').to_string(),
+        agent_token: agent_token.clone(),
+        public_address: args.public_address.clone(),
+    };
     let interval = Duration::from_secs(args.interval.max(5));
 
     let mut applied: HashMap<String, Applied> = HashMap::new();
@@ -342,7 +347,7 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
                         && !applied.contains_key(&app.name)
                         && installed.apps.get(&app.name) == Some(&app.runtime)
                         && installed.running.get(&app.name) == Some(&wanted)
-                        && still_works(&cfg, &store, &http, app).await;
+                        && still_works(&cfg, &store, &origin.http, app).await;
                     // Recorded before installing, so a half-finished install is
                     // cleaned up too.
                     if !kept {
@@ -362,8 +367,7 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
                         tracing::info!(app = %app.name, "unchanged and running; left alone");
                         Ok(("running".to_string(), String::new()))
                     } else if deploying {
-                        reconcile(&cfg, &store, &http, &http_base, &agent_token, &backups, app)
-                            .await
+                        reconcile(&cfg, &store, &origin, &backups, app).await
                     } else {
                         lifecycle(&cfg, &store, app)
                             .await
@@ -415,7 +419,7 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
                     .filter(|app| !app.stopped && !app.artifact_hash.is_empty())
                     .map(|app| {
                         let mut m = memo.remove(&app.name).unwrap_or_default();
-                        let (cfg, store, http) = (&cfg, &store, &http);
+                        let (cfg, store, http) = (&cfg, &store, &origin.http);
                         let (client, token) = (client.clone(), &agent_token);
                         async move {
                             let sample =
@@ -660,41 +664,90 @@ pub async fn fetch_artifact(
     save_verified(store, http.get(&url).bearer_auth(agent_token), &url, hash).await
 }
 
+/// Where this node gets builds from.
+pub(crate) struct Origin {
+    pub http: reqwest::Client,
+    pub http_base: String,
+    pub agent_token: String,
+    /// This node's public address, to recognise a store on the same server.
+    /// May be empty.
+    pub public_address: String,
+}
+
 /// Get the app's build from its build store, or else from the control plane.
 /// Returns where it came from.
 pub(crate) async fn obtain(
     store: &ArtifactStore,
-    http: &reqwest::Client,
-    http_base: &str,
-    agent_token: &str,
+    origin: &Origin,
     app: &pb::DesiredApp,
 ) -> Result<&'static str> {
     let hash = &app.artifact_hash;
     if let Some(download) = &app.download {
-        match fetch_direct(store, download, hash).await {
+        // Looked up every time, so that a store can move by changing its DNS.
+        if let Some(host) = store_here(&download.url, &origin.public_address).await {
+            match fetch_direct(store, download, hash, Some(&host)).await {
+                Ok(()) => return Ok("build store on this server"),
+                Err(e) => {
+                    tracing::warn!(app = %app.name, error = %e, "no build over loopback; trying the store's public address");
+                }
+            }
+        }
+        match fetch_direct(store, download, hash, None).await {
             Ok(()) => return Ok("build store"),
             Err(e) => {
                 tracing::warn!(app = %app.name, error = %e, "no build from the store; asking the control plane");
             }
         }
     }
+    let Origin {
+        http,
+        http_base,
+        agent_token,
+        ..
+    } = origin;
     fetch_artifact(store, http, http_base, agent_token, hash).await?;
     Ok("control plane")
 }
 
-async fn fetch_direct(store: &ArtifactStore, download: &pb::Download, hash: &str) -> Result<()> {
+/// The store's host name, if it points to this server.
+async fn store_here(url: &str, public_address: &str) -> Option<String> {
+    let here: IpAddr = public_address.trim().parse().ok()?;
+    let url = reqwest::Url::parse(url).ok()?;
+    let host = url.host_str()?;
+    let lookup = tokio::net::lookup_host((host, url.port_or_known_default()?));
+    let mut found = tokio::time::timeout(STORE_CONNECT, lookup)
+        .await
+        .ok()?
+        .ok()?;
+    found.any(|a| a.ip() == here).then(|| host.to_string())
+}
+
+/// `here`: the store's host name, to reach it over loopback. The server's
+/// public address would lead out over its internet line and back, in
+/// competition with the sites. The certificate is checked either way.
+async fn fetch_direct(
+    store: &ArtifactStore,
+    download: &pb::Download,
+    hash: &str,
+    here: Option<&str>,
+) -> Result<()> {
     let url = &download.url;
     if !url.starts_with("https://") && !cfg!(test) {
         return Err(turaes_core::Error::BadRequest(format!(
             "{url} is not https"
         )));
     }
-    let http = reqwest::Client::builder()
+    let mut http = reqwest::Client::builder()
         .connect_timeout(STORE_CONNECT)
         .read_timeout(STORE_SILENCE)
         .timeout(STORE_DOWNLOAD)
         // The pass is for this host only.
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(host) = here {
+        // Port 0 stands for the one in the URL.
+        http = http.resolve(host, (Ipv4Addr::LOCALHOST, 0).into());
+    }
+    let http = http
         .build()
         .map_err(|e| turaes_core::Error::Internal(format!("http client: {e}")))?;
     let request = http.get(url).bearer_auth(&download.token);
@@ -729,16 +782,14 @@ async fn save_verified(
 async fn reconcile(
     cfg: &Config,
     store: &ArtifactStore,
-    http: &reqwest::Client,
-    http_base: &str,
-    agent_token: &str,
+    origin: &Origin,
     backups: &crate::app_backup::Backups,
     app: &pb::DesiredApp,
 ) -> Result<(String, String)> {
     let hash = &app.artifact_hash;
     if !store.has(hash) {
         let started = Instant::now();
-        let from = obtain(store, http, http_base, agent_token, app).await?;
+        let from = obtain(store, origin, app).await?;
         let secs = started.elapsed().as_secs();
         tracing::info!(app = %app.name, hash = %hash, from, secs, "artifact fetched");
     }
@@ -768,10 +819,12 @@ async fn reconcile(
         return Ok((out.state.as_status().to_string(), String::new()));
     }
     // A process that started is not yet an app that works.
-    Ok(match answers(http, runtime.as_ref(), &spec, app).await {
-        Ok(()) => ("running".into(), String::new()),
-        Err(why) => ("failed".into(), why),
-    })
+    Ok(
+        match answers(&origin.http, runtime.as_ref(), &spec, app).await {
+            Ok(()) => ("running".into(), String::new()),
+            Err(why) => ("failed".into(), why),
+        },
+    )
 }
 
 /// Whether an app from before this agent started is running and answers.
