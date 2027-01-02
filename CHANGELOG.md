@@ -31,6 +31,8 @@ contain breaking changes.
 - Deploying a large build no longer loads all of it into memory or blocks other
   requests while it is checked.
 - Logs of deployed apps that use the `proc` runtime.
+- Unique visitors show the latest estimate instead of the highest one in the
+  selected period.
 
 ## [0.2.0] - 2027-01-01
 

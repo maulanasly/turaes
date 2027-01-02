@@ -8,14 +8,16 @@
 **Goals**
 
 - Deploy a prebuilt binary to a server and make it reachable by hostname with TLS.
+- Run apps on several servers from one control plane, with an agent on each worker.
 - Supervise native processes (no container runtime) with health-based restarts.
 - Surface per-app CPU, memory and visitor metrics scraped from tonggeret.
 - Stay small: single binary, embedded UI, SQLite, no external services.
 
 **Non-goals (for now)**
 
-- Building from source (M0 takes a prebuilt binary path; repo builds later).
-- Multi-node orchestration.
+- Building from source. CI builds, turaes deploys the result.
+- Cluster scheduling: someone picks the server an app runs on, and turaes does
+  not move it when that server fails.
 - In-process ACME (certbot owns issuance).
 
 ## Component map

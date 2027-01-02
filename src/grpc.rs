@@ -384,7 +384,7 @@ pub async fn push_metrics(
                  VALUES (?, ?, ?, ?, ?, ?) \
                  ON CONFLICT(application_id, region, recorded_at) DO UPDATE SET \
                    visits = visit_metrics.visits + excluded.visits, \
-                   uniques = max(visit_metrics.uniques, excluded.uniques)",
+                   uniques = excluded.uniques",
             )
             .bind(uuid::Uuid::new_v4().to_string())
             .bind(&app_id)

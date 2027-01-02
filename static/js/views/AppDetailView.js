@@ -12,6 +12,7 @@ import { APP_TABS, SETTINGS_SECTIONS, navigate, pageTitle, pathFor, replaceRoute
 import { markSaved } from "../lib/unsaved.js";
 import { canSeeTab, roleAtLeast } from "../lib/access.js";
 import { activityTone, hostOffline, lifecycleActions, rollbackTargets } from "../lib/status.js";
+import { visitsByRegion } from "../lib/visitors.js";
 import { RANGES, DEFAULT_RANGE, normalizeRange, rangeToHours } from "../lib/route.js";
 import { StatusBadge, statusLabel } from "../components/StatusBadge.js";
 import { Skeleton } from "../components/Skeleton.js";
@@ -92,16 +93,7 @@ function Overview({ data, range, onRange, updatedAt, loading, onRefresh, activit
     }
     return [...map.entries()].sort((a, b) => a[0] - b[0]).map(([x, y]) => ({ x, y }));
   }, [visitors]);
-  const regions = useMemo(() => {
-    const m = new Map();
-    for (const v of visitors) {
-      const e = m.get(v.region) || { visits: 0, uniques: 0 };
-      e.visits += v.visits;
-      e.uniques = Math.max(e.uniques, v.uniques);
-      m.set(v.region, e);
-    }
-    return [...m.entries()].sort((a, b) => b[1].visits - a[1].visits);
-  }, [visitors]);
+  const regions = useMemo(() => visitsByRegion(visitors), [visitors]);
 
   const last = metrics[metrics.length - 1];
   const totalVisits = regions.reduce((s, [, r]) => s + r.visits, 0);
@@ -133,7 +125,7 @@ function Overview({ data, range, onRange, updatedAt, loading, onRefresh, activit
         <${Kpi} label=${`CPU avg (${rangeLabel})`} value=${cpuAvg === null ? "n/a" : `${cpuAvg.toFixed(1)}%`} />
         <${Kpi} label=${`Memory peak (${rangeLabel})`} value=${memPeak === null ? "n/a" : fmtBytes(memPeak)} />
         <${Kpi} label=${`Visits (${rangeLabel})`} value=${totalVisits} />
-        <${Kpi} label="Unique visitors (latest per region)" value=${maxUniques} />
+        <${Kpi} label="Unique visitors (largest region)" value=${maxUniques} />
       </div>
       <div class="charts">
         <${Chart} title="CPU %" points=${cpu} color="var(--cpu)" formatY=${(v) => v.toFixed(1)}
