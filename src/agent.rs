@@ -27,6 +27,11 @@ const HEALTHY_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 
 
 const REGISTER_RETRY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 
+/// How long a build store may stay silent before the control plane is asked.
+const STORE_SILENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+const STORE_CONNECT: Duration = Duration::from_secs(10);
+const STORE_DOWNLOAD: Duration = Duration::from_secs(30 * 60);
+
 /// Apps checked at the same time.
 const PARALLEL: usize = 16;
 
@@ -652,9 +657,58 @@ pub async fn fetch_artifact(
     hash: &str,
 ) -> Result<std::path::PathBuf> {
     let url = format!("{http_base}/agent/artifacts/{hash}");
-    let mut resp = http
-        .get(&url)
-        .bearer_auth(agent_token)
+    save_verified(store, http.get(&url).bearer_auth(agent_token), &url, hash).await
+}
+
+/// Get the app's build from its build store, or else from the control plane.
+/// Returns where it came from.
+pub(crate) async fn obtain(
+    store: &ArtifactStore,
+    http: &reqwest::Client,
+    http_base: &str,
+    agent_token: &str,
+    app: &pb::DesiredApp,
+) -> Result<&'static str> {
+    let hash = &app.artifact_hash;
+    if let Some(download) = &app.download {
+        match fetch_direct(store, download, hash).await {
+            Ok(()) => return Ok("build store"),
+            Err(e) => {
+                tracing::warn!(app = %app.name, error = %e, "no build from the store; asking the control plane");
+            }
+        }
+    }
+    fetch_artifact(store, http, http_base, agent_token, hash).await?;
+    Ok("control plane")
+}
+
+async fn fetch_direct(store: &ArtifactStore, download: &pb::Download, hash: &str) -> Result<()> {
+    let url = &download.url;
+    if !url.starts_with("https://") && !cfg!(test) {
+        return Err(turaes_core::Error::BadRequest(format!(
+            "{url} is not https"
+        )));
+    }
+    let http = reqwest::Client::builder()
+        .connect_timeout(STORE_CONNECT)
+        .read_timeout(STORE_SILENCE)
+        .timeout(STORE_DOWNLOAD)
+        // The pass is for this host only.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| turaes_core::Error::Internal(format!("http client: {e}")))?;
+    let request = http.get(url).bearer_auth(&download.token);
+    save_verified(store, request, url, hash).await?;
+    Ok(())
+}
+
+async fn save_verified(
+    store: &ArtifactStore,
+    request: reqwest::RequestBuilder,
+    url: &str,
+    hash: &str,
+) -> Result<std::path::PathBuf> {
+    let mut resp = request
         .send()
         .await
         .map_err(|e| turaes_core::Error::Internal(format!("artifact fetch failed: {e}")))?
@@ -683,8 +737,10 @@ async fn reconcile(
 ) -> Result<(String, String)> {
     let hash = &app.artifact_hash;
     if !store.has(hash) {
-        fetch_artifact(store, http, http_base, agent_token, hash).await?;
-        tracing::info!(app = %app.name, hash = %hash, "artifact fetched");
+        let started = Instant::now();
+        let from = obtain(store, http, http_base, agent_token, app).await?;
+        let secs = started.elapsed().as_secs();
+        tracing::info!(app = %app.name, hash = %hash, from, secs, "artifact fetched");
     }
 
     let spec = app_spec(cfg, store, app)?;

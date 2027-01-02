@@ -535,6 +535,18 @@ CI stores no secret: GitHub signs who is asking, and only the configured
 repository, branch and workflow file are accepted. The store keeps the newest 20
 builds per app and cannot deploy anything itself.
 
+Workers fetch these builds straight from the store, so a control plane on a slow
+or distant line does not hold up a deploy. At every poll the control plane gives
+them a pass for the one build they need. It can start a download for 15 minutes.
+If the store cannot be reached for 10 seconds, goes silent for 30, or no longer
+has the build, the worker asks the control plane, as it does for every other app.
+The control plane keeps its own copy of each build. This needs the new version on
+the control plane, the store (restart `turaes-builds`) and the workers; until
+then, builds go through the control plane.
+
+The hash in `TURAES_BUILDS_READ_TOKEN_SHA256` also signs these passes. Treat it
+as a secret and keep `builds.env` readable by root only.
+
 With an admin key, the dashboard sets which repository uploads each app. Put the
 key's hash in `TURAES_BUILDS_ADMIN_TOKEN_SHA256` on the store, restart it, and
 enter the key once in the form, or run `turaes app follow <app>

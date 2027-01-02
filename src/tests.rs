@@ -10041,9 +10041,11 @@ async fn followed_app_deploys_new_builds_and_rolls_back() {
         .await
         .unwrap();
 
-    // The worker shares the artifact store, so it has nothing to download.
+    // The control plane's own downloads cannot be reached (see `http` below), so
+    // the worker has to get every build from the store.
     let node = dir.path().join("node");
     let mut cfg = (*state.cfg).clone();
+    cfg.runtime.artifact_dir = node.join("artifacts").to_string_lossy().into();
     cfg.runtime.bin_dir = node.join("bin").to_string_lossy().into();
     cfg.runtime.state_dir = node.join("state").to_string_lossy().into();
     cfg.runtime.env_dir = node.join("env").to_string_lossy().into();
@@ -10192,6 +10194,112 @@ async fn followed_app_deploys_new_builds_and_rolls_back() {
     }
     agent.abort();
     server.abort();
+}
+
+/// A pass opens one build of one app, for a while, and nothing else.
+#[tokio::test]
+async fn a_pass_opens_one_build_for_a_while() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((url, sign)) = build_store(dir.path()).await else {
+        eprintln!("skipping: openssl not available");
+        return;
+    };
+    let sums = [b"one", b"two"].map(|body| sha256_hex(body));
+    for (number, body) in [(1, b"one"), (2, b"two")] {
+        let sum = &sums[number as usize - 1];
+        assert_eq!(
+            put_build(&url, &sign(number, json!({})), body, sum).await,
+            201
+        );
+    }
+    let get = |path: String, token: String| {
+        let url = format!("{url}/v1/{path}");
+        async move {
+            let request = reqwest::Client::new().get(url).bearer_auth(token);
+            request.send().await.unwrap().status().as_u16()
+        }
+    };
+    let now = chrono::Utc::now().timestamp();
+    let pass = |app: &str, sum: &str, at: i64| crate::builds::issue_pass("reader", app, sum, at);
+    let file = format!("shop/files/{}", sums[0]);
+    let good = pass("shop", &sums[0], now);
+    assert_eq!(get(file.clone(), good.clone()).await, 200);
+    assert_eq!(get(file.clone(), "reader".into()).await, 200);
+
+    let (_, signature) = good.split_once('.').unwrap();
+    for (why, token) in [
+        ("expired", pass("shop", &sums[0], now - 3600)),
+        ("another build", pass("shop", &sums[1], now)),
+        ("another app", pass("other", &sums[0], now)),
+        ("extended", format!("{}.{signature}", now + 999_999)),
+        (
+            "other key",
+            crate::builds::issue_pass("guess", "shop", &sums[0], now),
+        ),
+        ("the hash itself", turaes_core::crypto::token_hash("reader")),
+    ] {
+        assert_eq!(get(file.clone(), token).await, 401, "{why}");
+    }
+    assert_eq!(get("shop/latest".into(), good.clone()).await, 401);
+    assert_eq!(get(format!("shop/files/{}", sums[1]), good).await, 401);
+    let gone = sha256_hex(b"dropped");
+    let token = pass("shop", &gone, now);
+    assert_eq!(get(format!("shop/files/{gone}"), token).await, 404);
+}
+
+/// Whatever goes wrong at the store, the control plane's copy is installed.
+#[tokio::test]
+async fn agent_falls_back_when_the_store_fails() {
+    use crate::grpc::pb;
+    let dir = tempfile::tempdir().unwrap();
+    let hash = format!("sha256:{}", sha256_hex(b"genuine binary"));
+    let control = serve_static_body(b"genuine binary").await;
+    let http = reqwest::Client::new();
+
+    let serve = |app: axum::Router| async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        url
+    };
+    let refuses = serve(axum::Router::new()).await;
+    let stalls = axum::Router::new().fallback(|| async {
+        let start = futures::stream::iter([Ok::<_, std::io::Error>("genuine")]);
+        Body::from_stream(futures::StreamExt::chain(start, futures::stream::pending()))
+    });
+    let stalls = serve(stalls).await;
+    let moved = format!("{control}/elsewhere");
+    let moves = axum::Router::new()
+        .fallback(move || async move { axum::response::Redirect::temporary(&moved) });
+    let moves = serve(moves).await;
+    let wrong = serve_static_body(b"tampered binary").await;
+    let works = serve_static_body(b"genuine binary").await;
+    for (case, url, from) in [
+        ("works", works, "build store"),
+        ("nobody there", "http://127.0.0.1:9".into(), "control plane"),
+        ("refuses", refuses, "control plane"),
+        ("stalls", stalls, "control plane"),
+        ("redirects", moves, "control plane"),
+        ("another file", wrong, "control plane"),
+    ] {
+        let root = dir.path().join(case);
+        let store = turaes_core::artifact::ArtifactStore::new(&root);
+        let app = pb::DesiredApp {
+            name: "shop".into(),
+            artifact_hash: hash.clone(),
+            download: Some(pb::Download {
+                url,
+                token: "pass".into(),
+            }),
+            ..Default::default()
+        };
+        let got = crate::agent::obtain(&store, &http, &control, "tok", &app).await;
+        assert_eq!(got.unwrap(), from, "{case}");
+        let kept = std::fs::read(store.path_for(&hash).unwrap()).unwrap();
+        assert_eq!(kept, b"genuine binary", "{case}");
+        let files = std::fs::read_dir(root.join("sha256")).unwrap().count();
+        assert_eq!(files, 1, "{case}: nothing half-finished stays");
+    }
 }
 
 /// The dashboard can create an app that follows a build store: variables and
