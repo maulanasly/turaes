@@ -15,8 +15,16 @@ test("brand icons come from the turaes-web-assets favicon set (single blue set)"
     assert.equal(dark.toString("hex", 0, 8), "89504e470d0a1a0a");
     assert.equal(dark.readUInt32BE(16), size);
     assert.equal(dark.readUInt32BE(20), size);
+    // Colour type 6 is RGBA: the corners around the tile must be transparent.
+    assert.equal(dark[25], 6, `${size}px icon has no alpha channel`);
     assert.ok(dark.equals(light), `dark/light ${size}px diverge; single set expected`);
   }
+});
+
+test("the touch icon is opaque, because iOS fills transparent corners with black", () => {
+  const touch = readFileSync(asset("turaes-icon-touch-180.png"));
+  assert.equal(touch.readUInt32BE(16), 180);
+  assert.equal(touch[25], 2);
 });
 
 test("BrandMark renders the PNG icon with no baked-in wordmark", () => {
@@ -35,5 +43,5 @@ test("document links PNG favicons with no SVG fallback", () => {
   assert.match(html, /turaes-icon-dark-32\.png/);
   assert.match(html, /turaes-icon-dark-48\.png/);
   assert.match(html, /turaes-icon-light-48\.png/);
-  assert.match(html, /apple-touch-icon.*turaes-icon-light-192\.png/);
+  assert.match(html, /apple-touch-icon.*turaes-icon-touch-180\.png/);
 });
