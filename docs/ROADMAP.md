@@ -45,6 +45,9 @@ Status legend: ✅ done · 🔄 in progress · ⏳ planned
 > **Local reconciler (planned):** one record of what should run, deploys that
 > survive a restart: [PLAN-RECONCILER.md](./PLAN-RECONCILER.md).
 >
+> **Uptime monitoring (proposed, to be decided):**
+> [PLAN-UPTIME.md](./PLAN-UPTIME.md).
+>
 > **SRE reliability work:** [SRE-REVIEW.md](./SRE-REVIEW.md) ·
 > [PLAN-ZERO-DOWNTIME.md](./PLAN-ZERO-DOWNTIME.md). Done: control/edge
 > SO_REUSEPORT rolling upgrades + graceful drain, and **app blue/green**
