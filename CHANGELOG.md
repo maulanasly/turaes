@@ -20,6 +20,9 @@ contain breaking changes.
   control plane, which remains the fallback. Update the control plane, the store
   and the workers, in any order, and restart `turaes-builds`. The hash of the
   store's read token now has to be kept secret.
+- A worker on the same server as the build store fetches builds over loopback
+  instead of its internet line. The example nginx site for the store limits other
+  downloads to 1.5 MB per second.
 - Restarting or updating a worker agent no longer restarts its apps, unless one
   changed or does not answer. The update to this version still does, once.
 - Apps are checked side by side, up to 16 at a time, so one that hangs no longer

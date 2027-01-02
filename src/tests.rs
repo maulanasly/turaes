@@ -10247,7 +10247,8 @@ async fn a_pass_opens_one_build_for_a_while() {
     assert_eq!(get(format!("shop/files/{gone}"), token).await, 404);
 }
 
-/// Whatever goes wrong at the store, the control plane's copy is installed.
+/// A store on this server is reached over loopback. Whatever goes wrong at the
+/// store, the control plane's copy is installed.
 #[tokio::test]
 async fn agent_falls_back_when_the_store_fails() {
     use crate::grpc::pb;
@@ -10274,13 +10275,41 @@ async fn agent_falls_back_when_the_store_fails() {
     let moves = serve(moves).await;
     let wrong = serve_static_body(b"tampered binary").await;
     let works = serve_static_body(b"genuine binary").await;
-    for (case, url, from) in [
-        ("works", works, "build store"),
-        ("nobody there", "http://127.0.0.1:9".into(), "control plane"),
-        ("refuses", refuses, "control plane"),
-        ("stalls", stalls, "control plane"),
-        ("redirects", moves, "control plane"),
-        ("another file", wrong, "control plane"),
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let second_time = axum::Router::new().fallback(move || {
+        let first = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+        async move {
+            if first {
+                return Err(StatusCode::BAD_GATEWAY);
+            }
+            Ok("genuine binary")
+        }
+    });
+    let second_time = serve(second_time).await;
+    let named = |url: &str| url.replace("127.0.0.1", "localhost");
+    let (elsewhere, here) = ("203.0.113.7", "127.0.0.1");
+    for (case, url, here, from) in [
+        ("works", works.clone(), elsewhere, "build store"),
+        ("address not set", named(&works), "", "build store"),
+        ("on another server", named(&works), elsewhere, "build store"),
+        (
+            "on this server",
+            named(&works),
+            here,
+            "build store on this server",
+        ),
+        ("loopback fails", named(&second_time), here, "build store"),
+        ("both fail", named(&refuses), here, "control plane"),
+        (
+            "nobody there",
+            "http://127.0.0.1:9".into(),
+            elsewhere,
+            "control plane",
+        ),
+        ("refuses", refuses, elsewhere, "control plane"),
+        ("stalls", stalls, elsewhere, "control plane"),
+        ("redirects", moves, elsewhere, "control plane"),
+        ("another file", wrong, elsewhere, "control plane"),
     ] {
         let root = dir.path().join(case);
         let store = turaes_core::artifact::ArtifactStore::new(&root);
@@ -10293,7 +10322,13 @@ async fn agent_falls_back_when_the_store_fails() {
             }),
             ..Default::default()
         };
-        let got = crate::agent::obtain(&store, &http, &control, "tok", &app).await;
+        let origin = crate::agent::Origin {
+            http: http.clone(),
+            http_base: control.clone(),
+            agent_token: "tok".into(),
+            public_address: here.into(),
+        };
+        let got = crate::agent::obtain(&store, &origin, &app).await;
         assert_eq!(got.unwrap(), from, "{case}");
         let kept = std::fs::read(store.path_for(&hash).unwrap()).unwrap();
         assert_eq!(kept, b"genuine binary", "{case}");

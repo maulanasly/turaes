@@ -174,8 +174,8 @@ pub enum Command {
         /// private or self-signed certificate.
         #[arg(long, env = "TURAES_CONTROL_CA")]
         control_ca: Option<String>,
-        /// Address visitors reach this node at. Only used to say which DNS
-        /// record a new domain needs.
+        /// Address visitors reach this node at. Used to say which DNS record a
+        /// new domain needs, and to recognise a build store on this server.
         #[arg(long, env = "TURAES_AGENT_PUBLIC_ADDRESS", default_value = "")]
         public_address: String,
     },

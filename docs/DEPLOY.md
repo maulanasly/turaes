@@ -547,6 +547,33 @@ then, builds go through the control plane.
 The hash in `TURAES_BUILDS_READ_TOKEN_SHA256` also signs these passes. Treat it
 as a secret and keep `builds.env` readable by root only.
 
+A worker on the same server as the store fetches over loopback, so builds do not
+compete with its sites for the internet line. It recognises the store when the
+store's name points to its own `TURAES_AGENT_PUBLIC_ADDRESS`, and looks that up
+at every download. Downloads by others are limited to about 1.5 MB per second in
+`deploy/nginx-builds.conf`; adjust that to the server's line.
+
+**Moving the store** to another server, keeping its name. Meanwhile apps keep
+running and can be deployed from the control plane's copies, but uploads fail and
+their workflows have to be run again.
+
+1. New server: install the binary, `/etc/turaes/builds.env` (copied from the old
+   one, owned by root, mode 0600) and `deploy/turaes-builds.service`. Do not
+   start it yet.
+2. Old server: `systemctl disable --now turaes-builds`, so that no upload is lost
+   after the copy.
+3. Copy `/var/lib/private/turaes-builds` to the same path on the new server, and
+   start the service there.
+4. Point the DNS record to the new server. When it has taken effect, get the
+   certificate and put `deploy/nginx-builds.conf` in front.
+5. Check that `curl https://builds.example.com/health` answers, run one deploy
+   workflow, and look for `artifact fetched` with `from="build store"` in the
+   worker's log.
+6. Old server: remove the nginx site, the certificate (`certbot delete`), and,
+   once you no longer need them, `builds.env` and the builds.
+
+Workers and the control plane need no change, as long as the name stays the same.
+
 With an admin key, the dashboard sets which repository uploads each app. Put the
 key's hash in `TURAES_BUILDS_ADMIN_TOKEN_SHA256` on the store, restart it, and
 enter the key once in the form, or run `turaes app follow <app>
