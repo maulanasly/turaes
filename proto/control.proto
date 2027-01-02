@@ -138,6 +138,15 @@ message DesiredApp {
   bool local_only = 16;
   // Runs with the stricter systemd sandbox.
   bool strict = 17;
+  // Set when the build is also in a build store the node can fetch it from.
+  // The control plane has it in any case.
+  Download download = 18;
+}
+
+message Download {
+  string url = 1;
+  // Opens this one build for a short time. Changes with every poll.
+  string token = 2;
 }
 
 message BackupPlan {

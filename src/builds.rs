@@ -4,7 +4,8 @@
 //! workflow it comes from with its short-lived OIDC token, so CI holds no
 //! secret. The control plane reads with a token of its own and never has to be
 //! reachable. Nothing here can deploy: a build only takes effect when the
-//! control plane picks it up.
+//! control plane picks it up. Workers fetch single builds from here with a pass
+//! from the control plane.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use axum::{Json, Router};
 use futures::StreamExt;
+use hmac::{Hmac, Mac};
 use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::{Deserialize, Serialize};
@@ -34,9 +36,32 @@ const MAX_BYTES: u64 = 256 * 1024 * 1024;
 const KEEP: usize = 20;
 /// Unknown key ids refetch the key set at most this often.
 const KEYS_MIN_AGE: Duration = Duration::from_secs(60);
+/// How long a pass can start a download.
+const PASS_SECONDS: i64 = 15 * 60;
 const INDEX: &str = "index.json";
 /// App names have no dot, so this never clashes with an app's directory.
 const SOURCES: &str = "sources.json";
+
+fn pass(read_token_sha256: &str, app: &str, sha256: &str, expires: i64) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(read_token_sha256.as_bytes())
+        .expect("HMAC accepts any key length");
+    mac.update(format!("turaes build\n{app}\n{sha256}\n{expires}").as_bytes());
+    let signature: String = mac
+        .finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("{expires}.{signature}")
+}
+
+/// A bearer token that opens one build for a short time. The control plane
+/// gives it to a worker, which must not get the read token: that one opens the
+/// builds of every app. The store can check it because it knows the read
+/// token's hash, which is therefore a secret too.
+pub fn issue_pass(read_token: &str, app: &str, sha256: &str, now: i64) -> String {
+    pass(&token_hash(read_token), app, sha256, now + PASS_SECONDS)
+}
 
 /// The only workflow allowed to upload an app.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -352,6 +377,30 @@ impl Store {
         if !secrets_equal(&token_hash(bearer(headers)?), &self.cfg.read_token_sha256) {
             return Err(Error::Unauthorized("invalid token".into()));
         }
+        self.dir_of(app)
+    }
+
+    /// As [`Self::reader`], for one build: a pass for it will do.
+    fn downloader(&self, app: &str, sha256: &str, headers: &HeaderMap) -> Result<PathBuf> {
+        let token = bearer(headers)?;
+        let expires = token
+            .split_once('.')
+            .and_then(|(expires, _)| expires.parse::<i64>().ok())
+            .filter(|expires| *expires > chrono::Utc::now().timestamp());
+        match expires {
+            Some(expires)
+                if secrets_equal(
+                    token,
+                    &pass(&self.cfg.read_token_sha256, app, sha256, expires),
+                ) =>
+            {
+                self.dir_of(app)
+            }
+            _ => self.reader(app, headers),
+        }
+    }
+
+    fn dir_of(&self, app: &str) -> Result<PathBuf> {
         if self.source(app).is_none() {
             return Err(Error::NotFound(format!("app '{app}'")));
         }
@@ -553,7 +602,7 @@ async fn download(
     UrlPath((app, sha256)): UrlPath<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response> {
-    let dir = store.reader(&app, &headers)?;
+    let dir = store.downloader(&app, &sha256, &headers)?;
     let build = read_index(&dir)
         .await?
         .into_iter()

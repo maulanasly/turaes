@@ -416,6 +416,42 @@ async fn authenticate(state: &AppState, token: &str) -> Result<Server, Status> {
         .ok_or_else(|| Status::unauthenticated("unknown agent token"))
 }
 
+/// Where a node can fetch the app's build without going through here, which is
+/// slow when this is a home server. The store may have dropped the build; the
+/// node then asks here.
+fn direct_download(
+    state: &AppState,
+    row: &sqlx::sqlite::SqliteRow,
+) -> Result<Option<pb::Download>, Status> {
+    use sqlx::Row;
+
+    let text = |column| row.try_get::<Option<String>, _>(column).map_err(internal);
+    let (Some(url), Some(sealed), Some(hash)) = (
+        text("store_url")?,
+        text("store_token")?,
+        text("artifact_hash")?,
+    ) else {
+        return Ok(None);
+    };
+    let Some(sha256) = hash.strip_prefix("sha256:") else {
+        return Ok(None);
+    };
+    let name: String = row.try_get("name").map_err(internal)?;
+    // Not worth failing the poll for: it carries every other app too.
+    let token = match state.secrets.open(&sealed) {
+        Ok(token) => token,
+        Err(e) => {
+            tracing::warn!(app = %name, error = %e, "cannot read the build store's token");
+            return Ok(None);
+        }
+    };
+    let now = chrono::Utc::now().timestamp();
+    Ok(Some(pb::Download {
+        token: crate::builds::issue_pass(&token, &name, sha256, now),
+        url: format!("{url}/v1/{name}/files/{sha256}"),
+    }))
+}
+
 /// Desired apps for the calling agent's node.
 pub async fn poll(state: &AppState, req: PollRequest) -> Result<PollResponse, Status> {
     use sqlx::Row;
@@ -424,11 +460,13 @@ pub async fn poll(state: &AppState, req: PollRequest) -> Result<PollResponse, St
     let rows = sqlx::query(
         "SELECT a.id, a.name, a.args, p.port AS port, a.runtime, a.health_path, a.metrics_path, \
          a.desired_state, a.restart_seq, a.mem_limit_mb, a.cpu_quota_pct, a.local_only, a.strict, \
-         d.id AS deployment_id, d.artifact_hash AS artifact_hash \
+         d.id AS deployment_id, d.artifact_hash AS artifact_hash, \
+         b.url AS store_url, b.token_enc AS store_token \
          FROM applications a JOIN app_servers p ON p.application_id = a.id \
          LEFT JOIN deployments d ON d.rowid = \
           (SELECT max(rowid) FROM deployments \
            WHERE application_id = a.id AND artifact_hash IS NOT NULL) \
+         LEFT JOIN build_sources b ON b.application_id = a.id \
          WHERE p.server_id = ?",
     )
     .bind(&server.id)
@@ -447,6 +485,7 @@ pub async fn poll(state: &AppState, req: PollRequest) -> Result<PollResponse, St
             .await
             .map_err(internal)?;
         apps.push(DesiredApp {
+            download: direct_download(state, &row)?,
             web,
             backup,
             name: row.try_get("name").map_err(internal)?,
