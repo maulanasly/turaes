@@ -295,6 +295,8 @@ follow.
 - [ ] Platform self-`/metrics` + alerting on it.
 - [ ] Proxy request metrics (RPS/latency/status) per app.
 - [ ] Certificate expiry alerts + renewal UI.
+- [ ] Uptime checks, and alerts for worker apps and offline servers:
+      [PLAN-UPTIME.md](./PLAN-UPTIME.md) (proposed, decisions open).
 - [ ] Log persistence + search.
 
 ### Exit criteria
