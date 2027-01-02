@@ -239,6 +239,12 @@ directory stays. An agent that registers as a new server, for example after the
 control plane was rebuilt, leaves earlier apps running and no longer manages
 them.
 
+After a restart or an update, the agent leaves an app alone if nothing about it
+changed and it answers its health check. Otherwise it installs the app again.
+New settings that an update adds to an app's service file therefore apply at the
+app's next deploy. The file is from before this rule on the first update to a
+version with it, so that update still restarts every app once.
+
 Deploy, rollback, stop, start and restart reach a worker the same way: the
 control plane stores what it wants and the agent acts at its next poll, so the
 dashboard shows the result a little later. A stopped app stays stopped when the

@@ -9179,9 +9179,9 @@ async fn agent_follows_the_whole_life_of_an_app() {
     .await
     .unwrap();
 
-    let agent = tokio::spawn(crate::agent::run(
-        Arc::new(cfg),
-        crate::agent::AgentArgs {
+    let cfg = Arc::new(cfg);
+    let start_agent = || {
+        let args = crate::agent::AgentArgs {
             control: format!("http://{addr}"),
             http: "http://127.0.0.1:9".into(),
             token: state.cfg.agent.join_token.clone(),
@@ -9191,8 +9191,10 @@ async fn agent_follows_the_whole_life_of_an_app() {
             token_file: node.join("agent.token").to_string_lossy().into(),
             control_ca: None,
             public_address: String::new(),
-        },
-    ));
+        };
+        tokio::spawn(crate::agent::run(cfg.clone(), args))
+    };
+    let agent = start_agent();
     let wait = |path: std::path::PathBuf, present: bool| async move {
         for _ in 0..300 {
             if path.exists() == present {
@@ -9310,6 +9312,47 @@ async fn agent_follows_the_whole_life_of_an_app() {
         "sampled",
     )
     .await;
+
+    // A new agent leaves the running app alone, and says so.
+    let record = node.join("agent.apps.json");
+    let running = || std::fs::read_to_string(&record).unwrap().contains("again");
+    assert!(running());
+    let before = pid();
+    let forget_status = || async {
+        sqlx::query("UPDATE applications SET status = 'unknown' WHERE id = 'ra'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+    };
+    agent.abort();
+    let _ = agent.await;
+    forget_status().await;
+    let agent = start_agent();
+    settles(APP, "running").await;
+    assert_eq!(pid(), before, "left alone");
+
+    // One that died meanwhile is started again.
+    agent.abort();
+    let _ = agent.await;
+    forget_status().await;
+    let _ = std::process::Command::new("kill")
+        .args(["-9", before.trim()])
+        .status();
+    let agent = start_agent();
+    settles(APP, "running").await;
+    let after = pid();
+    assert_ne!(after, before, "started again");
+
+    // So is one whose last deploy was not finished.
+    agent.abort();
+    let _ = agent.await;
+    forget_status().await;
+    let body = std::fs::read_to_string(&record).unwrap();
+    std::fs::write(&record, body.replace("again", "earlier")).unwrap();
+    let agent = start_agent();
+    settles(APP, "running").await;
+    assert_ne!(pid(), after, "installed again");
+    assert!(running());
 
     let own = std::path::Path::new(&state.cfg.runtime.state_dir).join("remoteapp");
     std::fs::create_dir_all(&own).unwrap();
