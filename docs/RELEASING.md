@@ -3,6 +3,8 @@
 All crates share one version, set in the root `Cargo.toml`. A published version
 can be yanked but never replaced or deleted.
 
+The next release and its date are in [RELEASE-PLAN.md](RELEASE-PLAN.md).
+
 ## Once
 
 1. Sign in to [crates.io](https://crates.io) with GitHub and verify your email

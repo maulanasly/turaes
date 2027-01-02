@@ -24,6 +24,7 @@ const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A bucket (plus key prefix) turaes stores files in.
+#[derive(Clone)]
 pub struct R2 {
     http: reqwest::Client,
     endpoint: String,
@@ -45,14 +46,8 @@ impl R2 {
             .split_once("://")
             .map_or(endpoint.as_str(), |(_, h)| h)
             .to_string();
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            // A signed request must not follow a redirect to another host.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_default();
         Some(Self {
-            http,
+            http: client(),
             endpoint,
             host,
             bucket: cfg.bucket.clone(),
@@ -60,6 +55,15 @@ impl R2 {
             access_key_id: cfg.access_key_id.clone(),
             secret_access_key: cfg.secret_access_key.clone(),
         })
+    }
+
+    /// The same bucket for use in [`crate::quiet::run`]. Connections belong to
+    /// the runtime that opened them, so it must not share this client's.
+    pub fn detached(&self) -> Self {
+        Self {
+            http: client(),
+            ..self.clone()
+        }
     }
 
     /// Identifies this bucket and prefix in the database.
@@ -128,6 +132,12 @@ impl R2 {
 
     /// Upload the file at `src`, whose content hashes to `sha256` (bare hex).
     pub async fn put_file(&self, key: &str, src: &Path, sha256: &str) -> Result<u64> {
+        let r2 = self.detached();
+        let (key, src, sha256) = (key.to_string(), src.to_path_buf(), sha256.to_string());
+        crate::quiet::run(move || async move { r2.send_file(&key, &src, &sha256).await }).await
+    }
+
+    async fn send_file(&self, key: &str, src: &Path, sha256: &str) -> Result<u64> {
         let file = tokio::fs::File::open(src).await?;
         let size = file.metadata().await?.len();
         if size > MAX_PUT_BYTES {
@@ -233,6 +243,15 @@ impl R2 {
         expect_success(resp).await?;
         self.delete(".turaes-check").await
     }
+}
+
+fn client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        // A signed request must not follow a redirect to another host.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_default()
 }
 
 /// SHA-256 of a file as bare hex, without loading it into memory.

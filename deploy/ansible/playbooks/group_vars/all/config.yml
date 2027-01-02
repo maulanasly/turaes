@@ -13,11 +13,11 @@ turaes_timezone: Asia/Makassar
 
 # --- GitHub release (pinned tag, never "latest") --------------------------
 # The asset is the `turaes-linux-x86_64` binary built by CI with
-# --features proxy. Set sha256 from the release notes.
-turaes_release_tag: v0.1.0
+# --features proxy. Set sha256 from the .sha256 file of the release.
+turaes_release_tag: v0.2.0
 turaes_release_url: >-
   https://github.com/maulanasly/turaes/releases/download/{{ turaes_release_tag }}/turaes-linux-x86_64
-turaes_release_sha256: "6a6ef788d20fdb8b56b6b618744fcbbbe21c0c9795afaa72efeb1dfc2f301c26"
+turaes_release_sha256: "10cae34ab6aa9e41a4d927246f8269a36176459322dc1c04039c8d67f63ee6c3"
 
 # --- binary layout (matches deploy/turaes.service + runtime defaults) -----
 # The turaes binary itself (and turaes.previous).

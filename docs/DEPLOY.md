@@ -148,8 +148,37 @@ TURAES_PROXY_HTTPS_PORT=443
 TURAES_CERT_DIR=/etc/letsencrypt/live
 ```
 
-Pingora owns 80/443. If nginx already holds those ports, retire the app vhosts there — turaes replaces them — or front Pingora
-with nginx during migration.
+Pingora owns 80/443. If nginx already holds those ports, retire the app vhosts
+there, because turaes replaces them, or put nginx in front.
+
+#### nginx in front of turaes
+
+Live logs use a WebSocket. Without the two `Upgrade` and `Connection` headers
+the Logs tab never connects, while everything else works:
+
+```nginx
+map $http_upgrade $turaes_connection { default upgrade; "" ""; }
+
+server {
+    listen 443 ssl;
+    server_name turaes.example.com;
+    ssl_certificate     /etc/letsencrypt/live/turaes.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/turaes.example.com/privkey.pem;
+
+    client_max_body_size 256m;
+    location / {
+        proxy_pass http://127.0.0.1:8787;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $turaes_connection;
+        # Logs and large uploads must stream.
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 1800s;
+    }
+}
+```
 
 ### Runtime
 

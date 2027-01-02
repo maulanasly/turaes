@@ -23,10 +23,16 @@ pub struct DeployOutcome {
 
 /// Computes the artifact hash used to dedupe deploys and record history.
 pub async fn artifact_hash(path: &str) -> Result<String> {
-    let bytes = tokio::fs::read(path)
-        .await
-        .map_err(|e| Error::BadRequest(format!("cannot read artifact '{path}': {e}")))?;
-    let digest = Sha256::digest(&bytes);
+    let src = path.to_string();
+    // Builds can be hundreds of megabytes: read in pieces, off the shared threads.
+    let digest = tokio::task::spawn_blocking(move || {
+        let mut hasher = Sha256::new();
+        std::io::copy(&mut std::fs::File::open(src)?, &mut hasher)?;
+        Ok::<_, std::io::Error>(hasher.finalize())
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("hashing '{path}' stopped: {e}")))?
+    .map_err(|e| Error::BadRequest(format!("cannot read artifact '{path}': {e}")))?;
     Ok(format!("sha256:{}", hex(&digest)))
 }
 

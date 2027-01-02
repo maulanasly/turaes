@@ -32,11 +32,11 @@ pub fn log_argv(cfg: &Config, app: &Application) -> (String, Vec<String>) {
         Some(_) => &["-a"],
         None => &["", "-a", "-b"],
     };
-    let units: Vec<String> = slots
+    let instances: Vec<String> = slots
         .iter()
-        .map(|slot| format!("{}{slot}.service", app.name))
+        .map(|slot| format!("{}{slot}", app.name))
         .collect();
-    logs::follow_argv(cfg, &app.runtime, &app.name, &units)
+    logs::follow_argv(cfg, &app.runtime, &app.name, &instances)
 }
 
 /// Where the lines come from.
@@ -263,6 +263,10 @@ mod tests {
         let (program, args) = log_argv(&cfg, &app("proc", "demo", None));
         assert_eq!(program, turaes_runtime::tools::TAIL);
         assert!(args.iter().any(|a| a.ends_with("/demo/demo.log")));
+        // A deployed app logs under the name of its slot.
+        let (_, args) = log_argv(&cfg, &app("proc", "demo", Some(8000)));
+        assert!(args.iter().any(|a| a.ends_with("/demo/demo-a.log")));
+        assert!(!args.iter().any(|a| a.ends_with("/demo/demo.log")));
     }
 
     #[test]

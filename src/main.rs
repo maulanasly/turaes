@@ -23,6 +23,7 @@ mod grpc;
 mod grpc_tls;
 mod logs;
 mod monitor;
+mod quiet;
 mod r2;
 mod reconcile;
 mod remote;

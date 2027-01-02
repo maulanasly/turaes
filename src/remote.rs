@@ -49,17 +49,21 @@ pub async fn ensure_local(state: &AppState, hash: &str) -> Result<bool> {
         if state.artifacts.has(&hex) {
             return Ok(true);
         }
-        let Some(mut resp) = r2.get(&R2::artifact_key(&hex)).await? else {
-            return Ok(false);
-        };
-        // Verified while streaming: a wrong object never enters the store.
-        let mut pending = state.artifacts.begin_verified(&hex).await?;
-        while let Some(chunk) = resp.chunk().await.map_err(r2::transport_error)? {
-            pending.write(&chunk).await?;
-        }
-        pending.commit().await?;
-        tracing::info!(hash = %hex, "artifact restored from R2");
-        Ok(true)
+        let (r2, artifacts) = (r2.detached(), state.artifacts.clone());
+        crate::quiet::run(move || async move {
+            let Some(mut resp) = r2.get(&R2::artifact_key(&hex)).await? else {
+                return Ok(false);
+            };
+            // Verified while streaming: a wrong object never enters the store.
+            let mut pending = artifacts.begin_verified(&hex).await?;
+            while let Some(chunk) = resp.chunk().await.map_err(r2::transport_error)? {
+                pending.write(&chunk).await?;
+            }
+            pending.commit().await?;
+            tracing::info!(hash = %hex, "artifact restored from R2");
+            Ok(true)
+        })
+        .await
     })
     .await
     .map_err(|e| Error::Internal(format!("artifact download task failed: {e}")))?
