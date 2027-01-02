@@ -16,6 +16,8 @@ contain breaking changes.
 
 ### Changed
 
+- Restarting or updating a worker agent no longer restarts its apps, unless one
+  changed or does not answer. The update to this version still does, once.
 - Apps are checked side by side, up to 16 at a time, so one that hangs no longer
   delays the others.
 - Old history is deleted without reading whole tables. This now includes the

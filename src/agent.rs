@@ -39,13 +39,17 @@ struct MetricsMemo {
     health: health::Threshold,
 }
 
-/// Apps this agent installed, kept on disk so a removal made while the agent
-/// was down is still noticed after a restart.
+/// Apps this agent installed, kept on disk so that after a restart it notices
+/// a removal made while it was down, and leaves apps alone that did not change.
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Installed {
     server_id: String,
     /// name -> runtime
     apps: BTreeMap<String, String>,
+    /// name -> the request that left the app running. Missing while one is
+    /// carried out, so that an interrupted one is done again.
+    #[serde(default)]
+    running: BTreeMap<String, Applied>,
 }
 
 impl Installed {
@@ -68,7 +72,7 @@ impl Installed {
         }
         Self {
             server_id: server_id.to_string(),
-            apps: BTreeMap::new(),
+            ..Self::default()
         }
     }
 
@@ -85,7 +89,7 @@ impl Installed {
 }
 
 /// The request last carried out for an app.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Applied {
     /// Deployment id, or the build hash from a control plane that sends none.
     deployment: String,
@@ -315,6 +319,7 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
                     deployed.remove(&name);
                     memo.remove(&name);
                     installed.apps.remove(&name);
+                    installed.running.remove(&name);
                     installed.save(&installed_path).await;
                 }
 
@@ -326,15 +331,32 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
                     if applied.get(&app.name) == Some(&wanted) {
                         continue; // unchanged
                     }
+                    // Only the first look after a start can find an app that
+                    // already is as wanted.
+                    let kept = !app.stopped
+                        && !applied.contains_key(&app.name)
+                        && installed.apps.get(&app.name) == Some(&app.runtime)
+                        && installed.running.get(&app.name) == Some(&wanted)
+                        && still_works(&cfg, &store, &http, app).await;
                     // Recorded before installing, so a half-finished install is
                     // cleaned up too.
-                    if installed.apps.get(&app.name) != Some(&app.runtime) {
-                        installed.apps.insert(app.name.clone(), app.runtime.clone());
-                        installed.save(&installed_path).await;
+                    if !kept {
+                        let known = installed
+                            .apps
+                            .insert(app.name.clone(), app.runtime.clone())
+                            .as_ref()
+                            == Some(&app.runtime);
+                        let was_running = installed.running.remove(&app.name).is_some();
+                        if !known || was_running {
+                            installed.save(&installed_path).await;
+                        }
                     }
                     let installed_now = deployed.get(&app.name) == Some(&wanted.deployment);
                     let deploying = !app.stopped && !installed_now;
-                    let outcome = if deploying {
+                    let outcome = if kept {
+                        tracing::info!(app = %app.name, "unchanged and running; left alone");
+                        Ok(("running".to_string(), String::new()))
+                    } else if deploying {
                         reconcile(&cfg, &store, &http, &http_base, &agent_token, &backups, app)
                             .await
                     } else {
@@ -346,6 +368,10 @@ pub async fn run(cfg: Arc<Config>, args: AgentArgs) -> Result<()> {
                         Ok(result) => {
                             if deploying {
                                 deployed.insert(app.name.clone(), wanted.deployment.clone());
+                            }
+                            if !kept && result.0 == "running" {
+                                installed.running.insert(app.name.clone(), wanted.clone());
+                                installed.save(&installed_path).await;
                             }
                             applied.insert(app.name.clone(), wanted);
                             // Health is judged afresh after a stop or start.
@@ -686,22 +712,56 @@ async fn reconcile(
         return Ok((out.state.as_status().to_string(), String::new()));
     }
     // A process that started is not yet an app that works.
+    Ok(match answers(http, runtime.as_ref(), &spec, app).await {
+        Ok(()) => ("running".into(), String::new()),
+        Err(why) => ("failed".into(), why),
+    })
+}
+
+/// Whether an app from before this agent started is running and answers.
+async fn still_works(
+    cfg: &Config,
+    store: &ArtifactStore,
+    http: &reqwest::Client,
+    app: &pb::DesiredApp,
+) -> bool {
+    let Ok(spec) = app_spec(cfg, store, app) else {
+        return false;
+    };
+    let runtime = runtime_for(cfg, &app.runtime);
+    if !matches!(runtime.status(&spec).await, Ok(RunState::Running)) {
+        return false;
+    }
+    if app.port == 0 || app.health_path.is_empty() {
+        // `proc` only knows a pid, which can be another program after a reboot.
+        return app.runtime != "proc";
+    }
+    answers(http, runtime.as_ref(), &spec, app).await.is_ok()
+}
+
+/// Wait for the app to answer its health check, or say why it did not.
+async fn answers(
+    http: &reqwest::Client,
+    runtime: &dyn turaes_runtime::Runtime,
+    spec: &AppSpec,
+    app: &pb::DesiredApp,
+) -> std::result::Result<(), String> {
     let url = format!("http://127.0.0.1:{}{}", app.port, app.health_path);
     let started = Instant::now();
     loop {
         let mut outcome = health::probe(http, &url, Duration::from_secs(3)).await;
-        if runtime.port_taken(&spec).await {
+        if runtime.port_taken(spec).await {
             outcome = health::HealthOutcome::port_taken(port_taken_message(spec.port));
         }
         if outcome.is_healthy() {
-            return Ok(("running".into(), String::new()));
+            return Ok(());
         }
         if started.elapsed() > HEALTHY_WITHIN {
             let why = outcome.error_message.unwrap_or_default();
             let limit = HEALTHY_WITHIN.as_secs();
-            return Ok((
-                "failed".into(),
-                format!("{} did not answer within {limit}s: {why}", app.health_path),
+            return Err(format!(
+                "{} did not answer within {limit}s: {why}",
+                app.health_path
             ));
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
